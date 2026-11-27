@@ -193,6 +193,18 @@ export class Store {
       }
       this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?)').run(nowIso());
     }
+    const v3 = this.db.prepare('SELECT version FROM schema_migrations WHERE version = 3').get() as
+      | { version: number }
+      | undefined;
+    if (!v3) {
+      // v3: mid-execution queued owner messages.
+      try {
+        this.db.exec('ALTER TABLE messages ADD COLUMN queued INTEGER NOT NULL DEFAULT 0');
+      } catch {
+        /* column already exists */
+      }
+      this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?)').run(nowIso());
+    }
   }
 
   private initFts(): boolean {
@@ -298,14 +310,15 @@ export class Store {
     content: string;
     runId?: string;
     pending?: boolean;
+    queued?: boolean;
   }): ChatMessage {
     const id = newId('msg');
     const ts = nowIso();
     this.db
       .prepare(
-        'INSERT INTO messages (id, session_id, role, content, created_at, run_id, pending) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO messages (id, session_id, role, content, created_at, run_id, pending, queued) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(id, input.sessionId, input.role, input.content, ts, input.runId ?? null, input.pending ? 1 : 0);
+      .run(id, input.sessionId, input.role, input.content, ts, input.runId ?? null, input.pending ? 1 : 0, input.queued ? 1 : 0);
     return {
       id,
       sessionId: input.sessionId,
@@ -349,6 +362,26 @@ export class Store {
 
   getRun(id: string): any {
     return this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
+  }
+
+  deleteMessage(id: string): void {
+    this.db.prepare('DELETE FROM messages WHERE id = ?').run(id);
+  }
+
+  findActiveRunForSession(sessionId: string): any {
+    return this.db
+      .prepare("SELECT * FROM runs WHERE session_id = ? AND status = 'running' ORDER BY started_at DESC LIMIT 1")
+      .get(sessionId);
+  }
+
+  listQueuedMessages(sessionId: string): any[] {
+    return this.db
+      .prepare('SELECT * FROM messages WHERE session_id = ? AND queued = 1 ORDER BY created_at')
+      .all(sessionId);
+  }
+
+  markQueuedMessagesDelivered(sessionId: string): void {
+    this.db.prepare('UPDATE messages SET queued = 0 WHERE session_id = ? AND queued = 1').run(sessionId);
   }
 
   /** Recent run events across all runs, newest first, for the Activity feed. */

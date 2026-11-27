@@ -14,6 +14,7 @@ import { fireEmailReplyWaits } from './gmail-watch.js';
 import { listModels, parseModelRef } from './models.js';
 import { PageWaitPoller, type PageProbe } from './page-watch.js';
 import { PaymentTokenVault, type PaymentGrant } from './payments.js';
+import { MessageSegmenter } from './segments.js';
 import { PolicyEngine } from './policy.js';
 import { ZcodeRunner } from './runner.js';
 import type { Store } from './store.js';
@@ -22,6 +23,17 @@ import { composePrompt, ensureBotWorkspace } from './workspace.js';
 import { botsRoot, chromeProfileDir, hostFile, screenshotsDir, version } from './paths.js';
 
 import { log } from './logger.js';
+import {
+  addMarketplace,
+  addMcpServer,
+  installPlugin,
+  listAvailablePlugins,
+  listMarketplaces,
+  listMcpServers,
+  listPlugins,
+  removeMcpServer,
+  setPluginEnabled,
+} from './zcode-config.js';
 
 export interface HostDeps {
   store: Store;
@@ -148,6 +160,7 @@ export class HostServer {
         text?: string;
         mode?: string;
         model?: string;
+        interrupt?: boolean;
       };
       const text = String(body.text ?? '').trim();
       if (!text) {
@@ -168,6 +181,28 @@ export class HostServer {
       const isNew = !session;
       if (!session) {
         session = this.store.createSession(bot.id, text.slice(0, 60));
+      }
+      // Mid-execution follow-ups: while this session's run is active, a plain send is
+      // QUEUED (answered right after the current step, non-interrupting); interrupt=true
+      // cancels the active run and starts a fresh one with the owner's new instruction.
+      const activeRun = this.store.findActiveRunForSession(session.id);
+      if (activeRun) {
+        if (body.interrupt) {
+          this.runner.cancel(activeRun.id);
+          this.store.updateRun(activeRun.id, { status: 'cancelled', endedAt: new Date().toISOString() });
+          this.broadcast('run.finished', { runId: activeRun.id, sessionId: session.id, status: 'cancelled' });
+          this.store.appendAudit({
+            actor: 'owner',
+            runId: activeRun.id,
+            decision: 'deny',
+            resultSummary: `run interrupted by owner mid-execution`,
+          });
+        } else {
+          const queued = this.store.insertMessage({ sessionId: session.id, role: 'user', content: text, queued: true });
+          this.broadcast('message.queued', { messageId: queued.id, sessionId: session.id, text });
+          await reply.send({ queued: true, sessionId: session.id, activeRunId: activeRun.id });
+          return;
+        }
       }
       const userMessage = this.store.insertMessage({
         sessionId: session.id,
@@ -370,6 +405,84 @@ export class HostServer {
     });
 
     this.app.get('/autonomy', async () => ({ paused: this.store.getSetting<boolean>('autonomyPaused', false) === true }));
+
+    // ---- Plugins & MCP servers (ZCode CLI config management) ----
+
+    this.app.get('/zcode/mcp', async () => ({ servers: listMcpServers() }));
+
+    this.app.post('/zcode/mcp', async (req, reply) => {
+      const body = (req.body ?? {}) as { name?: string; command?: string; args?: string[]; env?: Record<string, string> };
+      try {
+        const server = addMcpServer({ name: body.name ?? '', command: body.command ?? '', args: body.args, env: body.env });
+        this.store.appendAudit({ actor: 'owner', decision: 'allow', resultSummary: `MCP server added: ${server.name}` });
+        await reply.code(201).send({ ok: true, server });
+      } catch (error) {
+        await reply.code(400).send({ error: (error as Error).message });
+      }
+    });
+
+    this.app.delete('/zcode/mcp/:name', async (req, reply) => {
+      const { name } = req.params as { name: string };
+      try {
+        removeMcpServer(name);
+        this.store.appendAudit({ actor: 'owner', decision: 'deny', resultSummary: `MCP server removed: ${name}` });
+        return { ok: true };
+      } catch (error) {
+        await reply.code(400).send({ error: (error as Error).message });
+      }
+    });
+
+    this.app.get('/zcode/plugins', async () => ({
+      installed: listPlugins(),
+      marketplaces: listMarketplaces(),
+    }));
+
+    this.app.get('/zcode/plugins/available', async (req, reply) => {
+      const id = String((req.query as any)?.marketplace ?? '');
+      try {
+        return { marketplace: id, plugins: listAvailablePlugins(id) };
+      } catch (error) {
+        await reply.code(400).send({ error: (error as Error).message });
+      }
+    });
+
+    this.app.post('/zcode/plugins/marketplace', async (req, reply) => {
+      const body = (req.body ?? {}) as { source?: string };
+      try {
+        const output = addMarketplace(body.source ?? '');
+        this.store.appendAudit({ actor: 'owner', decision: 'allow', resultSummary: `marketplace added: ${body.source}` });
+        return { ok: true, output: output.slice(-400) };
+      } catch (error) {
+        await reply.code(400).send({ error: String((error as Error).message).slice(0, 400) });
+      }
+    });
+
+    this.app.post('/zcode/plugins/install', async (req, reply) => {
+      const body = (req.body ?? {}) as { ref?: string };
+      try {
+        const output = installPlugin(body.ref ?? '');
+        this.store.appendAudit({ actor: 'owner', decision: 'allow', resultSummary: `plugin installed: ${body.ref}` });
+        return { ok: true, output: output.slice(-400) };
+      } catch (error) {
+        await reply.code(400).send({ error: String((error as Error).message).slice(0, 400) });
+      }
+    });
+
+    this.app.post('/zcode/plugins/toggle', async (req, reply) => {
+      const body = (req.body ?? {}) as { id?: string; enabled?: boolean };
+      const id = String(body.id ?? '');
+      if (!id) {
+        await reply.code(400).send({ error: 'id required' });
+        return;
+      }
+      setPluginEnabled(id, Boolean(body.enabled));
+      this.store.appendAudit({
+        actor: 'owner',
+        decision: body.enabled ? 'allow' : 'deny',
+        resultSummary: `plugin ${body.enabled ? 'enabled' : 'disabled'}: ${id}`,
+      });
+      return { ok: true };
+    });
 
     this.app.post('/autonomy/pause', async (req) => {
       const body = (req.body ?? {}) as { paused?: boolean };
@@ -1409,14 +1522,33 @@ export class HostServer {
     const modelRef =
       input.model ?? bot.model ?? this.store.getSetting<string | null>('model.default', null) ?? undefined;
     this.store.updateSession(session.id, { status: 'active' });
-    const assistant = this.store.insertMessage({
-      sessionId: session.id,
-      role: 'assistant',
-      content: '',
-      runId: run.id,
-      pending: true,
-    });
+    // The reply is streamed as SEPARATE chat messages: a blank line or a tool call closes
+    // the current segment. `assistantId === null` means the next delta opens a new message.
+    const segmenter = new MessageSegmenter();
+    let assistantId: string | null = null;
     let assistantText = '';
+    let streamedAny = false;
+    const startSegment = (initialContent = ''): string => {
+      const message = this.store.insertMessage({
+        sessionId: session.id,
+        role: 'assistant',
+        content: initialContent,
+        runId: run.id,
+        pending: true,
+      });
+      assistantId = message.id;
+      return message.id;
+    };
+    const closeSegment = (): void => {
+      if (!assistantId) return;
+      const text = assistantText.replace(/\s+$/, '');
+      if (text) this.store.updateMessage(assistantId, text, false);
+      else this.store.deleteMessage(assistantId);
+      assistantText = '';
+      assistantId = null;
+    };
+    // Immediate visible ack: the bubble exists (and says so) before the CLI even boots.
+    startSegment('Working on it…');
     const prompt = composePrompt({
       botName: bot.name,
       userText: input.text,
@@ -1440,13 +1572,21 @@ export class HostServer {
           this.store.insertRunEvent(run.id, event.payload.seq, event.type, event.payload);
           this.broadcast('run.event', event.payload);
           if (event.type === 'assistant.delta') {
-            assistantText += String(event.payload.text ?? '');
-            this.store.updateMessage(assistant.id, assistantText, true);
+            const text = String(event.payload.text ?? '');
+            if (!text) return;
+            streamedAny = true;
+            const id = assistantId ?? startSegment();
+            assistantId = id;
+            assistantText += text;
+            this.store.updateMessage(id, assistantText, true);
             this.broadcast('message.delta', {
-              messageId: assistant.id,
+              messageId: id,
               sessionId: session.id,
-              text: event.payload.text,
+              text,
             });
+            if (segmenter.feed(text)) closeSegment();
+          } else if (event.type === 'tool.use') {
+            closeSegment();
           }
         },
         onSpawn: (pid) => this.store.updateRun(run.id, { pid }),
@@ -1455,21 +1595,33 @@ export class HostServer {
       if (result.sessionId) {
         this.store.updateSession(session.id, { zcodeSessionId: result.sessionId });
       }
-      if (!assistantText && result.response) assistantText = result.response;
-      this.store.updateMessage(assistant.id, assistantText || '(no response)', false);
+      closeSegment();
+      if (!streamedAny && result.response) {
+        this.store.insertMessage({
+          sessionId: session.id,
+          role: 'assistant',
+          content: result.response,
+          runId: run.id,
+          pending: false,
+        });
+      }
 
       const failed = result.timedOut || (result.exitCode !== 0 && !result.response);
       const status = result.timedOut ? 'failed' : failed ? 'failed' : 'completed';
-      this.store.updateRun(run.id, {
-        status,
-        exitCode: result.exitCode,
-        endedAt: new Date().toISOString(),
-        usageJson: result.usage ? JSON.stringify(result.usage) : undefined,
-        model: result.model,
-        errorText: failed ? result.stderrTail.slice(-2000) : undefined,
-        errorCode: result.timedOut ? 'timeout' : failed ? 'run_failed' : undefined,
-      });
-      if (run.task_id) {
+      // An owner interrupt already marked the run cancelled — keep that status.
+      const wasCancelled = this.store.getRun(run.id)?.status === 'cancelled';
+      if (!wasCancelled) {
+        this.store.updateRun(run.id, {
+          status,
+          exitCode: result.exitCode,
+          endedAt: new Date().toISOString(),
+          usageJson: result.usage ? JSON.stringify(result.usage) : undefined,
+          model: result.model,
+          errorText: failed ? result.stderrTail.slice(-2000) : undefined,
+          errorCode: result.timedOut ? 'timeout' : failed ? 'run_failed' : undefined,
+        });
+      }
+      if (run.task_id && !wasCancelled) {
         const task = this.store.getTask(run.task_id);
         const pendingWait = this.store.listTaskWaits(run.task_id).some((wait) => wait.status === 'pending');
         if (task && task.status === 'running' && task.origin === 'chat' && !pendingWait) {
@@ -1487,13 +1639,22 @@ export class HostServer {
       this.broadcast('run.finished', {
         runId: run.id,
         sessionId: session.id,
-        status,
+        status: wasCancelled ? 'cancelled' : status,
         exitCode: result.exitCode,
         stderrTail: result.stderrTail.slice(-1000),
       });
+      // Deliver anything the owner queued while this run was executing.
+      void this.drainQueuedMessages(session, bot).catch((error) =>
+        log.error({ error, sessionId: session.id }, 'queue drain failed'),
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.store.updateMessage(assistant.id, `Run failed: ${message}`, false);
+      if (assistantId) {
+        this.store.updateMessage(assistantId, assistantText || `Run failed: ${message}`, false);
+        assistantId = null;
+      } else {
+        this.store.insertMessage({ sessionId: session.id, role: 'assistant', content: `Run failed: ${message}`, runId: run.id, pending: false });
+      }
       this.store.updateRun(run.id, {
         status: 'failed',
         endedAt: new Date().toISOString(),
@@ -1505,8 +1666,27 @@ export class HostServer {
     }
   }
 
-  private async resumeAfterApproval(approval: any): Promise<void> {
-    if (!approval.run_id) return;
+  /**
+   * Owner messages queued while a run was executing are delivered as one follow-up turn:
+   * marked delivered, then resumed into the same session. Progress questions get answered
+   * here without having interrupted the original work.
+   */
+  private async drainQueuedMessages(session: any, bot: any): Promise<void> {
+    const queued = this.store.listQueuedMessages(session.id);
+    if (!queued.length) return;
+    if (this.store.findActiveRunForSession(session.id)) return; // a follow-up run is already active
+    this.store.markQueuedMessagesDelivered(session.id);
+    const prompt =
+      `While you were working, the owner sent these messages:\n` +
+      queued.map((message) => `- ${message.content}`).join('\n') +
+      `\n\nAnswer any questions (progress included) and apply any new instructions, based on what has already been done. Do not repeat completed steps.`;
+    const run = this.store.createRun({ sessionId: session.id, botId: bot.id, mode: 'guarded', prompt });
+    this.store.insertMessage({ sessionId: session.id, role: 'system', content: 'Owner follow-ups delivered', runId: run.id });
+    this.broadcast('run.started', { runId: run.id, sessionId: session.id, botId: bot.id, followUp: true });
+    await this.executeRun({ run, session, bot, text: prompt, isNew: false });
+  }
+
+  private async resumeAfterApproval(approval: any): Promise<void> {    if (!approval.run_id) return;
     const oldRun = this.store.getRun(approval.run_id);
     if (!oldRun) return;
     if (oldRun.task_id) {

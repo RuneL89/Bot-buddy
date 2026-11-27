@@ -3,6 +3,18 @@
 Date: 2026-11-27 (updated)
 State: **usable on this machine**; owner-only integrations remaining.
 
+## Added 2026-11-27 (part 2 — owner-requested fixes, all verified live in the UI)
+
+| Area | Evidence |
+|---|---|
+| **Plugins & MCP manager** | Settings section lists every ZCode plugin (enabled state, toggle) and every MCP server (command, env key names only; core `botbuddy-*` protected from removal); add MCP by name+command, browse marketplaces with plugin counts, install plugins by ref. Backed by `zcode-config.ts` (backup-before-every-write, atomic); 7 unit tests. |
+| **Vault Remove fix** | Root cause: the renderer proxy sent `content-type: application/json` on bodyless DELETEs → Fastify 400 `FST_ERR_CTP_EMPTY_JSON_BODY`, silently swallowed. Fixed (content-type only with a body) + success/error toasts; verified by a real mouse click deleting a card (count 1→0) and the skill remove path. |
+| **Chat messages split** | Replies now arrive as separate bubbles: a blank line or a tool call closes the current message (`MessageSegmenter`, 5 unit tests). Verified live: counts arrived as one bubble per paragraph; file listing arrived post-tool as its own bubble. |
+| **Instant ack** | Sending shows "Working on it…" immediately (persisted pending message + renderer optimistic bubble). |
+| **Mid-execution follow-ups** | Composer stays live during runs: plain send = **Queue** (badge on the bubble; delivered as one follow-up turn right after the run — verified: queued questions answered with "the last number was 8"); **Stop & redirect** cancels the run and starts fresh — verified: reload loop cancelled at Reload 10, fresh run replied exactly "STOPPED". |
+
+56 host tests green; full typecheck + build clean.
+
 ## Added 2026-11-27 (solo build, all verified live)
 
 | Area | Evidence |

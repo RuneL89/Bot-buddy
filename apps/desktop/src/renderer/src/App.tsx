@@ -15,6 +15,7 @@ interface Message {
   content: string;
   createdAt: string;
   pending?: boolean;
+  queued?: boolean;
 }
 
 interface Approval {
@@ -99,14 +100,22 @@ function ModelSelect({
   value,
   onChange,
   title,
+  onOpen,
 }: {
   inventory: ModelInventory | null;
   value: string;
   onChange: (value: string) => void;
   title?: string;
+  onOpen?: () => void;
 }) {
   return (
-    <select className="model-select" title={title ?? 'Model'} value={value} onChange={(e) => onChange(e.target.value)}>
+    <select
+      className="model-select"
+      title={title ?? 'Model'}
+      value={value}
+      onFocus={onOpen}
+      onChange={(e) => onChange(e.target.value)}
+    >
       <option value="">Model: automatic</option>
       {(inventory?.providers ?? [])
         .filter((provider) => provider.enabled)
@@ -181,7 +190,7 @@ export default function App() {
   const [sessions, setSessions] = useState<any[]>([]);
   const [sessionId, setSessionId] = useState('');
   const [messages, setMessages] = useState<Message[]>([]);
-  const [streaming, setStreaming] = useState('');
+  const [streamingMap, setStreamingMap] = useState<Record<string, string>>({});
   const [running, setRunning] = useState(false);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [activity, setActivity] = useState<ActivityItem[]>([]);
@@ -226,28 +235,46 @@ export default function App() {
   const [feed, setFeed] = useState<any[]>([]);
   const [shotUrls, setShotUrls] = useState<Record<string, string>>({});
   const [paused, setPaused] = useState(false);
+  const [sending, setSending] = useState(false);
   const [approvalHistory, setApprovalHistory] = useState<any[]>([]);
   const [openTask, setOpenTask] = useState('');
   const [timeline, setTimeline] = useState<any>(null);
   const [onboardingStep, setOnboardingStep] = useState(-1);
+  const [mcpServers, setMcpServers] = useState<any[]>([]);
+  const [installedPlugins, setInstalledPlugins] = useState<any[]>([]);
+  const [marketplaces, setMarketplaces] = useState<any[]>([]);
+  const [selectedMarketplace, setSelectedMarketplace] = useState('');
+  const [availablePlugins, setAvailablePlugins] = useState<any[]>([]);
+  const [mcpName, setMcpName] = useState('');
+  const [mcpCommand, setMcpCommand] = useState('');
+  const [mcpArgs, setMcpArgs] = useState('');
+  const [marketplaceSource, setMarketplaceSource] = useState('');
+  const [zcodeBusy, setZcodeBusy] = useState(false);
 
   const sessionRef = useRef('');
   const initialized = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
+  const messagesRef = useRef<Message[]>([]);
 
   useEffect(() => {
     sessionRef.current = sessionId;
   }, [sessionId]);
 
+  /** Model inventory is small and read-only — safe to re-fetch whenever the UI needs it. */
+  const loadModels = async () => {
+    try {
+      const inventory = await api.request({ path: '/models' });
+      setModelInventory(inventory);
+      setGlobalModel(inventory?.globalDefault ?? '');
+    } catch {
+      /* host not ready yet — refreshState retries at boot, and onFocus refetches */
+    }
+  };
+
   useEffect(() => {
-    api
-      .request({ path: '/models' })
-      .then((inventory) => {
-        setModelInventory(inventory);
-        setGlobalModel(inventory?.globalDefault ?? '');
-      })
-      .catch(() => {});
+    void loadModels();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const saveGlobalModel = async (value: string) => {
@@ -269,6 +296,102 @@ export default function App() {
   const loadApprovalHistory = async () => {
     const all = await api.request({ path: '/approvals' });
     setApprovalHistory((all ?? []).filter((item: any) => item.status !== 'pending').slice(0, 20));
+  };
+
+  const loadZcodeExtensions = async () => {
+    try {
+      const mcp = await api.request({ path: '/zcode/mcp' });
+      setMcpServers(mcp?.servers ?? []);
+      const plugins = await api.request({ path: '/zcode/plugins' });
+      setInstalledPlugins(plugins?.installed ?? []);
+      setMarketplaces(plugins?.marketplaces ?? []);
+    } catch {
+      /* host not ready */
+    }
+  };
+
+  const openMarketplace = async (id: string) => {
+    setSelectedMarketplace(id);
+    setAvailablePlugins([]);
+    if (!id) return;
+    try {
+      const result = await api.request({ path: `/zcode/plugins/available?marketplace=${encodeURIComponent(id)}` });
+      setAvailablePlugins(result?.plugins ?? []);
+    } catch (error) {
+      setToast(String(error).slice(0, 120));
+    }
+  };
+
+  const addMcpServerForm = async () => {
+    if (!mcpName.trim() || !mcpCommand.trim()) return;
+    setZcodeBusy(true);
+    try {
+      await api.request({
+        path: '/zcode/mcp',
+        method: 'POST',
+        body: {
+          name: mcpName.trim(),
+          command: mcpCommand.trim(),
+          args: mcpArgs.trim() ? mcpArgs.trim().split(/\s+/) : [],
+        },
+      });
+      setMcpName('');
+      setMcpCommand('');
+      setMcpArgs('');
+      await loadZcodeExtensions();
+      setToast(`MCP server "${mcpName.trim()}" added — new chats can use it`);
+    } catch (error) {
+      setToast(String(error).slice(0, 160));
+    } finally {
+      setZcodeBusy(false);
+    }
+  };
+
+  const removeMcpServerForm = async (name: string) => {
+    setZcodeBusy(true);
+    try {
+      await api.request({ path: `/zcode/mcp/${encodeURIComponent(name)}`, method: 'DELETE' });
+      await loadZcodeExtensions();
+      setToast(`MCP server "${name}" removed`);
+    } catch (error) {
+      setToast(String(error).slice(0, 160));
+    } finally {
+      setZcodeBusy(false);
+    }
+  };
+
+  const addMarketplaceForm = async () => {
+    if (!marketplaceSource.trim()) return;
+    setZcodeBusy(true);
+    try {
+      await api.request({ path: '/zcode/plugins/marketplace', method: 'POST', body: { source: marketplaceSource.trim() } });
+      setMarketplaceSource('');
+      await loadZcodeExtensions();
+      setToast('Marketplace added');
+    } catch (error) {
+      setToast(String(error).slice(0, 160));
+    } finally {
+      setZcodeBusy(false);
+    }
+  };
+
+  const installPluginForm = async (ref: string) => {
+    setZcodeBusy(true);
+    try {
+      await api.request({ path: '/zcode/plugins/install', method: 'POST', body: { ref } });
+      await loadZcodeExtensions();
+      await openMarketplace(selectedMarketplace);
+      setToast(`Installed ${ref} — new chats can use it`);
+    } catch (error) {
+      setToast(String(error).slice(0, 160));
+    } finally {
+      setZcodeBusy(false);
+    }
+  };
+
+  const togglePlugin = async (id: string, enabled: boolean) => {
+    await api.request({ path: '/zcode/plugins/toggle', method: 'POST', body: { id, enabled } });
+    await loadZcodeExtensions();
   };
 
   const openTimeline = async (taskId: string) => {
@@ -313,6 +436,7 @@ export default function App() {
     setBots(state.bots ?? []);
     const pending = await api.request({ path: '/approvals?status=pending' });
     setApprovals(pending ?? []);
+    void loadModels(); // part of the retried bootstrap so a host restart can't leave the picker empty
     const bot = state.bots?.[0];
     if (!bot) return;
     setActiveBot(bot.id);
@@ -329,7 +453,7 @@ export default function App() {
 
   const loadSession = async (id: string) => {
     setSessionId(id);
-    setStreaming('');
+    setStreamingMap({});
     const list = await api.request({ path: `/messages?sessionId=${id}` });
     setMessages(list ?? []);
   };
@@ -338,11 +462,12 @@ export default function App() {
     if (!id) return;
     const list = await api.request({ path: `/messages?sessionId=${id}` });
     setMessages(list ?? []);
-    setStreaming('');
+    setStreamingMap({});
   };
 
   useEffect(() => {
     const offReady = api.onHostReady(() => {
+      setHostError(''); // the host can come ready later (respawn) — never leave the error splash stuck
       setReady(true);
       void refreshState();
     });
@@ -355,10 +480,47 @@ export default function App() {
         setApprovals((prev) => prev.filter((item) => item.id !== data.id));
       } else if (event === 'run.started') {
         setRunning(true);
-        setStreaming('');
+        setStreamingMap({});
         pushActivity({ kind: 'status', title: 'Bot started a turn' });
       } else if (event === 'message.delta') {
-        if (data.sessionId === sessionRef.current) setStreaming((prev) => prev + data.text);
+        // One streaming bubble per message id — the host closes a message at paragraph
+        // and tool boundaries and starts the next one, so replies arrive as separate
+        // bubbles. Deltas for rows already in the list fold into that row instead.
+        if (data.sessionId === sessionRef.current) {
+          const exists = messagesRef.current.some((m) => m.id === data.messageId);
+          if (exists) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === data.messageId
+                  ? {
+                      ...m,
+                      content: (m.content === 'Working on it…' ? '' : m.content) + (data.text ?? ''),
+                      pending: true,
+                    }
+                  : m,
+              ),
+            );
+          } else {
+            setStreamingMap((prev) => ({ ...prev, [data.messageId]: (prev[data.messageId] ?? '') + (data.text ?? '') }));
+          }
+        }
+      } else if (event === 'message.queued') {
+        if (data.sessionId === sessionRef.current) {
+          setMessages((prev) =>
+            prev.some((m) => m.id === data.messageId)
+              ? prev
+              : [
+                  ...prev,
+                  {
+                    id: data.messageId,
+                    role: 'user',
+                    content: data.text,
+                    createdAt: new Date().toISOString(),
+                    queued: true,
+                  },
+                ],
+          );
+        }
       } else if (event === 'run.event') {
         if (data.type === 'tool.use') {
           pushActivity({
@@ -427,7 +589,11 @@ export default function App() {
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
-  }, [messages, streaming]);
+  }, [messages, streamingMap]);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   useEffect(() => {
     if (tab === 'tasks') void api.request({ path: '/tasks' }).then((value) => setTasks(value ?? []));
@@ -456,6 +622,7 @@ export default function App() {
       void api
         .request({ path: '/settings/approvalMode' })
         .then((value) => setApprovalMode(value?.value ?? 'auto_review'));
+      void loadZcodeExtensions();
     }
   }, [tab]);
 
@@ -570,9 +737,14 @@ export default function App() {
   };
 
   const removeVault = async (id: string) => {
-    await api.request({ path: `/vault/${id}`, method: 'DELETE' });
-    setVaultCards(await api.request({ path: '/vault/cards' }));
-    setVaultLogins(await api.request({ path: '/vault/logins' }));
+    try {
+      await api.request({ path: `/vault/${id}`, method: 'DELETE' });
+      setVaultCards(await api.request({ path: '/vault/cards' }));
+      setVaultLogins(await api.request({ path: '/vault/logins' }));
+      setToast('Removed from the vault');
+    } catch (error) {
+      setToast(`Vault remove failed: ${String(error).slice(0, 120)}`);
+    }
   };
 
   const saveApprovalMode = async (mode: string) => {
@@ -599,21 +771,54 @@ export default function App() {
   };
 
   const removeSkill = async (id: string) => {
-    await api.request({ path: `/skills/${id}`, method: 'DELETE' });
-    setSkills(await api.request({ path: '/skills' }));
+    try {
+      await api.request({ path: `/skills/${id}`, method: 'DELETE' });
+      setSkills(await api.request({ path: '/skills' }));
+      setToast('Skill removed');
+    } catch (error) {
+      setToast(`Skill remove failed: ${String(error).slice(0, 120)}`);
+    }
   };
 
-  const send = async () => {
+  const send = async (interrupt = false) => {
     const text = composer.trim();
-    if (!text || running || !activeBot) return;
+    if (!text || !activeBot || sending) return;
+    setSending(true);
+    try {
+      await doSend(text, interrupt);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const doSend = async (text: string, interrupt: boolean) => {
     setComposer('');
     setTab('chat');
+    // While a run is active: plain send = queue (host answers right after the current
+    // step); interrupt = cancel the run and start fresh with this instruction.
+    if (running && !interrupt) {
+      try {
+        const result = await api.request({
+          path: '/chat',
+          method: 'POST',
+          body: { botId: activeBot, text, sessionId: sessionId || undefined, interrupt: false },
+        });
+        if (!sessionId) setSessionId(result.sessionId);
+        sessionRef.current = result.sessionId;
+        setToast('Queued — Buddy answers after the current step');
+      } catch (error) {
+        setToast(`Queue failed: ${String(error).slice(0, 120)}`);
+      }
+      return;
+    }
     setRunning(true);
-    setStreaming('');
-    setMessages((prev) => [
-      ...prev,
-      { id: `local-${Date.now()}`, role: 'user', content: text, createdAt: new Date().toISOString() },
-    ]);
+    setStreamingMap({});
+    if (!running || interrupt) {
+      setMessages((prev) => [
+        ...prev,
+        { id: `local-${Date.now()}`, role: 'user', content: text, createdAt: new Date().toISOString() },
+      ]);
+    }
     try {
       const result = await api.request({
         path: '/chat',
@@ -624,6 +829,7 @@ export default function App() {
           sessionId: sessionId || undefined,
           mode: 'guarded',
           model: chatModel || undefined,
+          interrupt,
         },
       });
       if (!sessionId) setSessionId(result.sessionId);
@@ -755,7 +961,7 @@ export default function App() {
               onClick={() => {
                 setSessionId('');
                 setMessages([]);
-                setStreaming('');
+                setStreamingMap({});
                 setTab('chat');
                 textRef.current?.focus();
               }}
@@ -815,7 +1021,7 @@ export default function App() {
         {tab === 'chat' ? (
           <div className="chat-shell">
             <div className="messages" ref={scrollRef}>
-              {messages.length === 0 && !streaming ? (
+              {messages.length === 0 && Object.keys(streamingMap).length === 0 ? (
                 <div className="welcome">
                   <Mascot size={76} />
                   <h2>Hey, I'm Buddy.</h2>
@@ -842,26 +1048,23 @@ export default function App() {
                 <div key={message.id} className={`bubble-row ${message.role}`}>
                   {message.role === 'assistant' ? <Mascot size={28} /> : null}
                   <div className={`bubble ${message.role} ${message.pending ? 'pending' : ''}`}>
+                    {message.queued ? <Badge tone="warn">queued</Badge> : null}
                     {message.content || (message.pending ? '…' : '')}
                   </div>
                 </div>
               ))}
 
-              {streaming ? (
-                <div className="bubble-row assistant">
+              {Object.entries(streamingMap).map(([messageId, text]) => (
+                <div key={messageId} className="bubble-row assistant">
                   <Mascot size={28} listening />
-                  <div className="bubble assistant streaming">{streaming}</div>
+                  <div className="bubble assistant streaming">{text}</div>
                 </div>
-              ) : null}
+              ))}
 
-              {running && !streaming ? (
+              {running && Object.keys(streamingMap).length === 0 ? (
                 <div className="bubble-row assistant">
                   <Mascot size={28} listening />
-                  <div className="bubble assistant thinking">
-                    <span className="dot" />
-                    <span className="dot" />
-                    <span className="dot" />
-                  </div>
+                  <div className="bubble assistant streaming">Working on it…</div>
                 </div>
               ) : null}
             </div>
@@ -913,6 +1116,7 @@ export default function App() {
                     inventory={modelInventory}
                     value={chatModel}
                     onChange={pickChatModel}
+                    onOpen={() => void loadModels()}
                     title="Model for this chat (automatic = ZCode default)"
                   />
                   <label className={`elevate ${elevated ? 'on' : ''}`} title="Allow sends and ordinary writes for this task">
@@ -923,8 +1127,18 @@ export default function App() {
                     />
                     Do anything
                   </label>
-                  <button className="send-btn" disabled={!composer.trim() || running} onClick={() => void send()}>
-                    {running ? 'Working' : 'Send'}
+                  {running ? (
+                    <button
+                      className="btn danger"
+                      disabled={!composer.trim()}
+                      title="Cancel the current run and start fresh with this instruction"
+                      onClick={() => void send(true)}
+                    >
+                      Stop &amp; redirect
+                    </button>
+                  ) : null}
+                  <button className="send-btn" disabled={!composer.trim()} onClick={() => void send()}>
+                    {running ? 'Queue' : 'Send'}
                   </button>
                 </div>
               </div>
@@ -1110,6 +1324,7 @@ export default function App() {
                   inventory={modelInventory}
                   value={codingModel}
                   onChange={pickCodingModel}
+                  onOpen={() => void loadModels()}
                   title="Model for this coding run (automatic = ZCode default)"
                 />
               </div>
@@ -1226,7 +1441,12 @@ export default function App() {
                 Pick any provider and model already connected in ZCode — keys stay inside ZCode and are never
                 read by Bot Buddy. "Automatic" uses ZCode's own default.
               </p>
-              <ModelSelect inventory={modelInventory} value={globalModel} onChange={(value) => void saveGlobalModel(value)} />
+              <ModelSelect
+                inventory={modelInventory}
+                value={globalModel}
+                onChange={(value) => void saveGlobalModel(value)}
+                onOpen={() => void loadModels()}
+              />
               <p className="muted">
                 ZCode default right now: {modelInventory?.currentDefault ?? 'automatic fallback'}
                 {chatModel ? ` · this chat pins ${chatModel}` : ''}
@@ -1433,6 +1653,109 @@ export default function App() {
             </section>
 
             <section className="settings-card">
+              <h3>Plugins &amp; MCP servers</h3>
+              <p className="muted">
+                Everything Bot Buddy's agent runs can use: ZCode plugins and MCP servers. Changes apply to new
+                chats; core Bot Buddy servers cannot be removed here.
+              </p>
+
+              <div className="sub-title">MCP servers</div>
+              <div className="memory-list">
+                {mcpServers.map((server) => (
+                  <div key={server.name} className="memory-item">
+                    <Badge tone={server.botbuddy ? 'cyan' : 'neutral'}>
+                      {server.botbuddy ? 'core' : 'mcp'}
+                    </Badge>
+                    <span className="mcp-name">
+                      <strong>{server.name}</strong>
+                      <span className="mcp-cmd">{server.command} {server.args.join(' ')}</span>
+                      {server.envKeys.length ? <span className="mcp-cmd">env: {server.envKeys.join(', ')}</span> : null}
+                    </span>
+                    <button
+                      className="link-btn"
+                      disabled={zcodeBusy || server.botbuddy}
+                      title={server.botbuddy ? 'Core Bot Buddy servers cannot be removed' : 'Remove server'}
+                      onClick={() => void removeMcpServerForm(server.name)}
+                    >
+                      remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <div className="row wrap">
+                <input value={mcpName} placeholder="name (e.g. my-server)" onChange={(event) => setMcpName(event.target.value)} />
+                <input value={mcpCommand} placeholder="command (e.g. node)" onChange={(event) => setMcpCommand(event.target.value)} />
+                <input value={mcpArgs} placeholder="args (space separated)" onChange={(event) => setMcpArgs(event.target.value)} />
+                <button className="btn primary" disabled={zcodeBusy} onClick={() => void addMcpServerForm()}>
+                  Add MCP server
+                </button>
+              </div>
+
+              <div className="sub-title">Installed plugins</div>
+              <div className="memory-list">
+                {installedPlugins.map((plugin) => (
+                  <div key={plugin.id} className="memory-item">
+                    <Badge tone={plugin.enabled ? 'cyan' : 'neutral'}>{plugin.enabled ? 'on' : 'off'}</Badge>
+                    <span>
+                      <strong>{plugin.name}</strong> v{plugin.version} <span className="muted">· {plugin.marketplace}</span>
+                    </span>
+                    <button className="link-btn" disabled={zcodeBusy} onClick={() => void togglePlugin(plugin.id, !plugin.enabled)}>
+                      {plugin.enabled ? 'disable' : 'enable'}
+                    </button>
+                  </div>
+                ))}
+                {installedPlugins.length === 0 ? <div className="muted">No plugins installed.</div> : null}
+              </div>
+
+              <div className="sub-title">Marketplaces</div>
+              <div className="row wrap">
+                <select
+                  className="mode-select"
+                  value={selectedMarketplace}
+                  onChange={(event) => void openMarketplace(event.target.value)}
+                >
+                  <option value="">Browse a marketplace…</option>
+                  {marketplaces.map((marketplace) => (
+                    <option key={marketplace.id} value={marketplace.id}>
+                      {marketplace.name} ({marketplace.pluginCount})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  value={marketplaceSource}
+                  placeholder="add marketplace: path or repo URL"
+                  onChange={(event) => setMarketplaceSource(event.target.value)}
+                />
+                <button className="btn ghost" disabled={zcodeBusy} onClick={() => void addMarketplaceForm()}>
+                  Add marketplace
+                </button>
+              </div>
+              {selectedMarketplace ? (
+                <div className="memory-list">
+                  {availablePlugins.map((plugin) => (
+                    <div key={`${plugin.marketplace}:${plugin.name}`} className="memory-item">
+                      <Badge tone={plugin.installed ? 'cyan' : 'neutral'}>{plugin.installed ? 'installed' : 'available'}</Badge>
+                      <span className="mcp-name">
+                        <strong>{plugin.name}</strong>
+                        <span className="mcp-cmd">{plugin.description}</span>
+                      </span>
+                      {!plugin.installed ? (
+                        <button
+                          className="btn primary"
+                          disabled={zcodeBusy}
+                          onClick={() => void installPluginForm(`${plugin.name}@${plugin.marketplace}`)}
+                        >
+                          Install
+                        </button>
+                      ) : null}
+                    </div>
+                  ))}
+                  {availablePlugins.length === 0 ? <div className="muted">Loading plugins…</div> : null}
+                </div>
+              ) : null}
+            </section>
+
+            <section className="settings-card">
               <h3>Other connections</h3>
               <p className="muted">
                 The dedicated Chrome profile launches on first browser use. ArtCraft office apps and REA
@@ -1470,7 +1793,12 @@ export default function App() {
                 <p className="muted">
                   Use any model already connected in ZCode — the keys stay inside ZCode. "Automatic" is fine.
                 </p>
-                <ModelSelect inventory={modelInventory} value={globalModel} onChange={(value) => void saveGlobalModel(value)} />
+                <ModelSelect
+                inventory={modelInventory}
+                value={globalModel}
+                onChange={(value) => void saveGlobalModel(value)}
+                onOpen={() => void loadModels()}
+              />
                 <div className="onboard-actions">
                   <button className="btn primary" onClick={() => setOnboardingStep(2)}>
                     Next

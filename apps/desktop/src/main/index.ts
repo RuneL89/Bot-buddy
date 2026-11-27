@@ -1,5 +1,5 @@
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   BrowserWindow,
@@ -100,7 +100,7 @@ async function ensureHost(): Promise<HostInfo> {
     scheduleRespawn();
   });
 
-  const deadline = Date.now() + 25_000;
+  const deadline = Date.now() + 40_000; // cold tsx boots can be slow under load
   while (Date.now() < deadline) {
     await delay(400);
     const info = readHostInfo();
@@ -338,6 +338,16 @@ function createWindow(): void {
   });
 
   mainWindow.on('ready-to-show', () => mainWindow?.show());
+  mainWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+    try {
+      appendFileSync(
+        path.join(localAppData, 'Bot Buddy', 'logs', 'renderer.log'),
+        `${new Date().toISOString()} [${level}] ${message} (${sourceId}:${line})\n`,
+      );
+    } catch {
+      /* ignore */
+    }
+  });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('http://') || url.startsWith('https://')) void shell.openExternal(url);
     return { action: 'deny' };
@@ -366,27 +376,23 @@ function registerIpc(): void {
 
   ipcMain.handle('host:request', async (_event, payload: { path: string; method?: string; body?: unknown }) => {
     if (!hostInfo) throw new Error('host not ready');
-    const response = await fetch(`${hostInfo.url}${payload.path}`, {
-      method: payload.method ?? 'GET',
-      headers: {
-        authorization: `Bearer ${hostInfo.token}`,
-        'content-type': 'application/json',
-      },
-      body: payload.body === undefined ? undefined : JSON.stringify(payload.body),
-    });
+    const doFetch = (info: HostInfo) =>
+      fetch(`${info.url}${payload.path}`, {
+        method: payload.method ?? 'GET',
+        headers: {
+          authorization: `Bearer ${info.token}`,
+          // content-type only with a body — Fastify rejects empty JSON bodies (DELETE!)
+          ...(payload.body === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+        body: payload.body === undefined ? undefined : JSON.stringify(payload.body),
+      });
+    const response = await doFetch(hostInfo);
     if (response.status === 401) {
       // host.json was rewritten (host restarted) — retry once with fresh discovery info.
       const fresh = readHostInfo();
       if (fresh) {
         hostInfo = fresh;
-        const retry = await fetch(`${hostInfo.url}${payload.path}`, {
-          method: payload.method ?? 'GET',
-          headers: {
-            authorization: `Bearer ${hostInfo.token}`,
-            'content-type': 'application/json',
-          },
-          body: payload.body === undefined ? undefined : JSON.stringify(payload.body),
-        });
+        const retry = await doFetch(hostInfo);
         const retryText = await retry.text();
         if (!retry.ok) throw new Error(retryText || `HTTP ${retry.status}`);
         return retryText ? JSON.parse(retryText) : null;
