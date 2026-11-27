@@ -1,0 +1,14 @@
+{
+  "name": "botbuddy-local",
+  "description": "Local Bot Buddy plugins (approval bridge, local tooling).",
+  "owner": { "name": "Bot Buddy" },
+  "plugins": [
+    {
+      "name": "botbuddy-hooks",
+      "source": "./botbuddy-hooks",
+      "version": "0.1.1",
+      "description": "Bot Buddy approval bridge hooks (PreToolUse policy enforcement).",
+      "category": "utilities"
+    }
+  ]
+}

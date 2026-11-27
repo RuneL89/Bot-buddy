@@ -1,0 +1,32 @@
+export {};
+
+interface BotBuddyHostEvent {
+  event: string;
+  data: any;
+}
+
+declare global {
+  interface Window {
+    botbuddy: {
+      request(payload: { path: string; method?: string; body?: unknown }): Promise<any>;
+      fileUrl(file: string): Promise<string>;
+      getInfo(): Promise<{
+        version: string;
+        electron: string;
+        node: string;
+        platform: string;
+        docsHome: string;
+      }>;
+      pickFolder(): Promise<string | null>;
+      onEvent(callback: (event: BotBuddyHostEvent) => void): () => void;
+      onNavigate(callback: (tab: string) => void): () => void;
+      onHostReady(callback: (info: { version?: string }) => void): () => void;
+      onHostError(callback: (message: string) => void): () => void;
+      window: {
+        minimize(): void;
+        maximize(): void;
+        close(): void;
+      };
+    };
+  }
+}

@@ -1,0 +1,26 @@
+# dependencies / builds
+node_modules/
+dist/
+out/
+build/
+release/
+
+# local runtime state (status JSONs, evidence, screenshots, config backups) — stays on this machine
+.state/
+
+# local ZCode workspace data (session plans etc.)
+.zcode/
+
+# secrets / machine config — never commit
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+plugins/marketplace.local.json
+
+# misc
+*.log
+.DS_Store
+Thumbs.db

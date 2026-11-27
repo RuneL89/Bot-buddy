@@ -1,0 +1,488 @@
+import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import {
+  BrowserWindow,
+  Menu,
+  MenuItem,
+  Notification,
+  Tray,
+  app,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  nativeImage,
+  shell,
+} from 'electron';
+
+interface HostInfo {
+  url: string;
+  token: string;
+  pid: number;
+  version?: string;
+}
+
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let pendingItem: MenuItem | null = null;
+let pauseItem: MenuItem | null = null;
+let hostChild: ChildProcess | null = null;
+let hostInfo: HostInfo | null = null;
+let sseAbort: AbortController | null = null;
+let quitting = false;
+let respawnTimer: NodeJS.Timeout | null = null;
+
+const localAppData = process.env.LOCALAPPDATA ?? path.join(process.env.USERPROFILE ?? '.', 'AppData', 'Local');
+const hostInfoPath = path.join(localAppData, 'Bot Buddy', 'run', 'host.json');
+const docsHome = process.env.BOTBUDDY_DOCS ?? path.join(process.env.USERPROFILE ?? '.', 'Documents', 'Bot Buddy');
+
+function resolveNode(): string {
+  const candidates: string[] = [
+    process.env.BOTBUDDY_NODE ?? '',
+    'C:/Users/atavi/AppData/Local/zcode-tools/node-v24.22.1-win-x64/node.exe',
+    'C:/Users/atavi/AppData/Local/Programs/nodejs/node-v24.22.0-win-x64/node.exe',
+  ].filter(Boolean);
+  try {
+    const found = execFileSync('where', ['node'], { encoding: 'utf8', windowsHide: true })
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    candidates.push(...found);
+  } catch {
+    /* ignore */
+  }
+  return candidates.find((candidate) => existsSync(candidate)) ?? 'node';
+}
+
+function resolveHostDir(): string {
+  const candidates = [
+    app.isPackaged ? path.join(process.resourcesPath, 'host') : '',
+    path.resolve(process.cwd(), '../host'),
+    path.resolve(process.cwd(), 'apps/host'),
+    path.resolve(__dirname, '../../../host'),
+  ].filter(Boolean);
+  return candidates.find((dir) => existsSync(path.join(dir, 'package.json'))) ?? candidates[0];
+}
+
+function readHostInfo(): HostInfo | null {
+  try {
+    return JSON.parse(readFileSync(hostInfoPath, 'utf8')) as HostInfo;
+  } catch {
+    return null;
+  }
+}
+
+async function health(info: HostInfo): Promise<boolean> {
+  try {
+    const response = await fetch(`${info.url}/health`, { signal: AbortSignal.timeout(2000) });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureHost(): Promise<HostInfo> {
+  const existing = readHostInfo();
+  if (existing && (await health(existing))) return existing;
+
+  const hostDir = resolveHostDir();
+  const entry = app.isPackaged ? path.join(hostDir, 'dist/index.js') : path.join(hostDir, 'src/index.ts');
+  const args = app.isPackaged ? [entry] : ['--import', 'tsx', entry];
+  const node = resolveNode();
+  hostChild = spawn(node, args, {
+    cwd: hostDir,
+    env: { ...process.env, BOTBUDDY_DOCS: docsHome },
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  hostChild.on('exit', () => {
+    hostChild = null;
+    scheduleRespawn();
+  });
+
+  const deadline = Date.now() + 25_000;
+  while (Date.now() < deadline) {
+    await delay(400);
+    const info = readHostInfo();
+    if (info && (await health(info))) return info;
+  }
+  throw new Error('Bot Buddy host did not start');
+}
+
+/** Bring the host back if it dies while the app is running. */
+function scheduleRespawn(attempt = 0): void {
+  if (quitting || respawnTimer) return;
+  const backoff = Math.min(60_000, 2000 * 2 ** Math.min(attempt, 5));
+  respawnTimer = setTimeout(() => {
+    respawnTimer = null;
+    if (quitting) return;
+    void ensureHost()
+      .then((info) => {
+        hostInfo = info;
+        mainWindow?.webContents.send('host:ready', { version: info.version ?? '', respawned: true });
+        void connectEvents(info);
+      })
+      .catch(() => scheduleRespawn(attempt + 1));
+  }, backoff);
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function connectEvents(initial: HostInfo): Promise<void> {
+  sseAbort?.abort();
+  sseAbort = new AbortController();
+  const signal = sseAbort.signal;
+  let info = initial;
+
+  while (!quitting) {
+    try {
+      const response = await fetch(`${info.url}/events`, {
+        headers: { authorization: `Bearer ${info.token}` },
+        signal,
+      });
+      if (!response.ok || !response.body) throw new Error(`SSE ${response.status}`);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (!quitting) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let index = buffer.indexOf('\n\n');
+        while (index >= 0) {
+          const block = buffer.slice(0, index);
+          buffer = buffer.slice(index + 2);
+          let eventName = 'message';
+          const dataLines: string[] = [];
+          for (const line of block.split('\n')) {
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+          }
+          if (dataLines.length) {
+            try {
+              const data = JSON.parse(dataLines.join('\n'));
+              mainWindow?.webContents.send('host:event', { event: eventName, data });
+              if (eventName === 'approval.created') notifyApproval(data);
+            } catch {
+              /* ignore malformed */
+            }
+          }
+          index = buffer.indexOf('\n\n');
+        }
+      }
+    } catch {
+      if (quitting) return;
+      // The host rotates its bearer token on every boot — re-read host.json before
+      // retrying so a respawned host is picked up instead of spinning on a stale token.
+      const fresh = readHostInfo();
+      if (fresh) info = fresh;
+      await delay(1500);
+    }
+  }
+}
+
+function notifyApproval(data: any): void {
+  if (!Notification.isSupported()) return;
+  const notification = new Notification({
+    title: 'Bot Buddy needs approval',
+    body: data?.risk_summary ?? 'An action is waiting for your decision.',
+  });
+  notification.on('click', () => {
+    mainWindow?.show();
+    mainWindow?.focus();
+    mainWindow?.webContents.send('navigate', 'approvals');
+  });
+  notification.show();
+}
+
+function hostApi(endpoint: string, method = 'GET', body?: unknown): Promise<any> {
+  if (!hostInfo) return Promise.reject(new Error('host not ready'));
+  return fetch(`${hostInfo.url}${endpoint}`, {
+    method,
+    headers: { authorization: `Bearer ${hostInfo.token}`, 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(5000),
+  }).then(async (response) => {
+    const text = await response.text();
+    if (!response.ok) throw new Error(text || `HTTP ${response.status}`);
+    return text ? JSON.parse(text) : null;
+  });
+}
+
+async function setAutonomyPaused(paused: boolean): Promise<void> {
+  try {
+    if (paused) await hostApi('/runs/cancel-all', 'POST').catch(() => undefined);
+    await hostApi('/autonomy/pause', 'POST', { paused });
+    if (pauseItem) pauseItem.checked = paused;
+    const notification = new Notification({
+      title: 'Bot Buddy',
+      body: paused
+        ? 'Autonomy paused — triggers stop, writes refused. Resume from the tray.'
+        : 'Autonomy resumed.',
+    });
+    notification.show();
+  } catch {
+    /* host may be restarting */
+  }
+}
+
+function registerKillHotkey(): void {
+  try {
+    globalShortcut.register('Control+Alt+B', () => {
+      void (async () => {
+        await setAutonomyPaused(true);
+        if (!Notification.isSupported()) return;
+        new Notification({
+          title: 'Bot Buddy — kill switch',
+          body: 'All runs cancelled and autonomy paused (Ctrl+Alt+B).',
+        }).show();
+      })();
+    });
+  } catch {
+    /* registration can fail if another app owns the combo */
+  }
+}
+
+function createTray(): void {
+  const candidates = [
+    path.join(__dirname, '../../resources/tray.png'),
+    path.join(process.resourcesPath ?? '', 'tray.png'),
+  ];
+  const iconPath = candidates.find((candidate) => existsSync(candidate));
+  const icon = iconPath
+    ? nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 })
+    : nativeImage.createEmpty();
+  tray = new Tray(icon);
+  tray.setToolTip('Bot Buddy');
+  const menu = Menu.buildFromTemplate([
+    {
+      label: 'Open Bot Buddy',
+      click: () => {
+        mainWindow?.show();
+        mainWindow?.focus();
+      },
+    },
+    new MenuItem({ label: 'Pending approvals: 0', enabled: false }),
+    new MenuItem({
+      label: 'Pause autonomy',
+      type: 'checkbox',
+      checked: false,
+      click: (item) => void setAutonomyPaused(item.checked),
+    }),
+    { type: 'separator' },
+    {
+      label: 'Quit',
+      click: () => {
+        quitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  pendingItem = menu.items[1] ?? null;
+  pauseItem = menu.items[2] ?? null;
+  tray.setContextMenu(menu);
+  tray.on('click', () => {
+    mainWindow?.show();
+    mainWindow?.focus();
+  });
+}
+
+async function refreshTray(): Promise<void> {
+  if (!tray || !hostInfo) return;
+  try {
+    const response = await fetch(`${hostInfo.url}/state`, {
+      headers: { authorization: `Bearer ${hostInfo.token}` },
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!response.ok) return;
+    const state = (await response.json()) as { pendingApprovals?: number };
+    const pending = state.pendingApprovals ?? 0;
+    if (pendingItem) pendingItem.label = `Pending approvals: ${pending}`;
+    let paused = false;
+    try {
+      const autonomy = await hostApi('/autonomy');
+      paused = Boolean(autonomy?.paused);
+    } catch {
+      /* ignore */
+    }
+    if (pauseItem) pauseItem.checked = paused;
+    tray.setToolTip(
+      paused
+        ? 'Bot Buddy — autonomy PAUSED'
+        : pending
+          ? `Bot Buddy — ${pending} approval${pending === 1 ? '' : 's'} waiting`
+          : 'Bot Buddy',
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
+function createWindow(): void {
+  mainWindow = new BrowserWindow({
+    width: 1380,
+    height: 880,
+    minWidth: 1040,
+    minHeight: 680,
+    backgroundColor: '#0b0d12',
+    show: false,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.cjs'),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+    },
+  });
+
+  mainWindow.on('ready-to-show', () => mainWindow?.show());
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('http://') || url.startsWith('https://')) void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+
+  if (process.env.ELECTRON_RENDERER_URL) {
+    void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
+  } else {
+    void mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
+  }
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+function registerIpc(): void {
+  ipcMain.handle('app:info', () => ({
+    version: app.getVersion(),
+    electron: process.versions.electron,
+    node: process.versions.node,
+    platform: process.platform,
+    docsHome,
+  }));
+
+  ipcMain.handle('host:request', async (_event, payload: { path: string; method?: string; body?: unknown }) => {
+    if (!hostInfo) throw new Error('host not ready');
+    const response = await fetch(`${hostInfo.url}${payload.path}`, {
+      method: payload.method ?? 'GET',
+      headers: {
+        authorization: `Bearer ${hostInfo.token}`,
+        'content-type': 'application/json',
+      },
+      body: payload.body === undefined ? undefined : JSON.stringify(payload.body),
+    });
+    if (response.status === 401) {
+      // host.json was rewritten (host restarted) — retry once with fresh discovery info.
+      const fresh = readHostInfo();
+      if (fresh) {
+        hostInfo = fresh;
+        const retry = await fetch(`${hostInfo.url}${payload.path}`, {
+          method: payload.method ?? 'GET',
+          headers: {
+            authorization: `Bearer ${hostInfo.token}`,
+            'content-type': 'application/json',
+          },
+          body: payload.body === undefined ? undefined : JSON.stringify(payload.body),
+        });
+        const retryText = await retry.text();
+        if (!retry.ok) throw new Error(retryText || `HTTP ${retry.status}`);
+        return retryText ? JSON.parse(retryText) : null;
+      }
+    }
+    const text = await response.text();
+    if (!response.ok) throw new Error(text || `HTTP ${response.status}`);
+    return text ? JSON.parse(text) : null;
+  });
+
+  ipcMain.handle('host:fileDataUrl', async (_event, file: string) => {
+    if (!hostInfo) throw new Error('host not ready');
+    if (!/^[\w.-]+\.(png|jpg)$/i.test(String(file))) throw new Error('bad filename');
+    const response = await fetch(`${hostInfo.url}/screenshots/${encodeURIComponent(String(file))}`, {
+      headers: { authorization: `Bearer ${hostInfo.token}` },
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const buffer = Buffer.from(await response.arrayBuffer());
+    return `data:image/${String(file).endsWith('.jpg') ? 'jpeg' : 'png'};base64,${buffer.toString('base64')}`;
+  });
+
+  ipcMain.handle('dialog:pickFolder', async () => {
+    const result = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });
+    return result.canceled ? null : result.filePaths[0];
+  });
+
+  ipcMain.on('window:minimize', () => mainWindow?.minimize());
+  ipcMain.on('window:maximize', () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    else mainWindow.maximize();
+  });
+  ipcMain.on('window:close', () => mainWindow?.hide());
+}
+
+app.setAppUserModelId('com.botbuddy.app');
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(async () => {
+    Menu.setApplicationMenu(null);
+    registerIpc();
+    createWindow();
+    createTray();
+    registerKillHotkey();
+    setInterval(() => {
+      void refreshTray();
+      // Health watch: catches hosts killed externally (no child exit event fires then).
+      void (async () => {
+        if (quitting || hostChild || !hostInfo) return;
+        if (!(await health(hostInfo))) scheduleRespawn();
+      })();
+    }, 20_000);
+    try {
+      hostInfo = await ensureHost();
+      mainWindow?.webContents.send('host:ready', { version: hostInfo.version ?? '' });
+      void connectEvents(hostInfo);
+      void refreshTray();
+    } catch (error) {
+      mainWindow?.webContents.send('host:error', String(error));
+      scheduleRespawn();
+    }
+  });
+
+  app.on('will-quit', () => {
+    try {
+      globalShortcut.unregisterAll();
+    } catch {
+      /* ignore */
+    }
+  });
+
+  app.on('window-all-closed', () => {
+    // Tray app: keep running on Windows until quit.
+    if (process.platform !== 'win32') app.quit();
+  });
+
+  app.on('before-quit', () => {
+    quitting = true;
+    sseAbort?.abort();
+    if (hostChild && !hostChild.killed) {
+      try {
+        hostChild.kill();
+      } catch {
+        /* ignore */
+      }
+    }
+  });
+}

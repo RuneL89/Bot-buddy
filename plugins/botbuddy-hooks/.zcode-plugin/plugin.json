@@ -1,0 +1,8 @@
+{
+  "name": "botbuddy-hooks",
+  "version": "0.1.1",
+  "description": "Bot Buddy approval bridge hooks (PreToolUse policy enforcement).",
+  "author": { "name": "Bot Buddy" },
+  "license": "MIT",
+  "hooks": "hooks/hooks.json"
+}

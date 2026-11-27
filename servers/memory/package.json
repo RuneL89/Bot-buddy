@@ -1,0 +1,16 @@
+{
+  "name": "@botbuddy/memory",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "typecheck": "echo \"js server\"",
+    "test": "echo \"js server\"",
+    "build": "echo \"js server\"",
+    "verify": "echo \"js server\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "latest",
+    "zod": "latest"
+  }
+}

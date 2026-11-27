@@ -1,0 +1,31 @@
+{
+  "name": "@botbuddy/host",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "verify": "vitest run"
+  },
+  "dependencies": {
+    "@botbuddy/shared": "workspace:*",
+    "@modelcontextprotocol/sdk": "latest",
+    "chokidar": "latest",
+    "croner": "latest",
+    "fastify": "latest",
+    "googleapis": "latest",
+    "pino": "latest",
+    "playwright-core": "latest",
+    "zod": "latest"
+  },
+  "devDependencies": {
+    "@types/node": "latest",
+    "tsx": "latest",
+    "typescript": "latest",
+    "vitest": "latest"
+  }
+}

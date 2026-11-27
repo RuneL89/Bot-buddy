@@ -1,0 +1,27 @@
+{
+  "name": "bot-buddy",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.15.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev:host": "pnpm --filter @botbuddy/host dev",
+    "dev:desktop": "pnpm --filter @botbuddy/desktop dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "verify": "pnpm -r verify",
+    "lint": "biome check .",
+    "format": "biome format --write ."
+  },
+  "devDependencies": {
+    "@biomejs/biome": "latest",
+    "@modelcontextprotocol/sdk": "latest",
+    "googleapis": "latest",
+    "playwright-core": "latest",
+    "typescript": "latest",
+    "zod": "latest"
+  }
+}
