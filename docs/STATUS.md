@@ -13,14 +13,14 @@ State: **usable on this machine**; owner-only integrations remaining.
 | **Instant ack** | Sending shows "Working on it…" immediately (persisted pending message + renderer optimistic bubble). |
 | **Mid-execution follow-ups** | Composer stays live during runs: plain send = **Queue** (badge on the bubble; delivered as one follow-up turn right after the run — verified: queued questions answered with "the last number was 8"); **Stop & redirect** cancels the run and starts fresh — verified: reload loop cancelled at Reload 10, fresh run replied exactly "STOPPED". |
 
-56 host tests green; full typecheck + build clean.
+59 host tests green; full typecheck + build clean.
 
 ## Added 2026-11-27 (solo build, all verified live)
 
 | Area | Evidence |
 |---|---|
 | **Model selection** | `/models` inventory from ZCode config (Deepseek/Meta/Kimi/OpenRouter/Z.ai/coding-plan; keys never read); per-request → per-bot → global resolution; spawn-time `defaultModelSelection` write+restore with SHA-256 proof (file byte-identical after); run pinned to `deepseek-flash` confirmed in the CLI's own rollout log; picker in chat composer, coding form, and Settings. |
-| **Gmail watcher** | `users.history.list` poller per account (historyId persisted, 404 re-baseline); fires `email_reply` waits with UNTRUSTED-wrapped resume; email-triggered routines (from/subject-contains); `POST /routines {trigger:{kind:'email'}}`; unit tests with a fake Gmail client. Live E2E awaits owner consent (OWNER_GUIDE step 2). |
+| **Gmail watcher** | `users.history.list` poller per account (historyId persisted, 404 re-baseline); fires `email_reply` waits with UNTRUSTED-wrapped resume; email-triggered routines (from/subject-contains); `POST /routines {trigger:{kind:'email'}}`; unit tests with a fake Gmail client. Google connected live 2026-11-28 (smoke: search, send-to-self, self-delivery, calendar create/list/delete). `email_reply` race fixed: baseline (last message id) captured at wait registration, plus a durable `EmailReplyPoller` (thread probe each tick); `fireWait` is now an idempotent pending→fired transition so the watcher and poller paths can't double-resume. Live-verified end to end: register → baseline stored → new arrival → wait fired within one tick → `resumeTask` spawned a run → assistant streamed a reply → completed. A real external reply (owner's phone) remains the final natural-language proof. |
 | **Payment hardening** | One-time payment grants (120 s, single-use, bound to run+merchant+amount+card; mint requires an allowed A5 approval); `/internal/vault/card` refuses without a live grant; live API test 6/6 incl. reuse-rejected + audit. `pay_with_saved_card` re-checks the visible total before and after fill (mismatch aborts); 3DS/CAPTCHA detection → handoff + owner wait; checkout E2E 9/9 (`scripts/checkout-hardening-e2e.mjs`). |
 | **Screenshot masking** | Browser screenshots black out password/card inputs for 10 min after any login/payment fill (60,204 masked pixels verified); screenshots saved to disk and shown inline in Activity. |
 | **Browser completeness** | `tab_new/tab_select/tab_close`, `upload_file` (path-confined), auto-save downloads, `watch_page`, reconnect notify — E2E-verified. Durable host-side page-wait poller (attach-only CDP) with parse/evaluate unit tests. |

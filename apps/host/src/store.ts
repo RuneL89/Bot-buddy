@@ -1103,8 +1103,12 @@ export class Store {
       .all(routineId);
   }
 
-  fireWait(id: string): void {
-    this.db.prepare("UPDATE waits SET status = 'fired', fired_at = ? WHERE id = ?").run(nowIso(), id);
+  /** Marks a wait fired; returns false when someone else already fired/expired it (idempotent). */
+  fireWait(id: string): boolean {
+    const result = this.db
+      .prepare("UPDATE waits SET status = 'fired', fired_at = ? WHERE id = ? AND status = 'pending'")
+      .run(nowIso(), id);
+    return result.changes > 0;
   }
 
   expireWait(id: string): void {

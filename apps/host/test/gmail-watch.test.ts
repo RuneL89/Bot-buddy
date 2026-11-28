@@ -85,6 +85,7 @@ describe('gmail watcher', () => {
     expect(count).toBe(1);
     expect(fired[0]).toContain('boss@example.com');
     expect(store.getWait(wait.id).status).toBe('fired');
+    expect(store.fireWait(wait.id)).toBe(false); // idempotent — second fire is a no-op
     expect(store.getTask(task.id).status).toBe('running');
     store.close();
   });
@@ -184,6 +185,69 @@ describe('email-triggered routines', () => {
       'invoice watch',
     ]);
     expect(store.routinesForEmailTrigger('a@b.c', 'nothing')).toHaveLength(0);
+    store.close();
+  });
+});
+
+describe('email_reply poller (baseline thread change)', () => {
+  it('fires only when the thread gains a message after the baseline', async () => {
+    const { evaluateEmailReply } = await import('../src/gmail-watch.js');
+    const spec = { baseline_last_id: 'msgA' };
+    expect(evaluateEmailReply(spec, { lastMessageId: 'msgA' })).toBe(false); // unchanged
+    expect(evaluateEmailReply(spec, { lastMessageId: 'msgB' })).toBe(true); // new reply
+    expect(evaluateEmailReply({}, { lastMessageId: 'msgB' })).toBe(false); // no baseline → never fire
+    expect(evaluateEmailReply(spec, { lastMessageId: null })).toBe(false); // probe failed
+  });
+
+  it('poller fires the wait and marks the task running', async () => {
+    const { EmailReplyPoller } = await import('../src/gmail-watch.js');
+    const store = new Store(path.join(mkdtempSync(path.join(os.tmpdir(), 'botbuddy-ewp-')), 't.sqlite'));
+    const task = store.createTask({ botId: 'bot_x', title: 't', goal: 'g', origin: 'chat' });
+    store.updateTask(task.id, { status: 'waiting' });
+    const wait = store.createWait({
+      taskId: task.id,
+      kind: 'email_reply',
+      spec: { thread_id: 'thr1', baseline_last_id: 'msgA' },
+    });
+    const fired: string[] = [];
+    let probeResult: any = { lastMessageId: 'msgA' };
+    const poller = new EmailReplyPoller(store, {
+      probeThread: async () => probeResult,
+      paused: () => false,
+      fire: (w, detail) => fired.push(`${w.id}:${detail.slice(0, 30)}`),
+    });
+    await poller.poll();
+    expect(fired).toHaveLength(0); // unchanged → no fire
+    probeResult = { lastMessageId: 'msgB' };
+    await poller.poll();
+    expect(fired).toHaveLength(1);
+    expect(store.getWait(wait.id).status).toBe('fired');
+    expect(store.getTask(task.id).status).toBe('running');
+    // done task is skipped
+    store.updateTask(task.id, { status: 'done' });
+    probeResult = { lastMessageId: 'msgC' };
+    await poller.poll();
+    expect(fired).toHaveLength(1);
+    store.close();
+  });
+
+  it('skips polling while autonomy is paused', async () => {
+    const { EmailReplyPoller } = await import('../src/gmail-watch.js');
+    const store = new Store(path.join(mkdtempSync(path.join(os.tmpdir(), 'botbuddy-ewp2-')), 't.sqlite'));
+    const task = store.createTask({ botId: 'bot_x', title: 't', goal: 'g', origin: 'chat' });
+    store.updateTask(task.id, { status: 'waiting' });
+    store.createWait({ taskId: task.id, kind: 'email_reply', spec: { thread_id: 'thr1', baseline_last_id: 'msgA' } });
+    let probes = 0;
+    const poller = new EmailReplyPoller(store, {
+      probeThread: async () => {
+        probes += 1;
+        return { lastMessageId: 'msgZ' };
+      },
+      paused: () => true,
+      fire: () => {},
+    });
+    await poller.poll();
+    expect(probes).toBe(0);
     store.close();
   });
 });

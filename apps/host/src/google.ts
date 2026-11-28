@@ -91,7 +91,7 @@ export class GoogleConnector {
         res.writeHead(400).end('OAuth state or code invalid');
         return;
       }
-      void this.finishFlow(oauth, code)
+      void this.finishFlow(config, code)
         .then((email) => {
           res.writeHead(200, { 'content-type': 'text/html' });
           res.end(
@@ -99,9 +99,10 @@ export class GoogleConnector {
           );
         })
         .catch((error) => {
-          log.error({ error }, 'Google OAuth exchange failed');
+          const detail = error instanceof Error ? error.message : String(error);
+          log.error({ detail }, 'Google OAuth exchange failed');
           res.writeHead(500, { 'content-type': 'text/html' });
-          res.end(`<h2>Connection failed</h2><pre>${String(error)}</pre>`);
+          res.end(`<h2>Connection failed</h2><pre>${detail}</pre>`);
         })
         .finally(() => {
           setTimeout(() => server.close(), 1000);
@@ -117,19 +118,68 @@ export class GoogleConnector {
     return { url };
   }
 
-  private async finishFlow(oauth: any, code: string): Promise<string> {
-    const { tokens } = await oauth.getToken(code);
-    oauth.setCredentials(tokens);
-    const userinfo = await google.oauth2({ version: 'v2', auth: oauth }).userinfo.get();
-    const email = userinfo.data.email ?? 'unknown';
+  /** OAuth token endpoint over plain fetch — googleapis 9.x proved unreliable here. */
+  private async tokenEndpoint(params: Record<string, string>): Promise<any> {
+    const resp = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(params),
+    });
+    const body = await resp.json();
+    if (!resp.ok) {
+      throw new Error(`token endpoint returned HTTP ${resp.status}: ${JSON.stringify(body).slice(0, 300)}`);
+    }
+    return body;
+  }
+
+  private async finishFlow(config: { clientId: string; clientSecret: string }, code: string): Promise<string> {
+    const tokens = await this.tokenEndpoint({
+      code,
+      client_id: config.clientId,
+      client_secret: config.clientSecret,
+      redirect_uri: REDIRECT_URI,
+      grant_type: 'authorization_code',
+    });
+    const accessToken = String(tokens.access_token ?? '');
+    if (!accessToken) {
+      throw new Error(`token exchange returned no access token (fields: ${Object.keys(tokens).join(', ')})`);
+    }
+    // Safe metadata only — never the token value itself.
+    log.info(
+      { tokenPrefix: accessToken.slice(0, 5), tokenLen: accessToken.length, hasRefresh: Boolean(tokens.refresh_token) },
+      'google token exchange ok',
+    );
+    let email = 'unknown';
+    const gmailProfile = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    if (gmailProfile.ok) {
+      const profile = (await gmailProfile.json()) as { emailAddress?: string };
+      email = profile.emailAddress ?? email;
+    } else {
+      // userinfo is the conventional source; try it, but the Gmail profile above is
+      // authoritative for the connected mailbox either way.
+      const alt = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+        headers: { authorization: `Bearer ${accessToken}` },
+      });
+      if (alt.ok) {
+        const userinfo = (await alt.json()) as { email?: string };
+        email = userinfo.email ?? email;
+      } else {
+        log.warn(
+          { gmailStatus: gmailProfile.status, altStatus: alt.status },
+          'could not read profile; storing account as unknown — check scopes',
+        );
+      }
+    }
     const id = newId('conn');
     const tokenRef = `google/${id}`;
     this.vault.put(
       tokenRef,
       JSON.stringify({
-        access_token: tokens.access_token,
+        access_token: accessToken,
         refresh_token: tokens.refresh_token,
-        expiry_date: tokens.expiry_date,
+        expiry_date: Date.now() + (Number(tokens.expires_in ?? 3500) - 60) * 1000,
         scope: tokens.scope,
         token_type: tokens.token_type,
       }),
@@ -166,12 +216,20 @@ export class GoogleConnector {
     const raw = this.vault.get(connector.token_ref);
     if (!raw) throw new Error('Google token missing from vault');
     const tokens = JSON.parse(raw) as StoredTokens;
-    const oauth = new google.auth.OAuth2(config.clientId, config.clientSecret, REDIRECT_URI);
-    oauth.setCredentials(tokens);
 
     if (!tokens.access_token || !tokens.expiry_date || tokens.expiry_date < Date.now() + 60_000) {
-      const refreshed = await oauth.getAccessToken();
-      const next = { ...tokens, access_token: refreshed.token ?? tokens.access_token, expiry_date: Date.now() + 3500_000 };
+      if (!tokens.refresh_token) throw new Error('Google refresh token missing from vault');
+      const refreshed = await this.tokenEndpoint({
+        client_id: config.clientId,
+        client_secret: config.clientSecret,
+        refresh_token: tokens.refresh_token,
+        grant_type: 'refresh_token',
+      });
+      const next = {
+        ...tokens,
+        access_token: String(refreshed.access_token ?? tokens.access_token),
+        expiry_date: Date.now() + (Number(refreshed.expires_in ?? 3500) - 60) * 1000,
+      };
       this.vault.put(connector.token_ref, JSON.stringify(next));
       this.store.db
         .prepare("UPDATE connectors SET status = 'connected', last_sync_at = ? WHERE id = ?")

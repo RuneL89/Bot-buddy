@@ -84,6 +84,73 @@ function historyExpired(error: unknown): boolean {
   return text.includes('historyid') || text.includes('notfound') || text.includes('no longer available');
 }
 
+export interface EmailProbe {
+  /** Latest message id on the thread, or null when unavailable. */
+  lastMessageId: string | null;
+}
+
+export interface EmailWaitPollerOpts {
+  /** Thread probe per pending email_reply wait (spec.thread_id). */
+  probeThread: (threadId: string) => Promise<EmailProbe | null>;
+  fire: (wait: any, detail: string) => void;
+  paused?: () => boolean;
+}
+
+/**
+ * email_reply waits fire on THREAD CHANGE, not on the event stream: the baseline
+ * (last message id) is captured at registration, so the bot's own outbound copy
+ * and any pre-existing mail never trigger it — only genuinely new arrivals do.
+ */
+export function evaluateEmailReply(
+  spec: { baseline_last_id?: string },
+  probe: EmailProbe,
+): boolean {
+  if (probe.lastMessageId == null) return false;
+  if (!spec.baseline_last_id) return false; // no baseline → never fire (avoid spurious fires)
+  return probe.lastMessageId !== spec.baseline_last_id;
+}
+
+export class EmailReplyPoller {
+  private polling = false;
+
+  constructor(
+    private readonly store: Store,
+    private readonly opts: EmailWaitPollerOpts,
+  ) {}
+
+  async poll(): Promise<void> {
+    if (this.polling || this.opts.paused?.()) return;
+    const waits = this.store.listPendingWaits().filter((wait) => wait.kind === 'email_reply');
+    if (!waits.length) return;
+    this.polling = true;
+    try {
+      for (const wait of waits) {
+        let spec: any = {};
+        try {
+          spec = JSON.parse(wait.spec_json ?? '{}');
+        } catch {
+          spec = {};
+        }
+        if (!spec.thread_id) continue;
+        const task = this.store.getTask(wait.task_id);
+        if (!task || ['cancelled', 'done', 'failed'].includes(task.status)) continue;
+        const probe = await this.opts.probeThread(String(spec.thread_id));
+        if (!probe) continue;
+        if (evaluateEmailReply(spec, probe)) {
+          if (!this.store.fireWait(wait.id)) continue; // already fired by the watcher path
+          this.store.updateTask(wait.task_id, { status: 'running' });
+          this.opts.fire(
+            wait,
+            `New email arrived on thread ${spec.thread_id} (last message ${probe.lastMessageId}).`,
+          );
+        }
+      }
+    } finally {
+      this.polling = false;
+    }
+  }
+}
+
 export interface GmailWatcherDeps {
   store: Store;
   /** Email addresses currently connected. */
@@ -114,7 +181,7 @@ export function fireEmailReplyWaits(
     if (!spec.thread_id || spec.thread_id !== message.threadId) continue;
     const task = store.getTask(wait.task_id);
     if (!task || ['cancelled', 'done', 'failed'].includes(task.status)) continue;
-    store.fireWait(wait.id);
+    if (!store.fireWait(wait.id)) continue; // already fired by the poller path
     store.updateTask(wait.task_id, { status: 'running' });
     const detail = `New email reply from ${message.from} — subject "${message.subject}" — "${message.snippet.slice(0, 180)}"`;
     fire(wait, detail);
