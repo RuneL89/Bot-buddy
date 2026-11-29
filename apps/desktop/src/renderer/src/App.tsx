@@ -1,4 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MemoMarkdown } from './components/Markdown';
+
+const isRichContent = (text: string) =>
+  text.includes('```bb-widget') || /(^|\n)\s*\|[^|]*\|/.test(text);
 
 type Tab = 'chat' | 'tasks' | 'routines' | 'coding' | 'activity' | 'approvals' | 'settings';
 
@@ -215,6 +219,14 @@ export default function App() {
   const [loginSite, setLoginSite] = useState('');
   const [loginUser, setLoginUser] = useState('');
   const [loginPass, setLoginPass] = useState('');
+  const [addresses, setAddresses] = useState<any[]>([]);
+  const [addrLabel, setAddrLabel] = useState('');
+  const [addrStreet, setAddrStreet] = useState('');
+  const [addrNumber, setAddrNumber] = useState('');
+  const [addrPostal, setAddrPostal] = useState('');
+  const [addrCity, setAddrCity] = useState('');
+  const [addrCountry, setAddrCountry] = useState('');
+  const [editingAddress, setEditingAddress] = useState('');
   const [approvalMode, setApprovalMode] = useState('auto_review');
   const [skills, setSkills] = useState<any[]>([]);
   const [skillName, setSkillName] = useState('');
@@ -618,6 +630,7 @@ export default function App() {
       void api.request({ path: '/google/status' }).then((value) => setGoogle(value));
       void api.request({ path: '/vault/cards' }).then((value) => setVaultCards(value ?? []));
       void api.request({ path: '/vault/logins' }).then((value) => setVaultLogins(value ?? []));
+      void api.request({ path: '/addresses' }).then((value) => setAddresses(value ?? []));
       void api.request({ path: '/skills' }).then((value) => setSkills(value ?? []));
       void api
         .request({ path: '/settings/approvalMode' })
@@ -747,6 +760,65 @@ export default function App() {
     }
   };
 
+  const resetAddressForm = () => {
+    setAddrLabel('');
+    setAddrStreet('');
+    setAddrNumber('');
+    setAddrPostal('');
+    setAddrCity('');
+    setAddrCountry('');
+    setEditingAddress('');
+  };
+
+  const saveAddress = async () => {
+    if (!addrLabel.trim()) {
+      setToast('Give the place a name (Home, Work…)');
+      return;
+    }
+    const body = {
+      label: addrLabel.trim(),
+      street: addrStreet.trim(),
+      number: addrNumber.trim(),
+      postalCode: addrPostal.trim(),
+      city: addrCity.trim(),
+      country: addrCountry.trim(),
+    };
+    try {
+      if (editingAddress) {
+        await api.request({ path: `/addresses/${editingAddress}`, method: 'PUT', body });
+        setToast('Address updated');
+      } else {
+        await api.request({ path: '/addresses', method: 'POST', body });
+        setToast('Address saved — Buddy uses it for delivery questions');
+      }
+      resetAddressForm();
+      setAddresses(await api.request({ path: '/addresses' }));
+    } catch (error) {
+      setToast(`Address save failed: ${String(error).slice(0, 120)}`);
+    }
+  };
+
+  const editAddress = (row: any) => {
+    setEditingAddress(row.id);
+    setAddrLabel(row.label ?? '');
+    setAddrStreet(row.street ?? '');
+    setAddrNumber(row.number ?? '');
+    setAddrPostal(row.postalCode ?? '');
+    setAddrCity(row.city ?? '');
+    setAddrCountry(row.country ?? '');
+  };
+
+  const removeAddress = async (id: string) => {
+    try {
+      await api.request({ path: `/addresses/${id}`, method: 'DELETE' });
+      if (editingAddress === id) resetAddressForm();
+      setAddresses(await api.request({ path: '/addresses' }));
+      setToast('Address removed');
+    } catch (error) {
+      setToast(`Address remove failed: ${String(error).slice(0, 120)}`);
+    }
+  };
+
   const saveApprovalMode = async (mode: string) => {
     setApprovalMode(mode);
     await api.request({ path: '/settings/approvalMode', method: 'PUT', body: { value: mode } });
@@ -839,6 +911,23 @@ export default function App() {
     } catch (error) {
       setRunning(false);
       pushActivity({ kind: 'error', title: 'send failed', detail: String(error) });
+    }
+  };
+
+  const doSendRef = useRef(doSend);
+  doSendRef.current = doSend;
+  // Widget buttons take priority over a running Buddy: they interrupt and start fresh.
+  const widgetSend = useCallback((text: string) => {
+    void doSendRef.current(text, true);
+  }, []);
+
+  const stopRun = async () => {
+    try {
+      await api.request({ path: '/runs/cancel-all', method: 'POST' });
+      setRunning(false);
+      setToast('Stopped');
+    } catch (error) {
+      setToast(`Stop failed: ${String(error).slice(0, 120)}`);
     }
   };
 
@@ -1047,9 +1136,36 @@ export default function App() {
               {messages.map((message) => (
                 <div key={message.id} className={`bubble-row ${message.role}`}>
                   {message.role === 'assistant' ? <Mascot size={28} /> : null}
-                  <div className={`bubble ${message.role} ${message.pending ? 'pending' : ''}`}>
+                  <div
+                    className={`bubble ${message.role} ${message.pending ? 'pending' : ''} ${
+                      message.role === 'assistant' && isRichContent(message.content) ? 'rich' : ''
+                    }`}
+                  >
                     {message.queued ? <Badge tone="warn">queued</Badge> : null}
-                    {message.content || (message.pending ? '…' : '')}
+                    {message.role === 'assistant' ? (
+                      <>
+                        <MemoMarkdown
+                          content={message.content || (message.pending ? '…' : '')}
+                          widgets
+                          onSend={widgetSend}
+                          onToast={setToast}
+                        />
+                        {message.content && !message.pending ? (
+                          <button
+                            className="msg-copy"
+                            title="Copy markdown"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(message.content);
+                              setToast('Copied markdown');
+                            }}
+                          >
+                            ⧉
+                          </button>
+                        ) : null}
+                      </>
+                    ) : (
+                      message.content || (message.pending ? '…' : '')
+                    )}
                   </div>
                 </div>
               ))}
@@ -1057,7 +1173,9 @@ export default function App() {
               {Object.entries(streamingMap).map(([messageId, text]) => (
                 <div key={messageId} className="bubble-row assistant">
                   <Mascot size={28} listening />
-                  <div className="bubble assistant streaming">{text}</div>
+                  <div className="bubble assistant streaming">
+                    <MemoMarkdown content={text} widgets onSend={widgetSend} onToast={setToast} />
+                  </div>
                 </div>
               ))}
 
@@ -1128,14 +1246,19 @@ export default function App() {
                     Do anything
                   </label>
                   {running ? (
-                    <button
-                      className="btn danger"
-                      disabled={!composer.trim()}
-                      title="Cancel the current run and start fresh with this instruction"
-                      onClick={() => void send(true)}
-                    >
-                      Stop &amp; redirect
-                    </button>
+                    <>
+                      <button className="btn danger" title="Stop Buddy's current run" onClick={() => void stopRun()}>
+                        Stop
+                      </button>
+                      <button
+                        className="btn danger"
+                        disabled={!composer.trim()}
+                        title="Cancel the current run and start fresh with this instruction"
+                        onClick={() => void send(true)}
+                      >
+                        Stop &amp; redirect
+                      </button>
+                    </>
                   ) : null}
                   <button className="send-btn" disabled={!composer.trim()} onClick={() => void send()}>
                     {running ? 'Queue' : 'Send'}
@@ -1353,7 +1476,11 @@ export default function App() {
                   <span className={`activity-kind ${item.kind}`}>{item.kind}</span>
                   <div className="activity-body">
                     <span className="activity-title">{item.title}</span>
-                    {item.detail ? <span className="activity-detail">{item.detail}</span> : null}
+                    {item.detail ? (
+                      <div className="activity-detail">
+                        <MemoMarkdown content={item.detail} widgets={false} />
+                      </div>
+                    ) : null}
                     {item.kind === 'screenshot' && shotUrls[item.file] ? (
                       <img className="activity-shot" src={shotUrls[item.file]} alt="screenshot" />
                     ) : null}
@@ -1646,6 +1773,75 @@ export default function App() {
                     {login.site} · {login.username}
                   </span>
                   <button className="link-btn" onClick={() => void removeVault(login.id)}>
+                    remove
+                  </button>
+                </div>
+              ))}
+            </section>
+
+            <section className="settings-card">
+              <h3>Addresses</h3>
+              <p className="muted">
+                Places Buddy knows for delivery and shipping questions (Home, Work…). Stored locally; the
+                agent sees them in new chats.
+              </p>
+              <div className="row wrap">
+                <input
+                  value={addrLabel}
+                  placeholder="Place name (Home, Work…)"
+                  onChange={(event) => setAddrLabel(event.target.value)}
+                />
+                <input
+                  value={addrStreet}
+                  placeholder="Street"
+                  onChange={(event) => setAddrStreet(event.target.value)}
+                />
+                <input
+                  value={addrNumber}
+                  placeholder="Number"
+                  onChange={(event) => setAddrNumber(event.target.value)}
+                />
+                <input
+                  value={addrPostal}
+                  placeholder="Postal code"
+                  onChange={(event) => setAddrPostal(event.target.value)}
+                />
+                <input
+                  value={addrCity}
+                  placeholder="City"
+                  onChange={(event) => setAddrCity(event.target.value)}
+                />
+                <input
+                  value={addrCountry}
+                  placeholder="Country"
+                  onChange={(event) => setAddrCountry(event.target.value)}
+                />
+                <button className="btn primary" onClick={() => void saveAddress()}>
+                  {editingAddress ? 'Save changes' : 'Add address'}
+                </button>
+                {editingAddress ? (
+                  <button className="btn ghost" onClick={resetAddressForm}>
+                    Cancel
+                  </button>
+                ) : null}
+              </div>
+              {addresses.map((row) => (
+                <div key={row.id} className="memory-item">
+                  <Badge tone="cyan">{row.label}</Badge>
+                  <span>
+                    {[
+                      [row.street, row.number].filter(Boolean).join(' '),
+                      row.postalCode,
+                      row.city,
+                      row.country,
+                    ]
+                      .filter(Boolean)
+                      .join(', ')}
+                  </span>
+                  <button className="link-btn" onClick={() => editAddress(row)}>
+                    edit
+                  </button>
+                  <button className="link-btn" onClick={() => void removeAddress(row.id)}>
                     remove
                   </button>
                 </div>

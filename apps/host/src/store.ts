@@ -159,6 +159,11 @@ CREATE TABLE IF NOT EXISTS artifacts (
 
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
 
+CREATE TABLE IF NOT EXISTS owner_addresses (
+  id TEXT PRIMARY KEY, label TEXT NOT NULL, street TEXT, number TEXT, postal_code TEXT,
+  city TEXT, country TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS process_registry (
   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, pid INTEGER NOT NULL, kind TEXT NOT NULL,
   workspace TEXT, started_at TEXT NOT NULL, ended_at TEXT
@@ -829,6 +834,21 @@ export class Store {
     return out.trim();
   }
 
+  addressesDigest(max = 800): string {
+    let out = '';
+    for (const row of this.listOwnerAddresses()) {
+      const street = [row.street, row.number].map((v) => String(v ?? '').trim()).filter(Boolean).join(' ');
+      const parts = [street, row.postal_code, row.city, row.country]
+        .map((v) => String(v ?? '').trim())
+        .filter(Boolean);
+      if (!parts.length) continue;
+      const line = `- ${row.label}: ${parts.join(', ')}`;
+      if (out.length + line.length > max) break;
+      out += `${line}\n`;
+    }
+    return out.trim();
+  }
+
   // ---------- tasks / waits ----------
   createTask(input: {
     botId: string;
@@ -1173,6 +1193,60 @@ export class Store {
 
   deleteVaultItem(id: string): void {
     this.db.prepare('DELETE FROM vault_items WHERE id = ?').run(id);
+  }
+
+  // ---------- owner addresses ----------
+  addOwnerAddress(input: {
+    label: string;
+    street?: string;
+    number?: string;
+    postalCode?: string;
+    city?: string;
+    country?: string;
+  }): any {
+    const id = newId('adr');
+    const now = nowIso();
+    this.db
+      .prepare(
+        'INSERT INTO owner_addresses (id, label, street, number, postal_code, city, country, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(id, input.label, input.street ?? null, input.number ?? null, input.postalCode ?? null, input.city ?? null, input.country ?? null, now, now);
+    return this.db.prepare('SELECT * FROM owner_addresses WHERE id = ?').get(id);
+  }
+
+  listOwnerAddresses(): any[] {
+    return this.db.prepare('SELECT * FROM owner_addresses ORDER BY created_at ASC').all();
+  }
+
+  getOwnerAddress(id: string): any {
+    return this.db.prepare('SELECT * FROM owner_addresses WHERE id = ?').get(id);
+  }
+
+  updateOwnerAddress(
+    id: string,
+    patch: { label?: string; street?: string; number?: string; postalCode?: string; city?: string; country?: string },
+  ): any {
+    const current = this.getOwnerAddress(id);
+    if (!current) return null;
+    this.db
+      .prepare(
+        'UPDATE owner_addresses SET label = ?, street = ?, number = ?, postal_code = ?, city = ?, country = ?, updated_at = ? WHERE id = ?',
+      )
+      .run(
+        patch.label ?? current.label,
+        patch.street ?? current.street,
+        patch.number ?? current.number,
+        patch.postalCode ?? current.postal_code,
+        patch.city ?? current.city,
+        patch.country ?? current.country,
+        nowIso(),
+        id,
+      );
+    return this.getOwnerAddress(id);
+  }
+
+  deleteOwnerAddress(id: string): void {
+    this.db.prepare('DELETE FROM owner_addresses WHERE id = ?').run(id);
   }
 
   redacted(value: unknown): unknown {

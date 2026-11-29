@@ -58,4 +58,25 @@ server.tool(
   },
 );
 
+server.tool('list_owner_addresses', 'List the owner’s saved addresses (Home, Work…).', {}, async () => {
+  return text(await hostRequest('/addresses'));
+});
+
+server.tool(
+  'add_owner_address',
+  'Save a place to the owner’s addresses (Home, Work…). Doctrine: first verify the place on Google Maps with the browser tools, present the most likely matches when several exist, and get the owner’s explicit confirmation BEFORE calling this.',
+  {
+    label: z.string().min(1).max(60),
+    street: z.string().max(120).default(''),
+    number: z.string().max(20).default(''),
+    postalCode: z.string().max(20).default(''),
+    city: z.string().max(80).default(''),
+    country: z.string().max(80).default(''),
+  },
+  async (input) => {
+    const result = await hostRequest('/addresses', 'POST', input);
+    return text(result);
+  },
+);
+
 await server.connect(new StdioServerTransport());

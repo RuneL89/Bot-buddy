@@ -42,6 +42,66 @@ describe('memory', () => {
   });
 });
 
+describe('owner addresses', () => {
+  it('adds, lists, updates and deletes', () => {
+    const store = tempStore();
+    const home = store.addOwnerAddress({
+      label: 'Home',
+      street: 'Mannerheimintie',
+      number: '12',
+      postalCode: '00100',
+      city: 'Helsinki',
+      country: 'Finland',
+    });
+    const work = store.addOwnerAddress({ label: 'Work', postalCode: '33100', country: 'Finland' });
+
+    const rows = store.listOwnerAddresses();
+    expect(rows).toHaveLength(2);
+    expect(rows[0].label).toBe('Home'); // insertion order
+    expect(rows[0].postal_code).toBe('00100');
+    expect(work.id).toMatch(/^adr_/);
+
+    const updated = store.updateOwnerAddress(home.id, { postalCode: '00101', city: 'Espoo' });
+    expect(updated.postal_code).toBe('00101');
+    expect(updated.city).toBe('Espoo');
+    expect(updated.street).toBe('Mannerheimintie'); // untouched fields survive the patch
+
+    store.deleteOwnerAddress(work.id);
+    expect(store.listOwnerAddresses()).toHaveLength(1);
+    expect(store.getOwnerAddress(work.id)).toBeUndefined();
+
+    store.close();
+  });
+
+  it('feeds the prompt digest', () => {
+    const store = tempStore();
+    expect(store.addressesDigest()).toBe('');
+    store.addOwnerAddress({
+      label: 'Home',
+      street: 'Mannerheimintie',
+      number: '12',
+      postalCode: '00100',
+      city: 'Helsinki',
+      country: 'Finland',
+    });
+    store.addOwnerAddress({ label: 'Gym' }); // no address fields — skipped
+    const digest = store.addressesDigest();
+    expect(digest).toContain('- Home: Mannerheimintie 12, 00100, Helsinki, Finland');
+    expect(digest).not.toContain('Gym');
+    store.close();
+  });
+
+  it('keeps label when patching other fields and survives unknown ids', () => {
+    const store = tempStore();
+    const row = store.addOwnerAddress({ label: 'Cottage', country: 'Finland' });
+    expect(store.updateOwnerAddress('adr_missing', { label: 'X' })).toBeNull();
+    const patched = store.updateOwnerAddress(row.id, { country: 'Sweden' });
+    expect(patched.label).toBe('Cottage');
+    expect(patched.country).toBe('Sweden');
+    store.close();
+  });
+});
+
 describe('rules', () => {
   it('caps at 20, dedupes, and truncates labels', () => {
     const store = tempStore();

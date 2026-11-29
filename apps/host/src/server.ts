@@ -1033,6 +1033,85 @@ export class HostServer {
       return { ok: true };
     });
 
+    this.app.get('/addresses', async () =>
+      this.store.listOwnerAddresses().map((row) => ({
+        id: row.id,
+        label: row.label,
+        street: row.street,
+        number: row.number,
+        postalCode: row.postal_code,
+        city: row.city,
+        country: row.country,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      })),
+    );
+
+    this.app.post('/addresses', async (req, reply) => {
+      const body = (req.body ?? {}) as {
+        label?: string;
+        street?: string;
+        number?: string;
+        postalCode?: string;
+        city?: string;
+        country?: string;
+      };
+      const label = String(body.label ?? '').trim();
+      if (!label) {
+        await reply.code(400).send({ error: 'label required' });
+        return;
+      }
+      const row = this.store.addOwnerAddress({
+        label,
+        street: String(body.street ?? '').trim(),
+        number: String(body.number ?? '').trim(),
+        postalCode: String(body.postalCode ?? '').trim(),
+        city: String(body.city ?? '').trim(),
+        country: String(body.country ?? '').trim(),
+      });
+      this.store.appendAudit({ actor: 'owner', decision: 'address_add', resultSummary: `address ${label}` });
+      return { id: row.id };
+    });
+
+    this.app.put('/addresses/:id', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const body = (req.body ?? {}) as {
+        label?: string;
+        street?: string;
+        number?: string;
+        postalCode?: string;
+        city?: string;
+        country?: string;
+      };
+      const patch: Record<string, string> = {};
+      for (const key of ['label', 'street', 'number', 'postalCode', 'city', 'country'] as const) {
+        if (body[key] !== undefined) patch[key] = String(body[key]).trim();
+      }
+      if (patch.label === '') {
+        await reply.code(400).send({ error: 'label cannot be empty' });
+        return;
+      }
+      const row = this.store.updateOwnerAddress(id, patch);
+      if (!row) {
+        await reply.code(404).send({ error: 'not found' });
+        return;
+      }
+      this.store.appendAudit({ actor: 'owner', decision: 'address_update', resultSummary: `address ${row.label}` });
+      return { ok: true };
+    });
+
+    this.app.delete('/addresses/:id', async (req) => {
+      const { id } = req.params as { id: string };
+      const row = this.store.getOwnerAddress(id);
+      if (row) {
+        this.store.deleteOwnerAddress(id);
+        this.store.appendAudit({ actor: 'owner', decision: 'address_delete', resultSummary: `address ${row.label}` });
+      }
+      return { ok: true };
+    });
+
+    this.app.get('/internal/addresses', async () => this.store.listOwnerAddresses());
+
     this.app.get('/internal/vault/card', async (req, reply) => {
       // Hardened: card secrets are only released against a live one-time payment grant.
       const payToken = String((req.query as any)?.payToken ?? '');
@@ -1611,6 +1690,7 @@ export class HostServer {
       userText: input.text,
       memoryDigest: this.store.memoryDigest(bot.id),
       skillsDigest: this.store.skillDigest(bot.id),
+      addressesDigest: this.store.addressesDigest(),
       isNewSession: input.isNew,
     });
 

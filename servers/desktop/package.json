@@ -1,5 +1,5 @@
 {
-  "name": "@botbuddy/desktop",
+  "name": "@botbuddy/desktop-server",
   "private": true,
   "type": "module",
   "main": "index.js",
