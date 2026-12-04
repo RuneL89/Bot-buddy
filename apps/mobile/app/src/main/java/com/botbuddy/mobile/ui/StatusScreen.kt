@@ -38,6 +38,7 @@ import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.ApprovalsStore
 import com.botbuddy.mobile.data.ConnState
 import com.botbuddy.mobile.data.ConnectionStore
+import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.ui.theme.Danger
 import com.botbuddy.mobile.ui.theme.Ok
 import com.botbuddy.mobile.ui.theme.Warn
@@ -94,10 +95,15 @@ fun StatusScreen(
                 when {
                     remoteCode <= installed -> updateText = "You're on the latest version ($installed)."
                     else -> {
-                        updateText = "Downloading update to v${latest.optString("versionName")}…"
-                        val bytes = withContext(Dispatchers.IO) { api.readBytesForUpdate("/devices/apk/latest?download=1") }
+                        updateText = "Downloading update to v${latest.optText("versionName")}…"
+                        // Streams to disk (the APK never sits whole in memory); progress is a
+                        // snapshot write, safe from a background thread.
                         val file = File(context.cacheDir, "botbuddy-update.apk")
-                        file.writeBytes(bytes)
+                        withContext(Dispatchers.IO) {
+                            api.downloadToFile("/devices/apk/latest?download=1", file) { pct ->
+                                updateText = "Downloading update… $pct%"
+                            }
+                        }
                         val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
                         context.startActivity(
                             android.content.Intent(android.content.Intent.ACTION_VIEW)

@@ -31,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
+import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.ui.theme.Coral
 import com.botbuddy.mobile.ui.theme.Cyan
 import com.botbuddy.mobile.ui.theme.Danger
@@ -64,7 +65,7 @@ fun TasksScreen(api: ApiClient, onToast: (String) -> Unit) {
             val array = JSONArray(api.request("/tasks"))
             tasks = (0 until array.length()).map { array.getJSONObject(it) }
             openTask?.let { task ->
-                timeline = JSONObject(api.request("/tasks/${task.optString("id")}/timeline"))
+                timeline = JSONObject(api.request("/tasks/${task.optText("id")}/timeline"))
             }
         }
     }
@@ -90,12 +91,12 @@ fun TasksScreen(api: ApiClient, onToast: (String) -> Unit) {
         )
         Spacer(Modifier.height(10.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
-            items(tasks, key = { it.optString("id") }) { task ->
-                val id = task.optString("id")
-                val expanded = openTask?.optString("id") == id
+            items(tasks, key = { it.optText("id") }) { task ->
+                val id = task.optText("id")
+                val expanded = openTask?.optText("id") == id
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(1.dp, TASK_COLORS[task.optString("status")] ?: Cyan),
+                    border = BorderStroke(1.dp, TASK_COLORS[task.optText("status")] ?: Cyan),
                     onClick = {
                         openTask = if (expanded) null else task
                         timeline = null
@@ -105,13 +106,13 @@ fun TasksScreen(api: ApiClient, onToast: (String) -> Unit) {
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Row {
-                            StatusChip(task.optString("status"))
+                            StatusChip(task.optText("status"))
                             Spacer(Modifier.width(8.dp))
-                            Text(task.optString("title"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                            Text(task.optText("title"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                         }
                         if (expanded) {
                             Spacer(Modifier.height(8.dp))
-                            Text(task.optString("goal"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(task.optText("goal"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             timeline?.let { data ->
                                 Spacer(Modifier.height(10.dp))
                                 TimelineBody(data, onHandoff = { call("/tasks/$id/handoff") }, onResume = { waitId ->
@@ -133,12 +134,12 @@ private fun TimelineBody(data: JSONObject, onHandoff: () -> Unit, onResume: (Str
     Text("Runs: ${runs.length()} · Waits: ${waits.length()}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     for (index in 0 until waits.length()) {
         val wait = waits.optJSONObject(index) ?: continue
-        if (wait.optString("status") == "pending" && wait.optString("kind") != "timer") {
+        if (wait.optString("status") == "pending" && wait.optText("kind") != "timer") {
             Spacer(Modifier.height(8.dp))
-            Text("Waiting on you (${wait.optString("kind")})", style = MaterialTheme.typography.labelMedium, color = Warn)
+            Text("Waiting on you (${wait.optText("kind")})", style = MaterialTheme.typography.labelMedium, color = Warn)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
                 Button(onClick = onHandoff) { Text("Take control") }
-                OutlinedButton(onClick = { onResume(wait.optString("id")) }) { Text("Resume") }
+                OutlinedButton(onClick = { onResume(wait.optText("id")) }) { Text("Resume") }
             }
         }
     }

@@ -6,6 +6,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -53,7 +54,7 @@ class ApiClient(private val store: ConnectionStore) {
         client.newCall(builder.build()).execute().use { response ->
             val text = response.body?.string() ?: ""
             if (!response.isSuccessful) {
-                val message = runCatching { JSONObject(text).optString("error") }.getOrNull()
+                val message = runCatching { JSONObject(text).optText("error") }.getOrNull()
                 throw ApiException(message?.ifEmpty { null } ?: "HTTP ${response.code}", response.code)
             }
             return text
@@ -70,7 +71,7 @@ class ApiClient(private val store: ConnectionStore) {
         client.newCall(request).execute().use { response ->
             val text = response.body?.string() ?: ""
             if (!response.isSuccessful) {
-                val message = runCatching { JSONObject(text).optString("error") }.getOrNull()
+                val message = runCatching { JSONObject(text).optText("error") }.getOrNull()
                 throw ApiException(message?.ifEmpty { null } ?: "HTTP ${response.code}", response.code)
             }
             return JSONObject(text)
@@ -96,7 +97,7 @@ class ApiClient(private val store: ConnectionStore) {
         client.newCall(request).execute().use { response ->
             val text = response.body?.string() ?: ""
             if (!response.isSuccessful) {
-                val message = runCatching { JSONObject(text).optString("error") }.getOrNull()
+                val message = runCatching { JSONObject(text).optText("error") }.getOrNull()
                 throw ApiException(message?.ifEmpty { null } ?: "upload failed HTTP ${response.code}", response.code)
             }
             return JSONObject(text)
@@ -114,15 +115,19 @@ class ApiClient(private val store: ConnectionStore) {
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 val text = response.body?.string() ?: ""
-                val message = runCatching { JSONObject(text).optString("error") }.getOrNull()
+                val message = runCatching { JSONObject(text).optText("error") }.getOrNull()
                 throw ApiException(message?.ifEmpty { null } ?: "HTTP ${response.code}", response.code)
             }
             return response.body?.bytes() ?: ByteArray(0)
         }
     }
 
-    /** Raw GET (e.g. the in-app update APK download). */
-    fun readBytesForUpdate(path: String): ByteArray {
+    /**
+     * Stream a download straight to a file (FILE-06: the update APK is ~20 MB and must
+     * never sit in memory as one byte array). [onProgress] gets 0–100 as content length
+     * allows; call from Dispatchers.IO.
+     */
+    fun downloadToFile(path: String, destination: File, onProgress: (Int) -> Unit) {
         val request = Request.Builder()
             .url(store.baseUrl + path)
             .header("Authorization", "Bearer ${store.token}")
@@ -131,7 +136,27 @@ class ApiClient(private val store: ConnectionStore) {
             .build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) throw ApiException("HTTP ${response.code}", response.code)
-            return response.body?.bytes() ?: ByteArray(0)
+            val source = response.body?.byteStream() ?: throw IOException("empty body")
+            val total = response.body?.contentLength() ?: -1L
+            destination.outputStream().use { out ->
+                val buffer = ByteArray(64 * 1024)
+                var copied = 0L
+                var lastPct = -1
+                while (true) {
+                    val read = source.read(buffer)
+                    if (read == -1) break
+                    out.write(buffer, 0, read)
+                    copied += read
+                    if (total > 0) {
+                        val pct = (copied * 100 / total).toInt()
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            onProgress(pct)
+                        }
+                    }
+                }
+            }
+            source.close()
         }
     }
 }

@@ -29,6 +29,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
+import com.botbuddy.mobile.data.optText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -70,13 +71,13 @@ fun RoutinesScreen(api: ApiClient, onToast: (String) -> Unit) {
         }
         Spacer(Modifier.height(8.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
-            items(routines, key = { it.optString("id") }) { routine ->
-                val id = routine.optString("id")
+            items(routines, key = { it.optText("id") }) { routine ->
+                val id = routine.optText("id")
                 val enabled = routine.optBoolean("enabled")
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(routine.optString("name"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                            Text(routine.optText("name"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                             Switch(checked = enabled, onCheckedChange = {
                                 call("PATCH", "/routines/$id", JSONObject().put("enabled", it))
                             })
@@ -104,5 +105,5 @@ fun RoutinesScreen(api: ApiClient, onToast: (String) -> Unit) {
 private fun specNext(routine: JSONObject): String {
     // nextRunAt lives in the trigger spec joined by the API? The /routines rows expose
     // trigger fields flattened — read both shapes defensively.
-    return routine.optString("nextRunAt").ifBlank { routine.optString("next_run_at") }
+    return routine.optText("nextRunAt").ifBlank { routine.optText("next_run_at") }
 }

@@ -36,6 +36,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +51,7 @@ import androidx.core.content.FileProvider
 import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.ui.theme.Bg
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -73,6 +75,7 @@ private fun mimeFor(path: String): String = when (path.substringAfterLast('.').l
 @Composable
 fun FilePreviewDialog(path: String, api: ApiClient, onDismiss: () -> Unit) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var bytes by remember { mutableStateOf<ByteArray?>(null) }
     var error by remember { mutableStateOf("") }
     var savedTo by remember { mutableStateOf("") }
@@ -138,13 +141,20 @@ fun FilePreviewDialog(path: String, api: ApiClient, onDismiss: () -> Unit) {
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
                         Button(onClick = {
-                            val uri = saveToDownloads(context, path.substringAfterLast('\\'), data, mimeFor(path))
-                            savedTo = if (uri != null) "Saved to Downloads" else "Save failed"
+                            // MediaStore insert + write are disk I/O — keep them off the main thread.
+                            scope.launch {
+                                val uri = withContext(Dispatchers.IO) {
+                                    saveToDownloads(context, path.substringAfterLast('\\'), data, mimeFor(path))
+                                }
+                                savedTo = if (uri != null) "Saved to Downloads" else "Save failed"
+                            }
                         }) { Text(if (savedTo.isEmpty()) "Download" else savedTo) }
                         OutlinedButton(onClick = {
-                            val file = File(context.cacheDir, path.substringAfterLast('\\'))
-                            file.writeBytes(data)
-                            shareFile(context, file, mimeFor(path))
+                            scope.launch {
+                                val file = File(context.cacheDir, path.substringAfterLast('\\'))
+                                withContext(Dispatchers.IO) { file.writeBytes(data) }
+                                shareFile(context, file, mimeFor(path))
+                            }
                         }) { Text("Share") }
                     }
                 }

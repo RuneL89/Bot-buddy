@@ -26,30 +26,30 @@ class ActivityStore {
         items.value = (0 until array.length()).map { index ->
             val row = array.getJSONObject(index)
             ActivityUi(
-                ts = row.optString("ts"),
-                kind = row.optString("kind"),
-                title = row.optString("title"),
-                detail = row.optString("detail"),
+                ts = row.optText("ts"),
+                kind = row.optText("kind"),
+                title = row.optText("title"),
+                detail = row.optText("detail"),
                 ok = row.optBoolean("ok", true),
-                file = row.optString("file"),
+                file = row.optText("file"),
             )
         }
     }
 
     fun onRunEvent(payload: JSONObject) {
-        val type = payload.optString("type")
+        val type = payload.optText("type")
         val now = java.time.Instant.now().toString()
         val item = when (type) {
-            "tool.use" -> ActivityUi(now, "tool", "Tool: ${payload.optString("name")}", payload.optJSONObject("input")?.toString()?.take(160) ?: "", true, "")
+            "tool.use" -> ActivityUi(now, "tool", "Tool: ${payload.optText("name")}", payload.optJSONObject("input")?.toString()?.take(160) ?: "", true, "")
             "tool.result" -> ActivityUi(
                 now,
                 if (payload.optBoolean("ok", true)) "result" else "error",
-                "Result: ${payload.optString("name")}",
-                payload.optString("summary").take(240),
+                "Result: ${payload.optText("name")}",
+                payload.optText("summary").take(240),
                 payload.optBoolean("ok", true),
                 "",
             )
-            "error" -> ActivityUi(now, "error", "Run error", payload.optString("message").take(240), false, "")
+            "error" -> ActivityUi(now, "error", "Run error", payload.optText("message").take(240), false, "")
             else -> return
         }
         items.value = (listOf(item) + items.value).take(150)

@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -31,6 +32,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -61,10 +63,12 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     // Where a notification or app shortcut wants to go. Cold starts arrive through onCreate's
-    // intent; while the app is alive they arrive through onNewIntent (the notification uses
-    // FLAG_ACTIVITY_SINGLE_TOP). Both land here and the shell consumes them — before this
-    // existed, tapping an approval notification with the app open did nothing.
-    private val navRequest = mutableStateOf<String?>(null)
+    // intent; while the app is alive they arrive through onNewIntent (singleTop launch mode —
+    // any relaunch of the open app lands here). Each request carries a fresh id so that two
+    // identical targets in a row are still two navigation events; the state is not saveable,
+    // so a recreation (rotation, process restore) never replays a consumed jump.
+    private val navSeq = java.util.concurrent.atomic.AtomicInteger()
+    private val navRequest = mutableStateOf(0 to null as String?)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -78,7 +82,7 @@ class MainActivity : ComponentActivity() {
         intent?.removeExtra(LiveService.EXTRA_SESSION)
         // "New chat" from a shortcut outranks reopening the last conversation.
         if (requested == LiveService.ACTION_NEW_CHAT) AppGraph.store.lastSessionId = ""
-        navRequest.value = requested
+        navRequest.value = navSeq.incrementAndGet() to requested
         setContent {
             BotBuddyTheme {
                 var paired by remember { mutableStateOf(AppGraph.store.isPaired) }
@@ -102,7 +106,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        navRequest.value = navTarget(intent)
+        navRequest.value = navSeq.incrementAndGet() to navTarget(intent)
     }
 
     /** A notification names a conversation first, then a tab; a shortcut names an action. */
@@ -150,15 +154,22 @@ private val NAV = listOf("Chat", "Approvals", "Activity", "More")
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun MainTabs(navRequest: MutableState<String?>, onUnpair: () -> Unit) {
+private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () -> Unit) {
     // Saveable: a rotation or process restore lands back where the owner was.
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var toast by remember { mutableStateOf("") }
     val conn by AppGraph.live.conn.collectAsState()
     val pending by AppGraph.approvals.pending.collectAsState()
 
+    // Back never exits the app (NAV-02): from a More sub-screen it returns to More; from a
+    // bottom tab the event is consumed and nothing happens.
+    BackHandler {
+        if (tab >= 10) tab = 3
+    }
+
     LaunchedEffect(navRequest.value) {
-        val target = navRequest.value ?: return@LaunchedEffect
+        val (_, target) = navRequest.value
+        if (target.isNullOrEmpty()) return@LaunchedEffect
         tab = when {
             target == LiveService.ACTION_NEW_CHAT -> {
                 AppGraph.chat.newChat()
@@ -183,7 +194,8 @@ private fun MainTabs(navRequest: MutableState<String?>, onUnpair: () -> Unit) {
             target == LiveService.TAB_TASKS -> TAB_TASKS
             else -> 0
         }
-        navRequest.value = null
+        // Not cleared: the request's id makes every future delivery a distinct key, so the
+        // next intent — even the same target twice — always re-triggers this effect.
     }
 
     androidx.compose.runtime.LaunchedEffect(toast) {
@@ -229,22 +241,28 @@ private fun MainTabs(navRequest: MutableState<String?>, onUnpair: () -> Unit) {
         },
     ) { padding ->
         androidx.compose.foundation.layout.Box(modifier = Modifier.padding(padding)) {
-            when (tab) {
-                0 -> ChatScreen(api = AppGraph.api, chat = AppGraph.chat, store = AppGraph.store, onToast = { toast = it })
-                1 -> ApprovalsScreen(api = AppGraph.api, approvals = AppGraph.approvals, activity = AppGraph.activity, onToast = { toast = it })
-                2 -> ActivityScreen(store = AppGraph.store, api = AppGraph.api, activity = AppGraph.activity)
-                TAB_TASKS -> TasksScreen(api = AppGraph.api, onToast = { toast = it })
-                TAB_ROUTINES -> RoutinesScreen(api = AppGraph.api, onToast = { toast = it })
-                TAB_CODING -> CodingScreen(api = AppGraph.api, onToast = { toast = it }, onStarted = { tab = 0 })
-                TAB_REMOTE -> RemoteScreen(api = AppGraph.api, onToast = { toast = it })
-                TAB_STATUS -> StatusScreen(
-                    store = AppGraph.store,
-                    api = AppGraph.api,
-                    conn = conn,
-                    approvals = AppGraph.approvals,
-                    onUnpair = onUnpair,
-                )
-                else -> MoreScreen(onOpen = { tab = it })
+            // Each tab renders inside the state holder: rememberSaveable state (scroll
+            // positions, picker selections) survives switching, and the current tab's state
+            // lands in the activity's saved-instance-state for process-death restore.
+            val stateHolder = rememberSaveableStateHolder()
+            stateHolder.SaveableStateProvider(tab) {
+                when (tab) {
+                    0 -> ChatScreen(api = AppGraph.api, chat = AppGraph.chat, store = AppGraph.store, conn = conn, onToast = { toast = it })
+                    1 -> ApprovalsScreen(api = AppGraph.api, approvals = AppGraph.approvals, activity = AppGraph.activity, onToast = { toast = it })
+                    2 -> ActivityScreen(store = AppGraph.store, api = AppGraph.api, activity = AppGraph.activity)
+                    TAB_TASKS -> TasksScreen(api = AppGraph.api, onToast = { toast = it })
+                    TAB_ROUTINES -> RoutinesScreen(api = AppGraph.api, onToast = { toast = it })
+                    TAB_CODING -> CodingScreen(api = AppGraph.api, onToast = { toast = it }, onStarted = { tab = 0 })
+                    TAB_REMOTE -> RemoteScreen(api = AppGraph.api, onToast = { toast = it })
+                    TAB_STATUS -> StatusScreen(
+                        store = AppGraph.store,
+                        api = AppGraph.api,
+                        conn = conn,
+                        approvals = AppGraph.approvals,
+                        onUnpair = onUnpair,
+                    )
+                    else -> MoreScreen(onOpen = { tab = it })
+                }
             }
             if (toast.isNotEmpty()) {
                 androidx.compose.material3.Card(

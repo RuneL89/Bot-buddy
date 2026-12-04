@@ -31,6 +31,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.ConnectionStore
+import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.ui.theme.Coral
 import com.botbuddy.mobile.ui.theme.Cyan
 import kotlinx.coroutines.Dispatchers
@@ -59,10 +60,10 @@ fun PairScreen(store: ConnectionStore, api: ApiClient, onPaired: () -> Unit) {
         if (trimmed.startsWith("{")) {
             runCatching {
                 val json = JSONObject(trimmed)
-                host = json.optString("host", host)
+                host = json.optText("host").ifBlank { host }
                 port = json.optInt("port", port.toIntOrNull() ?: 8787).toString()
-                code = json.optString("code", code)
-                if (json.has("name")) name = json.optString("name", name)
+                code = json.optText("code").ifBlank { code }
+                if (json.has("name")) name = json.optText("name").ifBlank { name }
             }
         } else if (trimmed.contains('-') && trimmed.length <= 9) {
             code = trimmed.uppercase()
@@ -133,9 +134,9 @@ fun PairScreen(store: ConnectionStore, api: ApiClient, onPaired: () -> Unit) {
                                 api.claim(host.trim(), port.toIntOrNull() ?: 8787, code, name.ifBlank { "Phone" })
                             }
                             store.baseUrl = "http://${host.trim()}:${port.toIntOrNull() ?: 8787}"
-                            store.token = result.optString("token")
-                            store.deviceId = result.optString("deviceId")
-                            store.deviceName = result.optString("name", name)
+                            store.token = result.optText("token")
+                            store.deviceId = result.optText("deviceId")
+                            store.deviceName = result.optText("name").ifBlank { name }
                             busy = false
                             onPaired()
                         } catch (throwable: Exception) {

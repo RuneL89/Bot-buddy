@@ -15,7 +15,11 @@
         android:theme="@style/AppTheme">
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTop">
+            <!-- singleTop: any relaunch of the open app (notification, shortcut, later the
+                 botbuddy:// deep links) reaches onNewIntent — without it, delivery depends on
+                 the caller's flags and a plain NEW_TASK intent silently does nothing. -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

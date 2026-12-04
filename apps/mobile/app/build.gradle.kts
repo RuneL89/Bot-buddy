@@ -20,8 +20,8 @@ android {
         applicationId = "com.botbuddy.mobile"
         minSdk = 34
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.4.1"
+        versionCode = 6
+        versionName = "0.4.2"
     }
 
     signingConfigs {
@@ -68,4 +68,8 @@ dependencies {
     implementation(libs.multiplatform.markdown.renderer)
     implementation(libs.multiplatform.markdown.renderer.m3)
     implementation(libs.androidx.security.crypto)
+    testImplementation(libs.junit)
+    // Real org.json for unit tests: the android.jar stub throws, and JsonTextTest pins the
+    // null-text behavior the app relies on (ENG-02).
+    testImplementation(libs.org.json)
 }

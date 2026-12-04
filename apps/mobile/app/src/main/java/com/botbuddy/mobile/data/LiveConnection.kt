@@ -42,6 +42,13 @@ class LiveConnection(
     private val _conn = MutableStateFlow(ConnState(false, "offline"))
     val conn: StateFlow<ConnState> = _conn
 
+    /**
+     * Fired only when a previously-live link re-establishes (WORK-08). The app graph uses
+     * it to reconcile state the laptop owns: refresh the transcript and resolve a send
+     * whose POST response was lost while the link was down. Called on the SSE thread.
+     */
+    var onReconnected: (() -> Unit)? = null
+
     /** Raw events for the notification service; replay-free, drops on overflow. */
     val rawEvents = MutableSharedFlow<Pair<String, JSONObject>>(
         replay = 0,
@@ -67,6 +74,9 @@ class LiveConnection(
 
     private fun loop() {
         var backoffMs = 1500L
+        // "Reconnect" means: live at least once before, then lost, then live again. The very
+        // first connection must not fire (nothing to reconcile yet).
+        var everConnected = false
         while (running) {
             try {
                 _conn.value = ConnState(false, "connecting…")
@@ -81,6 +91,8 @@ class LiveConnection(
                 newCall.execute().use { response ->
                     if (!response.isSuccessful) throw IOException("laptop answered HTTP ${response.code}")
                     _conn.value = ConnState(true, "live")
+                    if (everConnected) onReconnected?.invoke()
+                    everConnected = true
                     backoffMs = 1500L
                     val source = response.body?.source() ?: throw IOException("empty stream")
                     var event = ""

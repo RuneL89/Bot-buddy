@@ -43,16 +43,12 @@ class ApprovalsStore {
     }
 
     private fun JSONObject.toUi(): ApprovalUi = ApprovalUi(
-        id = optString("id"),
-        toolName = optString("tool_name"),
-        actionClass = optString("action_class"),
-        riskSummary = optString("risk_summary"),
-        origin = optString("origin"),
-        // org.json's optString returns the literal "null" for JSON nulls — normalize.
-        expiresAt = nullable("expires_at"),
-        createdAt = nullable("created_at"),
+        id = optText("id"),
+        toolName = optText("tool_name"),
+        actionClass = optText("action_class"),
+        riskSummary = optText("risk_summary"),
+        origin = optText("origin"),
+        expiresAt = optText("expires_at"),
+        createdAt = optText("created_at"),
     )
-
-    private fun JSONObject.nullable(key: String): String =
-        if (isNull(key) || !has(key)) "" else optString(key)
 }
