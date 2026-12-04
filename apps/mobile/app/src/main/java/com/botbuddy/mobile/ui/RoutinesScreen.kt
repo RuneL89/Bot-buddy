@@ -33,8 +33,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.optText
-import com.botbuddy.mobile.ui.theme.Coral
-import com.botbuddy.mobile.ui.theme.Danger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -97,7 +95,7 @@ fun RoutinesScreen(api: ApiClient, onToast: (String) -> Unit, focusId: String? =
                 Text(
                     "Couldn't load routines — $loadError",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Danger,
+                    color = MaterialTheme.colorScheme.error,
                 )
                 Spacer(Modifier.height(6.dp))
                 OutlinedButton(onClick = { retryTrigger++ }) { Text("Retry") }
@@ -123,7 +121,7 @@ fun RoutinesScreen(api: ApiClient, onToast: (String) -> Unit, focusId: String? =
                 val focused = focusId != null && id == focusId
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = if (focused) BorderStroke(2.dp, Coral) else null,
+                    border = if (focused) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {

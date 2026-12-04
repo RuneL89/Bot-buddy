@@ -40,7 +40,6 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
-import com.botbuddy.mobile.ui.theme.Warn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -94,7 +93,7 @@ fun RemoteScreen(api: ApiClient, onToast: (String) -> Unit) {
             Text(
                 if (error.isEmpty()) "live" else error.take(40),
                 style = MaterialTheme.typography.labelSmall,
-                color = if (error.isEmpty()) MaterialTheme.colorScheme.secondary else Warn,
+                color = if (error.isEmpty()) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
             )
         }
         Text(

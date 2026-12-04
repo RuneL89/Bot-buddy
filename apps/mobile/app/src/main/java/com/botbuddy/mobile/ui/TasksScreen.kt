@@ -34,25 +34,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.optText
-import com.botbuddy.mobile.ui.theme.Coral
-import com.botbuddy.mobile.ui.theme.Cyan
-import com.botbuddy.mobile.ui.theme.Danger
-import com.botbuddy.mobile.ui.theme.Ok
-import com.botbuddy.mobile.ui.theme.Warn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-
-private val TASK_COLORS = mapOf(
-    "running" to Coral,
-    "waiting" to Warn,
-    "done" to Ok,
-    "failed" to Danger,
-    "cancelled" to Danger,
-    "interrupted" to Danger,
-)
 
 /** Tasks with timelines, Take control and Resume — same data the desktop Tasks tab shows. */
 @Composable
@@ -113,7 +99,7 @@ fun TasksScreen(api: ApiClient, onToast: (String) -> Unit, focusId: String? = nu
                 Text(
                     "Couldn't load tasks — $loadError",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Danger,
+                    color = MaterialTheme.colorScheme.error,
                 )
                 Spacer(Modifier.height(6.dp))
                 OutlinedButton(onClick = { retryTrigger++ }) { Text("Retry") }
@@ -142,7 +128,7 @@ fun TasksScreen(api: ApiClient, onToast: (String) -> Unit, focusId: String? = nu
                 val focused = focusId != null && id == focusId
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(if (focused) 2.dp else 1.dp, if (focused) Coral else TASK_COLORS[task.optText("status")] ?: Cyan),
+                    border = BorderStroke(if (focused) 2.dp else 1.dp, if (focused) MaterialTheme.colorScheme.primary else statusColor(task.optText("status"))),
                     onClick = {
                         openTask = if (expanded) null else task
                         timeline = null
@@ -182,7 +168,7 @@ private fun TimelineBody(data: JSONObject, onHandoff: () -> Unit, onResume: (Str
         val wait = waits.optJSONObject(index) ?: continue
         if (wait.optString("status") == "pending" && wait.optText("kind") != "timer") {
             Spacer(Modifier.height(8.dp))
-            Text("Waiting on you (${wait.optText("kind")})", style = MaterialTheme.typography.labelMedium, color = Warn)
+            Text("Waiting on you (${wait.optText("kind")})", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.tertiary)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
                 Button(onClick = onHandoff) { Text("Take control") }
                 OutlinedButton(onClick = { onResume(wait.optText("id")) }) { Text("Resume") }

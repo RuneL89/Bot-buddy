@@ -20,8 +20,8 @@ android {
         applicationId = "com.botbuddy.mobile"
         minSdk = 34
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.5.0"
+        versionCode = 8
+        versionName = "0.5.1"
     }
 
     signingConfigs {
@@ -63,6 +63,9 @@ dependencies {
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.lifecycle.runtime)
+    // CollectAsState for the app's lifecycle: the mascot animates only while the app is
+    // resumed (plan §5.4 animation rules; the plan's own dependency list, R0–R3).
+    implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.okhttp)
     implementation(libs.coil.compose)
     implementation(libs.multiplatform.markdown.renderer)

@@ -54,9 +54,6 @@ import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.ApprovalUi
 import com.botbuddy.mobile.data.ApprovalsStore
 import com.botbuddy.mobile.data.HoldConfirm
-import com.botbuddy.mobile.ui.theme.Cyan
-import com.botbuddy.mobile.ui.theme.Danger
-import com.botbuddy.mobile.ui.theme.Warn
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -153,10 +150,11 @@ fun ApprovalsScreen(
     }
 }
 
+@Composable
 private fun toneBorder(actionClass: String) = when (actionClass) {
-    "A5" -> Danger
-    "A4" -> Warn
-    else -> Cyan
+    "A5" -> MaterialTheme.colorScheme.error
+    "A4" -> MaterialTheme.colorScheme.tertiary
+    else -> MaterialTheme.colorScheme.secondary
 }
 
 @Composable
@@ -245,6 +243,8 @@ private fun AlwaysAllowDialog(approval: ApprovalUi, onHoldConfirmed: () -> Unit,
 private fun HoldToAllowButton(onConfirmed: () -> Unit) {
     var progress by remember { mutableStateOf(0f) }
     val haptic = LocalHapticFeedback.current
+    // Captured for the draw scope, which cannot read the theme itself.
+    val ringColor = MaterialTheme.colorScheme.secondary
     androidx.compose.foundation.layout.Box(
         modifier = Modifier
             .size(72.dp)
@@ -305,7 +305,7 @@ private fun HoldToAllowButton(onConfirmed: () -> Unit) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val stroke = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round)
             drawArc(
-                color = Cyan.copy(alpha = 0.30f),
+                color = ringColor.copy(alpha = 0.30f),
                 startAngle = -90f,
                 sweepAngle = 360f,
                 useCenter = false,
@@ -313,7 +313,7 @@ private fun HoldToAllowButton(onConfirmed: () -> Unit) {
             )
             if (progress > 0f) {
                 drawArc(
-                    color = Cyan,
+                    color = ringColor,
                     startAngle = -90f,
                     sweepAngle = 360f * progress,
                     useCenter = false,
@@ -321,7 +321,7 @@ private fun HoldToAllowButton(onConfirmed: () -> Unit) {
                 )
             }
         }
-        Icon(Icons.Filled.Check, contentDescription = null, tint = Cyan)
+        Icon(Icons.Filled.Check, contentDescription = null, tint = ringColor)
     }
 }
 

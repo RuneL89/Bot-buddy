@@ -4,21 +4,15 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -66,6 +60,10 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
@@ -73,20 +71,29 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
+import com.botbuddy.mobile.data.ApprovalUi
+import com.botbuddy.mobile.data.ApprovalsStore
 import com.botbuddy.mobile.data.ChatMessageUi
 import com.botbuddy.mobile.data.ChatStore
 import com.botbuddy.mobile.data.ConnState
 import com.botbuddy.mobile.data.ConnectionStore
+import com.botbuddy.mobile.data.HAPPY_HOLD_MS
+import com.botbuddy.mobile.data.Mood
+import com.botbuddy.mobile.data.OutcomeStatus
 import com.botbuddy.mobile.data.SendState
+import com.botbuddy.mobile.data.SessionUi
+import com.botbuddy.mobile.data.TranscriptItem
+import com.botbuddy.mobile.data.buildTranscript
+import com.botbuddy.mobile.data.mascotMoodFor
 import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.textAt
-import com.botbuddy.mobile.ui.theme.Coral
-import com.botbuddy.mobile.ui.theme.Cyan
-import com.botbuddy.mobile.ui.theme.Danger
-import com.botbuddy.mobile.ui.theme.Warn
+import com.botbuddy.mobile.ui.theme.CoralDeep
+import com.botbuddy.mobile.ui.theme.success
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
@@ -126,6 +133,53 @@ private fun splitContent(content: String): List<Segment> {
     return segments.filter { it.text.isNotBlank() || it.widget != null }
 }
 
+/** Where a bubble's 6 dp tail sits (plan §4.1): assistant left, user right. */
+private enum class TailSide { Left, Right }
+
+/**
+ * The desktop's speech-bubble outline (styles.css:400-428): 18 dp radius with a small
+ * 6 dp tail pulled out at one top corner — top-left for Buddy, top-right for the owner.
+ */
+private class BubbleShape(tail: TailSide) : Shape {
+    private val tailLeft = tail == TailSide.Left
+
+    override fun createOutline(size: androidx.compose.ui.geometry.Size, layoutDirection: LayoutDirection, density: androidx.compose.ui.unit.Density): Outline {
+        val (radius, tailSize) = with(density) { 18.dp.toPx() to 6.dp.toPx() }
+        val w = size.width
+        val h = size.height
+        val t = tailSize
+        val path = Path()
+        if (tailLeft) {
+            path.moveTo(radius, 0f)
+            path.lineTo(w - radius, 0f)
+            path.quadraticBezierTo(w, 0f, w, radius)
+            path.lineTo(w, h - radius)
+            path.quadraticBezierTo(w, h, w - radius, h)
+            path.lineTo(radius, h)
+            path.quadraticBezierTo(0f, h, 0f, h - radius)
+            path.lineTo(0f, t * 2f)
+            // The tail: a soft point curving from the left edge back up to the top edge.
+            path.quadraticBezierTo(0f, t * 0.4f, t * 1.2f, 0f)
+        } else {
+            path.moveTo(radius, 0f)
+            path.lineTo(w - t * 1.2f, 0f)
+            // Mirrored tail at the top-right corner.
+            path.quadraticBezierTo(w, t * 0.4f, w, t * 2f)
+            path.lineTo(w, h - radius)
+            path.quadraticBezierTo(w, h, w - radius, h)
+            path.lineTo(radius, h)
+            path.quadraticBezierTo(0f, h, 0f, h - radius)
+            path.lineTo(0f, radius)
+            path.quadraticBezierTo(0f, 0f, radius, 0f)
+        }
+        path.close()
+        return Outline.Generic(path)
+    }
+}
+
+private const val ASSISTANT_AVATAR_DP = 28
+private const val AVATAR_GAP_DP = 8
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
@@ -133,7 +187,9 @@ fun ChatScreen(
     chat: ChatStore,
     store: ConnectionStore,
     conn: ConnState,
+    approvals: ApprovalsStore,
     onToast: (String) -> Unit,
+    onOpenApprovals: () -> Unit,
 ) {
     val messages by chat.messages.collectAsState()
     val sessions by chat.sessions.collectAsState()
@@ -141,6 +197,8 @@ fun ChatScreen(
     val sessionId by chat.sessionId.collectAsState()
     val thinking by chat.thinking.collectAsState()
     val sendState by chat.sendState.collectAsState()
+    val outcome by chat.outcome.collectAsState()
+    val pendingCards by approvals.pending.collectAsState()
     val attachments by chat.attachments.collectAsState()
     val models by chat.models.collectAsState()
     val modelRef by chat.modelRef.collectAsState()
@@ -163,6 +221,39 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     val context = LocalContext.current
     val density = LocalDensity.current
+
+    // R1-01: the desktop-shaped transcript. Recomputed per delta — buildTranscript is a
+    // single pure list pass, cheap enough to run on every streamed token.
+    val transcript = remember(messages, outcome) { buildTranscript(messages, outcome) }
+    val streaming = messages.any { it.role == "assistant" && it.pending }
+    // The happy hold expires on its own; one delayed tick flips the mood back to idle
+    // instead of a polling loop recomposing the whole screen.
+    var moodTick by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(outcome) {
+        // Reset first: a stale tick from the previous run would make nowMs < finishedAtMs
+        // (negative window) and skip HAPPY entirely on every completion after the first.
+        moodTick = 0L
+        if (outcome?.status == OutcomeStatus.COMPLETED) {
+            delay(HAPPY_HOLD_MS + 200)
+            moodTick = System.currentTimeMillis()
+        }
+    }
+    val liveMood = mascotMoodFor(
+        running = running,
+        streaming = streaming,
+        pendingDecisions = pendingCards.size,
+        linkLive = conn.live,
+        lastOutcome = outcome,
+        outcomeShownAtMs = outcome?.finishedAtMs,
+        nowMs = if (moodTick > 0L) moodTick else System.currentTimeMillis(),
+    )
+    // The live mascot is the newest assistant group's avatar (or the working row before the
+    // run's first token). It must be the last GROUP, not the last transcript item — after a
+    // run ends a summary/failure/stopped row trails the group, and keying on the last item
+    // would leave the finished run's avatar stuck on idle instead of happy/concerned/offline.
+    val liveGroupKey = transcript.filterIsInstance<TranscriptItem.AssistantGroup>().lastOrNull()?.key
+    val showWelcome = messages.isEmpty() && !running && sendState is SendState.Idle
+    val alertLineVisible = !running && pendingCards.isNotEmpty() && !showWelcome
 
     // Follow the end of the transcript only while the owner is at the end. Stop following when
     // they scroll up to read; resume when they return. Evaluated when a scroll settles, so a
@@ -297,18 +388,29 @@ fun ChatScreen(
         }
     }
 
+    fun openSession(id: String) {
+        follow = true
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { chat.loadMessages(id, api.request("/messages?sessionId=$id")) }
+            }
+        }
+    }
+
     // Keep the true end of the list in view: while a run is active that is the working row
     // (the item after the last message), otherwise the last message. The second scroll pins
     // the end of that item to the bottom of the viewport, so a streaming reply shows its
     // newest line instead of freezing on its first screen.
-    LaunchedEffect(messages.size, messages.lastOrNull()?.content?.length, sendState, running, follow) {
+    LaunchedEffect(transcript.size, messages.lastOrNull()?.content?.length, sendState, running, follow) {
         if (!follow || listState.isScrollInProgress) return@LaunchedEffect
         val pendingVisible = sendState !is SendState.Idle
-        val trailing = (if (pendingVisible) 1 else 0) + (if (running) 1 else 0)
-        if (messages.isEmpty() && trailing == 0) return@LaunchedEffect
-        // The hint row occupies index 0 of an empty transcript; pending bubble and working
-        // row sit after the last message.
-        val lastIndex = if (messages.isEmpty()) trailing else messages.size - 1 + trailing
+        val trailing = (if (pendingVisible) 1 else 0) +
+            (if (running) 1 else 0) +
+            (if (alertLineVisible) 1 else 0) +
+            (if (showWelcome) 1 else 0)
+        val total = transcript.size + trailing
+        if (total == 0) return@LaunchedEffect
+        val lastIndex = total - 1
         listState.scrollToItem(lastIndex)
         // On a freshly composed list the scroll request is queued until the first layout.
         if (listState.layoutInfo.visibleItemsInfo.isEmpty()) withFrameNanos { }
@@ -354,15 +456,23 @@ fun ChatScreen(
         }
     }
 
+    /** The single send path: composer sends, suggestion cards, retries and failure-row retries. */
+    fun sendText(text: String, interrupt: Boolean = false) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || chat.sendState.value is SendState.InFlight) return
+        // Instant acknowledgment (WORK-03): the text becomes the pending bubble before any I/O,
+        // so a slow or broken link still shows the send (COMP-06). Also retires the last
+        // run's outcome row — a failed run's CONCERNED face lasts until the next message.
+        chat.onSendRequested(trimmed)
+        follow = true
+        postMessage(trimmed, interrupt)
+    }
+
     fun doSend(interrupt: Boolean) {
         val text = composer.trim()
         if (text.isEmpty() || chat.sendState.value is SendState.InFlight) return
-        // Instant acknowledgment (WORK-03): the composer text becomes the pending bubble
-        // before any I/O, so a slow or broken link still shows the send (COMP-06).
-        chat.onSendRequested(text)
         setComposer("")
-        follow = true
-        postMessage(text, interrupt)
+        sendText(text, interrupt)
     }
 
     fun retryFailedSend() {
@@ -372,12 +482,12 @@ fun ChatScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Session bar
+        // Session bar — the chevron keeps the title from reading like a user message (SESS-05).
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Box {
                 TextButton(onClick = { sessionsOpen = true }) {
                     Text(
-                        sessions.firstOrNull { it.id == sessionId }?.title?.ifBlank { "This chat" } ?: "New chat",
+                        (sessions.firstOrNull { it.id == sessionId }?.title?.ifBlank { "This chat" } ?: "New chat") + " ⌄",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -388,14 +498,7 @@ fun ChatScreen(
                             text = { Text(session.title.ifBlank { session.id }, maxLines = 1) },
                             onClick = {
                                 sessionsOpen = false
-                                follow = true
-                                scope.launch {
-                                    runCatching {
-                                        withContext(Dispatchers.IO) {
-                                            chat.loadMessages(session.id, api.request("/messages?sessionId=${session.id}"))
-                                        }
-                                    }
-                                }
+                                openSession(session.id)
                             },
                         )
                     }
@@ -409,14 +512,55 @@ fun ChatScreen(
             }
         }
 
-        LazyColumn(modifier = Modifier.weight(1f).padding(horizontal = 12.dp), state = listState) {
-            if (messages.isEmpty()) {
-                items(listOf("Ask Buddy anything — it all runs on your laptop.")) { hint ->
-                    Text(hint, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        LazyColumn(
+            modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
+            state = listState,
+            // 16 dp between transcript items; groups space their own segments at 4 dp.
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            // Welcome (CHAT-10): mascot, greeting, capability line, suggestions, recent chats.
+            if (showWelcome) {
+                item(key = "welcome") {
+                    WelcomeBlock(
+                        sessions = sessions,
+                        linkLive = conn.live,
+                        onSuggestion = { text -> sendText(text) },
+                        onOpenSession = ::openSession,
+                    )
                 }
             }
-            items(messages, key = { it.id }) { message ->
-                MessageBubble(message, onWidgetSend = { text -> setComposer(text); doSend(interrupt = true) }, onOpenFile = { previewPath = it })
+            items(transcript, key = { it.key }) { item ->
+                when (item) {
+                    is TranscriptItem.DateSeparator -> DateSeparatorRow(item.label)
+                    is TranscriptItem.UserMessage -> UserBubble(item.message)
+                    is TranscriptItem.AssistantGroup -> {
+                        val live = item.key == liveGroupKey
+                        AssistantGroupRow(
+                            group = item,
+                            mood = if (live) liveMood else Mood.IDLE,
+                            // When Buddy's spoken alert line is up, THAT avatar carries the
+                            // entrance bounce — otherwise the group avatar and the line's
+                            // mascot would both bounce on a pending decision.
+                            animated = live && !alertLineVisible,
+                            onWidgetSend = { text -> setComposer(text); doSend(interrupt = true) },
+                            onOpenFile = { previewPath = it },
+                        )
+                    }
+                    is TranscriptItem.RunSummaryRow -> RunSummaryRowView(item.durationMs)
+                    is TranscriptItem.FailureRow -> FailureRowView(
+                        error = item.error,
+                        retryText = item.retryText,
+                        onRetry = { sendText(item.retryText) },
+                    )
+                    is TranscriptItem.StoppedRow -> StoppedRowView()
+                }
+            }
+            // A decision waiting while nothing runs: Buddy's line beside its alert face,
+            // tapping it opens the Approvals tab (plan §4.1).
+            if (alertLineVisible) {
+                item(key = "alert-line") {
+                    AlertLine(pendingCards.first(), onOpen = onOpenApprovals)
+                }
             }
             // The optimistic send bubble lives below the transcript (never inside `messages`,
             // so the server copy cannot duplicate it); it leaves once /messages confirms.
@@ -424,7 +568,20 @@ fun ChatScreen(
                 item(key = "pending-send") { PendingSendBubble(sendState, onRetry = ::retryFailedSend) }
             }
             if (running) {
-                item(key = "thinking") { ThinkingRow(thinking, connLive = conn.live) }
+                item(key = "thinking") {
+                    ThinkingRow(
+                        thinking = thinking,
+                        connLive = conn.live,
+                        mascotMood = when {
+                            !conn.live -> Mood.OFFLINE
+                            pendingCards.isNotEmpty() -> Mood.ALERT
+                            else -> Mood.LISTENING
+                        },
+                        mascotAnimated = liveGroupKey == null,
+                        alert = pendingCards.firstOrNull(),
+                        onOpenAlert = onOpenApprovals,
+                    )
+                }
             }
         }
 
@@ -462,7 +619,7 @@ fun ChatScreen(
                             Text(
                                 "📎 ${name.take(18)}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Cyan,
+                                color = MaterialTheme.colorScheme.secondary,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant)
@@ -578,7 +735,7 @@ fun ChatScreen(
                         Text(
                             "Do anything",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (elevated) Warn else MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (elevated) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             softWrap = false,
                         )
@@ -599,6 +756,295 @@ fun ChatScreen(
 }
 
 /**
+ * Welcome (CHAT-10): the desktop's empty-session screen — Buddy at 96 dp with the slow bob
+ * and blink, the greeting, the capability line, the four one-tap suggestions and the most
+ * recent chats as chips.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WelcomeBlock(
+    sessions: List<SessionUi>,
+    linkLive: Boolean,
+    onSuggestion: (String) -> Unit,
+    onOpenSession: (String) -> Unit,
+) {
+    val suggestions = listOf(
+        "What is on my calendar today?",
+        "Draft a reply to the last unread email.",
+        "Research a good pair of running shoes and show me options.",
+        "Create a Word doc from my notes and email it to me.",
+    )
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 32.dp, bottom = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        // The welcome mascot is the only one on screen, so it carries the link state too —
+        // dash eyes when the laptop is unreachable, not a cheerful idle.
+        BuddyMascot(mood = if (linkLive) Mood.IDLE else Mood.OFFLINE, size = 96.dp, animated = linkLive)
+        Spacer(Modifier.height(12.dp))
+        Text("Hey, I'm Buddy.", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "I can read your mail, make documents, use your browser, run routines, and work " +
+                "through multi-step tasks. Anything sensitive waits for your okay.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 12.dp),
+        )
+        Spacer(Modifier.height(16.dp))
+        for (text in suggestions) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp)
+                    .clickable { onSuggestion(text) },
+            ) {
+                Text(
+                    text,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp).semantics {
+                        contentDescription = "Send: $text"
+                    },
+                )
+            }
+        }
+        if (sessions.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Text("Recent chats", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(6.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                sessions.take(3).forEach { session ->
+                    Text(
+                        session.title.ifBlank { "Chat" },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable { onOpenSession(session.id) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .semantics { contentDescription = "Open chat: ${session.title.ifBlank { "Chat" }}" },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Small muted centered date label between days (CHAT-04). */
+@Composable
+private fun DateSeparatorRow(label: String) {
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .padding(horizontal = 10.dp, vertical = 3.dp),
+        )
+    }
+}
+
+/** The owner's message: coral gradient, dark text, tail at the top right, ≤ 82 % width. */
+@Composable
+private fun UserBubble(message: ChatMessageUi) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        // Captured: `maxWidth` inside the nested Row lambda cannot be resolved implicitly.
+        val maxBubbleWidth = maxWidth * 0.82f
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Column(horizontalAlignment = Alignment.End) {
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = maxBubbleWidth)
+                        .clip(BubbleShape(TailSide.Right))
+                        .background(
+                            // plan §5.1: #FF7A59 → #E8624A — primary into the Palette's
+                            // gradient-only deep coral.
+                            Brush.linearGradient(listOf(MaterialTheme.colorScheme.primary, CoralDeep)),
+                        )
+                        .padding(horizontal = 13.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        message.content.trim(),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                }
+                if (message.queued) {
+                    Text("queued", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * One assistant run as a single visual unit (CHAT-01, REQ-01): the 28 dp mascot beside the
+ * group, its segments in one tailed panel-gradient bubble — text capped at 82 %, widgets
+ * free to use the full bubble width (CHAT-15).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AssistantGroupRow(
+    group: TranscriptItem.AssistantGroup,
+    mood: Mood,
+    animated: Boolean,
+    onWidgetSend: (String) -> Unit,
+    onOpenFile: (String) -> Unit,
+) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        // Captured: `maxWidth` inside the nested Row lambda cannot be resolved implicitly.
+        val textMax = maxWidth * 0.82f
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            // The avatar aligns to the group's first line; still frames for history so the
+            // transcript does not shimmer while it is read (plan §4.1).
+            BuddyMascot(
+                mood = mood,
+                size = ASSISTANT_AVATAR_DP.dp,
+                animated = animated,
+                modifier = Modifier.padding(top = 10.dp),
+            )
+            Spacer(Modifier.width(AVATAR_GAP_DP.dp))
+            Column(modifier = Modifier.weight(1f, fill = false)) {
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = textMax)
+                        .clip(BubbleShape(TailSide.Left))
+                        .background(
+                            // panel gradient (plan §5.1): surfaceVariant fading into surface.
+                            Brush.verticalGradient(listOf(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.surface)),
+                        )
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        for (segment in splitContent(group.messages.joinToString("\n\n") { it.content })) {
+                            if (segment.text.isNotBlank()) {
+                                // The host's "Working on it…" sentinel reads muted while the run is
+                                // still live; settled history keeps it as ordinary content (CHAT-14).
+                                val placeholder = group.isLive && segment.text.trim() == "Working on it…"
+                                if (placeholder) {
+                                    Text(
+                                        segment.text.trim(),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                } else {
+                                    // Assistant text is real markdown on the desktop — render it
+                                    // the same way; while streaming, new text is announced politely.
+                                    MarkdownText(
+                                        segment.text.trim(),
+                                        modifier = if (group.isLive) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier,
+                                    )
+                                }
+                            }
+                            segment.widget?.let { json -> WidgetCard(json, onWidgetSend) }
+                        }
+                    }
+                }
+                // Laptop paths become tappable download chips; wrapped so long lists never
+                // overflow (CHAT-15).
+                val paths = mentionedPaths(group.messages.joinToString(" ") { it.content })
+                if (paths.isNotEmpty()) {
+                    FlowRow(modifier = Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        paths.forEach { path -> FileChip(path, onOpen = onOpenFile) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** "✓ Done · 2 m 41 s" — the run summary row (WORK-09), aligned under the group bubble. */
+@Composable
+private fun RunSummaryRowView(durationMs: Long) {
+    val duration = formatDuration(durationMs)
+    Text(
+        if (duration.isEmpty()) "✓ Done" else "✓ Done · $duration",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.success,
+        modifier = Modifier.padding(start = (ASSISTANT_AVATAR_DP + AVATAR_GAP_DP).dp),
+    )
+}
+
+/** "⚠ Buddy hit a problem: … · Retry" — the failure row (CHAT-12, WORK-09). */
+@Composable
+private fun FailureRowView(error: String, retryText: String, onRetry: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = (ASSISTANT_AVATAR_DP + AVATAR_GAP_DP).dp)
+            .semantics { contentDescription = "Buddy hit a problem" },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            "⚠ Buddy hit a problem: $error",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            "· Retry",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(enabled = retryText.isNotBlank(), onClick = onRetry)
+                .padding(horizontal = 4.dp, vertical = 2.dp)
+                .semantics { contentDescription = "Retry the failed run" },
+        )
+    }
+}
+
+/** "— stopped by you —" (WORK-09). */
+@Composable
+private fun StoppedRowView() {
+    Text(
+        "— stopped by you —",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = (ASSISTANT_AVATAR_DP + AVATAR_GAP_DP).dp),
+    )
+}
+
+/** Buddy asking for an okay while no run row is on screen; a tap opens the Approvals tab. */
+@Composable
+private fun AlertLine(approval: ApprovalUi, onOpen: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onOpen)
+            .padding(horizontal = 4.dp, vertical = 4.dp)
+            .semantics { contentDescription = "Buddy needs your okay. Open approvals" },
+        verticalAlignment = Alignment.Top,
+    ) {
+        // The one visible alert avatar animates its §5.4 double-bounce; alertLineVisible is
+        // already mutually exclusive with the running state's ThinkingRow mascot.
+        BuddyMascot(mood = Mood.ALERT, size = ASSISTANT_AVATAR_DP.dp, animated = true)
+        Spacer(Modifier.width(AVATAR_GAP_DP.dp))
+        Column {
+            Text("I need your okay to continue", style = MaterialTheme.typography.titleSmall)
+            if (approval.riskSummary.isNotBlank()) {
+                Text(
+                    approval.riskSummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                )
+            }
+        }
+    }
+}
+
+private fun formatDuration(ms: Long): String = when {
+    ms <= 0L -> ""
+    ms < 60_000L -> "${ms / 1000} s"
+    else -> "${ms / 60_000} m ${(ms % 60_000) / 1000} s"
+}
+
+/**
  * The optimistic send bubble (R0-05): the text the owner sent, with a state line under it —
  * "Sending…", the queued explanation, nothing once delivered, or the tap-to-retry invitation.
  */
@@ -613,20 +1059,20 @@ private fun PendingSendBubble(state: SendState, onRetry: () -> Unit) {
     }
     val caption = when (state) {
         is SendState.InFlight -> "Sending…" to MaterialTheme.colorScheme.onSurfaceVariant
-        is SendState.Queued -> "Queued — Buddy answers after the current step" to Cyan
-        is SendState.Failed -> "Not sent · Tap to retry" to Danger
+        is SendState.Queued -> "Queued — Buddy answers after the current step" to MaterialTheme.colorScheme.secondary
+        is SendState.Failed -> "Not sent · Tap to retry" to MaterialTheme.colorScheme.error
         else -> "" to MaterialTheme.colorScheme.onSurfaceVariant
     }
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalAlignment = Alignment.End) {
         Box(
             modifier = Modifier
                 .widthIn(max = 340.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .clip(BubbleShape(TailSide.Right))
+                .background(Brush.linearGradient(listOf(MaterialTheme.colorScheme.primary, CoralDeep)))
                 .then(if (state is SendState.Failed) Modifier.clickable(onClick = onRetry) else Modifier)
-                .padding(10.dp),
+                .padding(horizontal = 13.dp, vertical = 10.dp),
         ) {
-            Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+            Text(text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimary)
         }
         if (caption.first.isNotEmpty()) {
             // The invitation itself must be tappable (M1): on a failed send the words
@@ -647,59 +1093,21 @@ private fun PendingSendBubble(state: SendState, onRetry: () -> Unit) {
     }
 }
 
-@Composable
-private fun MessageBubble(message: ChatMessageUi, onWidgetSend: (String) -> Unit, onOpenFile: (String) -> Unit) {
-    val isUser = message.role == "user"
-    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalAlignment = if (isUser) Alignment.End else Alignment.Start) {
-        for (segment in splitContent(message.content)) {
-            if (segment.text.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = 340.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(if (isUser) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface)
-                        .padding(10.dp),
-                ) {
-                    val placeholder = message.pending && segment.text.trim() == "Working on it…"
-                    if (isUser || placeholder) {
-                        Text(
-                            segment.text.trim(),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (placeholder) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                        )
-                    } else {
-                        // Assistant text is real markdown on the desktop — render it the same way.
-                        // While streaming, new text is announced politely (A11Y-02 basic).
-                        val streaming = message.pending && !placeholder
-                        MarkdownText(
-                            segment.text.trim(),
-                            modifier = if (streaming) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier,
-                        )
-                    }
-                }
-            }
-            segment.widget?.let { json -> WidgetCard(json, onWidgetSend) }
-        }
-        if (!isUser) {
-            val paths = mentionedPaths(message.content)
-            if (paths.isNotEmpty()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    paths.take(3).forEach { path -> FileChip(path, onOpen = onOpenFile) }
-                }
-            }
-        }
-        if (message.queued) {
-            Text("queued", style = MaterialTheme.typography.labelSmall, color = Cyan)
-        }
-    }
-}
-
 /**
- * The "Buddy is working" row: animated dots + the live tool action, mirroring the desktop
- * activity peek. A dead link reads honestly instead of a tool name ticking forever (WORK-08).
+ * The "Buddy is working" row: the 28 dp mascot in its listening (or alert) mood replaces the
+ * dots (plan §4.1), with the live tool action beside it, mirroring the desktop activity
+ * peek. A dead link reads honestly instead of a tool name ticking forever (WORK-08); a
+ * waiting decision turns the line into Buddy asking for the owner's okay.
  */
 @Composable
-private fun ThinkingRow(thinking: com.botbuddy.mobile.data.ToolActivity?, connLive: Boolean) {
+private fun ThinkingRow(
+    thinking: com.botbuddy.mobile.data.ToolActivity?,
+    connLive: Boolean,
+    mascotMood: Mood,
+    mascotAnimated: Boolean,
+    alert: ApprovalUi?,
+    onOpenAlert: () -> Unit,
+) {
     var nowMs by remember { mutableLongStateOf(0L) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -707,38 +1115,51 @@ private fun ThinkingRow(thinking: com.botbuddy.mobile.data.ToolActivity?, connLi
             nowMs = System.currentTimeMillis()
         }
     }
-    val transition = rememberInfiniteTransition(label = "thinking-dots")
     Row(
-        verticalAlignment = Alignment.CenterVertically,
+        verticalAlignment = Alignment.Top,
         modifier = Modifier
             .padding(vertical = 6.dp)
             // Status line: TalkBack hears changes without stealing focus (A11Y-02 basic).
             .semantics { liveRegion = LiveRegionMode.Polite },
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            repeat(3) { index ->
-                val alpha by transition.animateFloat(
-                    initialValue = 0.2f,
-                    targetValue = 1f,
-                    animationSpec = infiniteRepeatable(
-                        tween(600, delayMillis = index * 180, easing = LinearEasing),
-                        RepeatMode.Reverse,
-                    ),
-                    label = "dot$index",
-                )
-                Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary.copy(alpha = alpha)))
+        BuddyMascot(mood = mascotMood, size = ASSISTANT_AVATAR_DP.dp, animated = mascotAnimated)
+        Spacer(Modifier.width(AVATAR_GAP_DP.dp))
+        if (alert != null) {
+            // The mood in words (plan §5.4): Buddy's own line, tapping opens the decision.
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenAlert)
+                    .padding(vertical = 2.dp)
+                    .semantics { contentDescription = "Buddy needs your okay. Open approvals" },
+            ) {
+                Text("I need your okay to continue", style = MaterialTheme.typography.titleSmall)
+                if (alert.riskSummary.isNotBlank()) {
+                    Text(
+                        alert.riskSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                    )
+                }
             }
-        }
-        Spacer(Modifier.width(8.dp))
-        val detail = if (!connLive) {
-            "connection lost — waiting for the laptop…"
         } else {
-            thinking?.let { activity ->
-                val seconds = ((nowMs - activity.since) / 1000).coerceAtLeast(0)
-                "${activity.name} · ${seconds}s"
-            } ?: "thinking…"
+            val detail = if (!connLive) {
+                "connection lost — waiting for the laptop…"
+            } else {
+                thinking?.let { activity ->
+                    val seconds = ((nowMs - activity.since) / 1000).coerceAtLeast(0)
+                    "${activity.name} · ${seconds}s"
+                } ?: "Buddy is thinking…"
+            }
+            Text(
+                detail,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 6.dp),
+            )
         }
-        Text(detail, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -800,7 +1221,7 @@ private fun WidgetCard(json: JSONObject, onWidgetSend: (String) -> Unit) {
                             val price = product.optText("price")
                             Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(name, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 2)
-                                Text(price, style = MaterialTheme.typography.bodySmall, color = Coral)
+                                Text(price, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                             }
                         }
                     }
@@ -811,7 +1232,7 @@ private fun WidgetCard(json: JSONObject, onWidgetSend: (String) -> Unit) {
                     Text(
                         url,
                         style = MaterialTheme.typography.bodySmall,
-                        color = Cyan,
+                        color = MaterialTheme.colorScheme.secondary,
                         maxLines = 2,
                         modifier = Modifier.clickable { runCatching { browser.openUri(url) } },
                     )

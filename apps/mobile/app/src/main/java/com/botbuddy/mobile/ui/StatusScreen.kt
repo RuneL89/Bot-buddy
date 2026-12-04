@@ -38,10 +38,9 @@ import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.ApprovalsStore
 import com.botbuddy.mobile.data.ConnState
 import com.botbuddy.mobile.data.ConnectionStore
+import com.botbuddy.mobile.data.Mood
 import com.botbuddy.mobile.data.optText
-import com.botbuddy.mobile.ui.theme.Danger
-import com.botbuddy.mobile.ui.theme.Ok
-import com.botbuddy.mobile.ui.theme.Warn
+import com.botbuddy.mobile.ui.theme.success
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -123,7 +122,7 @@ fun StatusScreen(
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            MascotHead(size = 34.dp)
+            BuddyMascot(mood = if (conn.live) com.botbuddy.mobile.data.Mood.IDLE else com.botbuddy.mobile.data.Mood.OFFLINE, size = 48.dp, animated = conn.live)
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text("Bot Buddy", style = MaterialTheme.typography.titleLarge)
@@ -182,9 +181,9 @@ fun StatusScreen(
 @Composable
 fun ConnectionChip(conn: ConnState) {
     val color = when {
-        conn.live -> Ok
-        conn.detail.startsWith("connecting") -> Warn
-        else -> Danger
+        conn.live -> MaterialTheme.colorScheme.success
+        conn.detail.startsWith("connecting") -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.error
     }
     Row(
         verticalAlignment = Alignment.CenterVertically,

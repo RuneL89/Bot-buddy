@@ -279,7 +279,16 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                 val stateHolder = rememberSaveableStateHolder()
                 stateHolder.SaveableStateProvider(tab) {
                     when (tab) {
-                        0 -> ChatScreen(api = AppGraph.api, chat = AppGraph.chat, store = AppGraph.store, conn = conn, onToast = { toast = it })
+                        0 -> ChatScreen(
+                            api = AppGraph.api,
+                            chat = AppGraph.chat,
+                            store = AppGraph.store,
+                            conn = conn,
+                            approvals = AppGraph.approvals,
+                            onToast = { toast = it },
+                            // The alert mascot's line opens the Approvals tab (plan §4.1).
+                            onOpenApprovals = { tab = 1 },
+                        )
                         1 -> ApprovalsScreen(api = AppGraph.api, approvals = AppGraph.approvals, activity = AppGraph.activity, onToast = { toast = it })
                         2 -> ActivityScreen(store = AppGraph.store, api = AppGraph.api, activity = AppGraph.activity)
                         TAB_TASKS -> TasksScreen(api = AppGraph.api, onToast = { toast = it }, focusId = focusId)
@@ -335,7 +344,7 @@ private fun OfflineBanner(detail: String) {
             modifier = Modifier
                 .size(8.dp)
                 .clip(CircleShape)
-                .background(com.botbuddy.mobile.ui.theme.Warn),
+                .background(MaterialTheme.colorScheme.tertiary),
         )
         Text(
             "Offline — Buddy may still be working on the laptop · $detail",

@@ -1,6 +1,5 @@
 package com.botbuddy.mobile.ui
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -26,14 +24,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.ConnectionStore
+import com.botbuddy.mobile.data.Mood
 import com.botbuddy.mobile.data.optText
-import com.botbuddy.mobile.ui.theme.Coral
-import com.botbuddy.mobile.ui.theme.Cyan
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -72,7 +68,8 @@ fun PairScreen(store: ConnectionStore, api: ApiClient, onPaired: () -> Unit) {
 
     Box(modifier = Modifier.fillMaxSize().padding(24.dp)) {
         Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center) {
-            MascotHead(size = 64.dp)
+            // REQ-01: the desktop mascot everywhere — the coral tile is gone.
+            BuddyMascot(mood = Mood.IDLE, size = 64.dp, animated = true)
             Spacer(Modifier.height(16.dp))
             Text("Pair with your laptop", style = MaterialTheme.typography.headlineSmall)
             Text(
@@ -161,19 +158,3 @@ fun PairScreen(store: ConnectionStore, api: ApiClient, onPaired: () -> Unit) {
     }
 }
 
-/** Minimal nod to the desktop's CSS mascot: coral head, two cyan eyes, coral mouth. */
-@Composable
-fun MascotHead(size: androidx.compose.ui.unit.Dp) {
-    Box(
-        modifier = Modifier
-            .size(size)
-            .clip(RoundedCornerShape(size / 3))
-            .background(Coral),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(size / 5)) {
-            Box(modifier = Modifier.size(size / 5).clip(RoundedCornerShape(50)).background(Cyan))
-            Box(modifier = Modifier.size(size / 5).clip(RoundedCornerShape(50)).background(Cyan))
-        }
-    }
-}

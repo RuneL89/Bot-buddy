@@ -10,18 +10,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import com.botbuddy.mobile.ui.theme.Coral
-import com.botbuddy.mobile.ui.theme.Cyan
-import com.botbuddy.mobile.ui.theme.Danger
-import com.botbuddy.mobile.ui.theme.Ok
-import com.botbuddy.mobile.ui.theme.Warn
+import com.botbuddy.mobile.ui.theme.success
 
+/** Status accents come from theme roles (VIS-04): running coral, waiting amber, done green. */
+@Composable
 fun statusColor(status: String): Color = when (status) {
-    "running" -> Coral
-    "waiting" -> Warn
-    "done" -> Ok
-    "failed", "cancelled", "interrupted" -> Danger
-    else -> Cyan
+    "running" -> MaterialTheme.colorScheme.primary
+    "waiting" -> MaterialTheme.colorScheme.tertiary
+    "done" -> MaterialTheme.colorScheme.success
+    "failed", "cancelled", "interrupted" -> MaterialTheme.colorScheme.error
+    else -> MaterialTheme.colorScheme.secondary
 }
 
 @Composable

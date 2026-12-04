@@ -34,10 +34,7 @@ import androidx.compose.ui.platform.LocalContext
 import com.botbuddy.mobile.data.ActivityStore
 import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.ConnectionStore
-import com.botbuddy.mobile.ui.theme.Coral
-import com.botbuddy.mobile.ui.theme.Cyan
-import com.botbuddy.mobile.ui.theme.Danger
-import com.botbuddy.mobile.ui.theme.Ok
+import com.botbuddy.mobile.ui.theme.success
 import kotlinx.coroutines.Dispatchers
 
 /** What Buddy is doing: tool calls, results, approvals, tasks, screenshots — all laptop-side. */
@@ -74,11 +71,11 @@ fun ActivityScreen(store: ConnectionStore, api: ApiClient, activity: ActivitySto
 @Composable
 private fun ActivityRow(item: com.botbuddy.mobile.data.ActivityUi, api: ApiClient, expanded: Boolean, onTap: () -> Unit) {
     val color = when {
-        item.kind == "error" -> Danger
-        item.kind == "approval" -> Cyan
-        item.kind == "task" -> Coral
-        item.kind == "result" && !item.ok -> Danger
-        else -> Ok
+        item.kind == "error" -> MaterialTheme.colorScheme.error
+        item.kind == "approval" -> MaterialTheme.colorScheme.secondary
+        item.kind == "task" -> MaterialTheme.colorScheme.primary
+        item.kind == "result" && !item.ok -> MaterialTheme.colorScheme.error
+        else -> MaterialTheme.colorScheme.success
     }
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),

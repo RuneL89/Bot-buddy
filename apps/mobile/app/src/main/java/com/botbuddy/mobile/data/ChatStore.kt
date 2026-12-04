@@ -14,6 +14,10 @@ data class ChatMessageUi(
     val content: String,
     val pending: Boolean,
     val queued: Boolean = false,
+    /** The run this message belongs to (host /messages rows carry it); blank when unknown. */
+    val runId: String = "",
+    /** Epoch ms from the host's createdAt ISO stamp; 0 when unknown (live deltas). */
+    val createdAtMs: Long = 0L,
 )
 
 data class ToolActivity(val name: String, val since: Long)
@@ -35,6 +39,13 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     val sessionId = MutableStateFlow("")
     val messages = MutableStateFlow<List<ChatMessageUi>>(emptyList())
     val running = MutableStateFlow(false)
+
+    /**
+     * How the last run in a chat ended (WORK-09): the transcript renders a done/failure/
+     * stopped row from it and the mascot reads its mood. Only for the open session; cleared
+     * when a new send or run starts, and when the owner switches chats.
+     */
+    val outcome = MutableStateFlow<RunOutcome?>(null)
 
     /** Composer text, persisted on every change (apply() is async/cheap). */
     val draft = MutableStateFlow(uiPrefs?.getString(KEY_DRAFT, "").orEmpty())
@@ -60,6 +71,9 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     private val buffers = HashMap<String, StringBuilder>()
 
     fun selectSession(id: String) {
+        // A different chat must not inherit the old chat's outcome row/mood. `loadMessages`
+        // calls this on every refetch of the SAME session, so only a real switch clears.
+        if (sessionId.value.isNotEmpty() && sessionId.value != id) outcome.value = null
         sessionId.value = id
         onSessionChanged?.invoke(id)
         recomputeRunning()
@@ -71,6 +85,9 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     }
 
     fun onSendRequested(text: String) {
+        // A new send retires the previous run's outcome row — CONCERNED lasts "until the
+        // next message" (plan §5.4), and the done/failure row belongs to the last turn only.
+        outcome.value = null
         _sendState.value = _sendState.value.send(text)
     }
 
@@ -120,6 +137,10 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
                 content = row.optText("content"),
                 pending = row.optBoolean("pending"),
                 queued = row.optBoolean("queued"),
+                // The transcript groups by these (audit CHAT-01/CHAT-04): the host already
+                // returns them on every /messages row.
+                runId = row.optText("runId"),
+                createdAtMs = parseIsoMs(row.optText("createdAt")),
             )
         }
         messages.value = rows
@@ -167,6 +188,10 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         if (session.isNotEmpty()) {
             runsBySession[session] = RunInfo(payload.optText("runId"), System.currentTimeMillis())
         }
+        if (session.isEmpty() || session == sessionId.value) {
+            // A fresh run in this chat retires the previous outcome row (and its mood).
+            outcome.value = null
+        }
         if (sessionId.value.isEmpty() && session.isNotEmpty()) selectSession(session)
         recomputeRunning()
     }
@@ -185,7 +210,9 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         if (index >= 0) {
             current[index] = current[index].copy(content = rendered, pending = true)
         } else {
-            current.add(ChatMessageUi(messageId, role = "assistant", content = rendered, pending = true))
+            // Delta payloads carry no timestamp or runId — the next /messages refetch fills
+            // both in; blank runId keeps the streaming tail in the group it belongs to.
+            current.add(ChatMessageUi(messageId, role = "assistant", content = rendered, pending = true, createdAtMs = System.currentTimeMillis()))
         }
         messages.value = current
     }
@@ -194,6 +221,19 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         val session = payload.optText("sessionId")
         if (session.isNotEmpty()) runsBySession.remove(session) else runsBySession.clear()
         if (session.isEmpty() || session == sessionId.value) {
+            // WORK-09: remember how this chat's run ended — the transcript shows a done/
+            // failure/stopped row and the mascot reads its mood from it. `finishedAtMs` is
+            // the receipt time; the payload itself carries no timestamp.
+            outcome.value = RunOutcome(
+                sessionId = session.ifEmpty { sessionId.value },
+                status = when (payload.optText("status")) {
+                    "completed" -> OutcomeStatus.COMPLETED
+                    "failed" -> OutcomeStatus.FAILED
+                    else -> OutcomeStatus.STOPPED // cancelled / stopped / interrupted / unknown
+                },
+                finishedAtMs = System.currentTimeMillis(),
+                error = payload.optText("error"),
+            )
             // The laptop owns the truth (final text, splits, errors) — refetch on next poll.
             // Another session finishing must not touch this chat's buffers or working row.
             buffers.clear()

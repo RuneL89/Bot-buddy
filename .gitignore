@@ -30,3 +30,8 @@ Thumbs.db
 apps/mobile/keystore.properties
 apps/mobile/keystore/*.jks
 apps/mobile/keystore/*.jks.old
+
+# Gradle/Kotlin local build state (never commit)
+apps/mobile/.gradle/
+apps/mobile/.kotlin/
+apps/mobile/build/
