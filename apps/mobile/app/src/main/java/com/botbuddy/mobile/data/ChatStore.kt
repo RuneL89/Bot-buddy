@@ -70,10 +70,31 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     private val runsBySession = HashMap<String, RunInfo>()
     private val buffers = HashMap<String, StringBuilder>()
 
+    /** Last publish time per message id — drives the delta throttle (CHAT-06, [shouldEmit]). */
+    private val lastEmitAt = HashMap<String, Long>()
+
+    /**
+     * Publish threshold for [onDelta]; a var so JVM tests can pin the throttle without
+     * wall-clock sleeps (production stays at [DELTA_EMIT_THRESHOLD_MS]).
+     */
+    internal var deltaEmitThresholdMs: Long = DELTA_EMIT_THRESHOLD_MS
+
+    /**
+     * Tool calls of this chat's most recent run (R1-09 chip line), accumulated from SSE
+     * `run.event` payloads. Tool events carry no session id, so this mirrors the existing
+     * [thinking] exposure: single-owner device, one run at a time. The list survives the
+     * run's end (the "· n steps ✓" line stays under the reply group) and is cleared when
+     * the next run starts or the owner switches chats.
+     */
+    val toolCalls = MutableStateFlow<List<ToolCallUi>>(emptyList())
+
     fun selectSession(id: String) {
         // A different chat must not inherit the old chat's outcome row/mood. `loadMessages`
         // calls this on every refetch of the SAME session, so only a real switch clears.
-        if (sessionId.value.isNotEmpty() && sessionId.value != id) outcome.value = null
+        if (sessionId.value.isNotEmpty() && sessionId.value != id) {
+            outcome.value = null
+            toolCalls.value = emptyList()
+        }
         sessionId.value = id
         onSessionChanged?.invoke(id)
         recomputeRunning()
@@ -128,6 +149,7 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     fun loadMessages(session: String, body: String) {
         selectSession(session)
         buffers.clear()
+        lastEmitAt.clear()
         val array = JSONArray(body)
         val rows = (0 until array.length()).map { index ->
             val row = array.getJSONObject(index)
@@ -168,6 +190,7 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         selectSession("")
         messages.value = emptyList()
         buffers.clear()
+        lastEmitAt.clear()
         setDraft("")
     }
 
@@ -178,8 +201,38 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
                 val name = payload.optJSONObject("input")?.let { it.optText("name") }
                     ?: payload.optText("name")
                 _thinking.value = ToolActivity(name.ifBlank { "tool" }, System.currentTimeMillis())
+                // R1-09: record the call for the chip line under the reply group. Results are
+                // paired back by toolCallId; a blank id falls back to a unique synthetic one
+                // so two unnamed calls can never collapse into one record.
+                val id = payload.optText("toolCallId").ifBlank { "call-${System.nanoTime()}" }
+                toolCalls.value = toolCalls.value + ToolCallUi(
+                    toolCallId = id,
+                    name = name.ifBlank { "tool" },
+                    startedAtMs = System.currentTimeMillis(),
+                )
             }
-            "tool.result", "error" -> _thinking.value = null
+            "tool.result" -> {
+                _thinking.value = null
+                closeToolCall(payload.optText("toolCallId"), payload.optBoolean("ok", true))
+            }
+            "error" -> _thinking.value = null
+        }
+    }
+
+    /** Pair a `tool.result` to its open call by toolCallId (timestamp source for the chips). */
+    private fun closeToolCall(toolCallId: String, ok: Boolean) {
+        val now = System.currentTimeMillis()
+        var closed = false
+        toolCalls.value = toolCalls.value.map { call ->
+            when {
+                // Result without an id (never seen from this host): fall back to the oldest
+                // open call so no chip spins forever.
+                !closed && call.isOpen && (call.toolCallId == toolCallId || toolCallId.isEmpty()) -> {
+                    closed = true
+                    call.copy(endedAtMs = now, ok = ok)
+                }
+                else -> call
+            }
         }
     }
 
@@ -189,8 +242,10 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
             runsBySession[session] = RunInfo(payload.optText("runId"), System.currentTimeMillis())
         }
         if (session.isEmpty() || session == sessionId.value) {
-            // A fresh run in this chat retires the previous outcome row (and its mood).
+            // A fresh run in this chat retires the previous outcome row (and its mood) and
+            // resets the chip line — the new run's calls replace the old run's.
             outcome.value = null
+            toolCalls.value = emptyList()
         }
         if (sessionId.value.isEmpty() && session.isNotEmpty()) selectSession(session)
         recomputeRunning()
@@ -203,18 +258,36 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         if (messageId.isEmpty() || text.isEmpty()) return
         if (sessionId.value.isEmpty()) selectSession(session)
         if (sessionId.value != session) return
+        // Buffer immediately (no text is ever dropped); publishing is throttled (CHAT-06) so
+        // the transcript recomposes ~20×/s at most instead of per token, and each publish is
+        // one index-replacing list copy (ENG-03) instead of unbounded per-token churn.
         buffers.getOrPut(messageId) { StringBuilder() }.append(text)
-        val current = messages.value.toMutableList()
-        val index = current.indexOfFirst { it.id == messageId }
-        val rendered = buffers[messageId].toString()
-        if (index >= 0) {
-            current[index] = current[index].copy(content = rendered, pending = true)
-        } else {
-            // Delta payloads carry no timestamp or runId — the next /messages refetch fills
-            // both in; blank runId keeps the streaming tail in the group it belongs to.
-            current.add(ChatMessageUi(messageId, role = "assistant", content = rendered, pending = true, createdAtMs = System.currentTimeMillis()))
+        val now = System.currentTimeMillis()
+        if (!shouldEmit(lastEmitAt[messageId] ?: 0L, now, deltaEmitThresholdMs)) return
+        lastEmitAt[messageId] = now
+        messages.value = applyBuffers(messages.value, onlyFor = messageId)
+    }
+
+    /**
+     * Push buffered delta text into the transcript list, replacing only the touched rows.
+     * Shared by the throttled publish and the final flush; [onlyFor] limits it to one
+     * message (publish) or flushes everything (run end).
+     */
+    private fun applyBuffers(current: List<ChatMessageUi>, onlyFor: String?): List<ChatMessageUi> {
+        val updated = current.toMutableList()
+        for ((id, buffer) in buffers) {
+            if (onlyFor != null && id != onlyFor) continue
+            val rendered = buffer.toString()
+            val index = updated.indexOfFirst { it.id == id }
+            if (index >= 0) {
+                updated[index] = updated[index].copy(content = rendered, pending = true)
+            } else {
+                // Delta payloads carry no timestamp or runId — the next /messages refetch fills
+                // both in; blank runId keeps the streaming tail in the group it belongs to.
+                updated.add(ChatMessageUi(id, role = "assistant", content = rendered, pending = true, createdAtMs = System.currentTimeMillis()))
+            }
         }
-        messages.value = current
+        return updated
     }
 
     fun onRunFinished(payload: JSONObject) {
@@ -236,7 +309,11 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
             )
             // The laptop owns the truth (final text, splits, errors) — refetch on next poll.
             // Another session finishing must not touch this chat's buffers or working row.
+            // The final flush publishes whatever the throttle still held (regardless of the
+            // timer), so the last tokens are on screen even before the refetch lands.
+            messages.value = applyBuffers(messages.value, onlyFor = null)
             buffers.clear()
+            lastEmitAt.clear()
             _thinking.value = null
         }
         recomputeRunning()
@@ -246,6 +323,11 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     fun stopLocalRun() {
         runsBySession.remove(sessionId.value)
         _thinking.value = null
+        // Close any still-open calls so the chip line never keeps spinning after a stop.
+        val now = System.currentTimeMillis()
+        toolCalls.value = toolCalls.value.map { call ->
+            if (call.isOpen) call.copy(endedAtMs = now) else call
+        }
         recomputeRunning()
     }
 

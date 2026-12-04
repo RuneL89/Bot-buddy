@@ -4,10 +4,20 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -59,11 +69,13 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
@@ -71,6 +83,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
@@ -85,8 +98,13 @@ import com.botbuddy.mobile.data.Mood
 import com.botbuddy.mobile.data.OutcomeStatus
 import com.botbuddy.mobile.data.SendState
 import com.botbuddy.mobile.data.SessionUi
+import com.botbuddy.mobile.data.ToolCallUi
 import com.botbuddy.mobile.data.TranscriptItem
 import com.botbuddy.mobile.data.buildTranscript
+import com.botbuddy.mobile.data.formatToolDuration
+import com.botbuddy.mobile.data.humaniseToolName
+import com.botbuddy.mobile.data.isPlaceholder
+import com.botbuddy.mobile.data.isOpen
 import com.botbuddy.mobile.data.mascotMoodFor
 import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.textAt
@@ -196,6 +214,8 @@ fun ChatScreen(
     val running by chat.running.collectAsState()
     val sessionId by chat.sessionId.collectAsState()
     val thinking by chat.thinking.collectAsState()
+    // R1-09: the current run's tool calls, rendered as the chip line under the latest group.
+    val toolCalls by chat.toolCalls.collectAsState()
     val sendState by chat.sendState.collectAsState()
     val outcome by chat.outcome.collectAsState()
     val pendingCards by approvals.pending.collectAsState()
@@ -456,7 +476,8 @@ fun ChatScreen(
         }
     }
 
-    /** The single send path: composer sends, suggestion cards, retries and failure-row retries. */
+    /** The single send path: composer sends, retries and failure-row retries (suggestion
+     * cards fill the composer instead — desktop parity, so they never call this). */
     fun sendText(text: String, interrupt: Boolean = false) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() || chat.sendState.value is SendState.InFlight) return
@@ -524,7 +545,9 @@ fun ChatScreen(
                     WelcomeBlock(
                         sessions = sessions,
                         linkLive = conn.live,
-                        onSuggestion = { text -> sendText(text) },
+                        // Desktop parity: a suggestion FILLS the composer, it does not send —
+                        // a stray tap must not launch a long run (sprint-4 verification).
+                        onSuggestion = { text -> setComposer(text) },
                         onOpenSession = ::openSession,
                     )
                 }
@@ -532,7 +555,7 @@ fun ChatScreen(
             items(transcript, key = { it.key }) { item ->
                 when (item) {
                     is TranscriptItem.DateSeparator -> DateSeparatorRow(item.label)
-                    is TranscriptItem.UserMessage -> UserBubble(item.message)
+                    is TranscriptItem.UserMessage -> UserBubble(item.message, onToast = onToast)
                     is TranscriptItem.AssistantGroup -> {
                         val live = item.key == liveGroupKey
                         AssistantGroupRow(
@@ -542,8 +565,12 @@ fun ChatScreen(
                             // entrance bounce — otherwise the group avatar and the line's
                             // mascot would both bounce on a pending decision.
                             animated = live && !alertLineVisible,
+                            // Tool chips belong to the latest reply group — ChatStore keeps the
+                            // most recent run's calls until the next run starts (R1-09).
+                            tools = if (live) toolCalls else emptyList(),
                             onWidgetSend = { text -> setComposer(text); doSend(interrupt = true) },
                             onOpenFile = { previewPath = it },
+                            onToast = onToast,
                         )
                     }
                     is TranscriptItem.RunSummaryRow -> RunSummaryRowView(item.durationMs)
@@ -752,6 +779,31 @@ fun ChatScreen(
         previewPath?.let { path ->
             FilePreviewDialog(path = path, api = api, onDismiss = { previewPath = null })
         }
+
+        // Full-screen markdown image (CHAT-09). Rendered ONCE here — a stable composition
+        // point outside the LazyColumn — because hosting the dialog inside the image
+        // transformer's slot made it flicker shut on poll/refetch recompositions (ISSUE-4).
+        val fullscreenImage by CoilImageTransformer.fullscreen
+        if (fullscreenImage != null) {
+            androidx.compose.ui.window.Dialog(
+                onDismissRequest = { CoilImageTransformer.fullscreen.value = null },
+                properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+            ) {
+                coil.compose.AsyncImage(
+                    model = fullscreenImage,
+                    contentDescription = "image, full screen",
+                    contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+                    // Same loud failure as the inline image: a blocked URL shows the red
+                    // box full-screen instead of a transparent, pixel-less window.
+                    error = androidx.compose.ui.graphics.painter.ColorPainter(
+                        androidx.compose.ui.graphics.Color(0xFFFF5F6D),
+                    ),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable { CoilImageTransformer.fullscreen.value = null },
+                )
+            }
+        }
     }
 }
 
@@ -801,7 +853,8 @@ private fun WelcomeBlock(
                     text,
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp).semantics {
-                        contentDescription = "Send: $text"
+                        // Fills the composer (desktop parity) — it does not send.
+                        contentDescription = "Suggestion: $text"
                     },
                 )
             }
@@ -847,29 +900,52 @@ private fun DateSeparatorRow(label: String) {
 }
 
 /** The owner's message: coral gradient, dark text, tail at the top right, ≤ 82 % width. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun UserBubble(message: ChatMessageUi) {
+private fun UserBubble(message: ChatMessageUi, onToast: (String) -> Unit) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
         // Captured: `maxWidth` inside the nested Row lambda cannot be resolved implicitly.
         val maxBubbleWidth = maxWidth * 0.82f
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             Column(horizontalAlignment = Alignment.End) {
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = maxBubbleWidth)
-                        .clip(BubbleShape(TailSide.Right))
-                        .background(
-                            // plan §5.1: #FF7A59 → #E8624A — primary into the Palette's
-                            // gradient-only deep coral.
-                            Brush.linearGradient(listOf(MaterialTheme.colorScheme.primary, CoralDeep)),
+                Box {
+                    Box(
+                        modifier = Modifier
+                            .widthIn(max = maxBubbleWidth)
+                            .clip(BubbleShape(TailSide.Right))
+                            .background(
+                                // plan §5.1: #FF7A59 → #E8624A — primary into the Palette's
+                                // gradient-only deep coral.
+                                Brush.linearGradient(listOf(MaterialTheme.colorScheme.primary, CoralDeep)),
+                            )
+                            // Long-press copies the owner's own words (CHAT-05); the tap half
+                            // of the gesture stays inert so the bubble keeps its look.
+                            .combinedClickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onLongClick = { menuOpen = true },
+                                onClick = {},
+                            )
+                            .padding(horizontal = 13.dp, vertical = 10.dp),
+                    ) {
+                        Text(
+                            message.content.trim(),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onPrimary,
                         )
-                        .padding(horizontal = 13.dp, vertical = 10.dp),
-                ) {
-                    Text(
-                        message.content.trim(),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onPrimary,
-                    )
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Copy text") },
+                            onClick = {
+                                menuOpen = false
+                                clipboard.setText(AnnotatedString(message.content))
+                                onToast("Copied")
+                            },
+                        )
+                    }
                 }
                 if (message.queued) {
                     Text("queued", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
@@ -882,77 +958,253 @@ private fun UserBubble(message: ChatMessageUi) {
 /**
  * One assistant run as a single visual unit (CHAT-01, REQ-01): the 28 dp mascot beside the
  * group, its segments in one tailed panel-gradient bubble — text capped at 82 %, widgets
- * free to use the full bubble width (CHAT-15).
+ * free to use the full bubble width (CHAT-15). Below the bubble: the run's tool-call chip
+ * line (R1-09) and the "Done" exit for text-selection mode.
  */
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun AssistantGroupRow(
     group: TranscriptItem.AssistantGroup,
     mood: Mood,
     animated: Boolean,
+    tools: List<ToolCallUi>,
     onWidgetSend: (String) -> Unit,
     onOpenFile: (String) -> Unit,
+    onToast: (String) -> Unit,
 ) {
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        // Captured: `maxWidth` inside the nested Row lambda cannot be resolved implicitly.
-        val textMax = maxWidth * 0.82f
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-            // The avatar aligns to the group's first line; still frames for history so the
-            // transcript does not shimmer while it is read (plan §4.1).
-            BuddyMascot(
-                mood = mood,
-                size = ASSISTANT_AVATAR_DP.dp,
-                animated = animated,
-                modifier = Modifier.padding(top = 10.dp),
-            )
-            Spacer(Modifier.width(AVATAR_GAP_DP.dp))
-            Column(modifier = Modifier.weight(1f, fill = false)) {
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = textMax)
-                        .clip(BubbleShape(TailSide.Left))
-                        .background(
-                            // panel gradient (plan §5.1): surfaceVariant fading into surface.
-                            Brush.verticalGradient(listOf(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.surface)),
-                        )
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        for (segment in splitContent(group.messages.joinToString("\n\n") { it.content })) {
-                            if (segment.text.isNotBlank()) {
-                                // The host's "Working on it…" sentinel reads muted while the run is
-                                // still live; settled history keeps it as ordinary content (CHAT-14).
-                                val placeholder = group.isLive && segment.text.trim() == "Working on it…"
-                                if (placeholder) {
-                                    Text(
-                                        segment.text.trim(),
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                } else {
-                                    // Assistant text is real markdown on the desktop — render it
-                                    // the same way; while streaming, new text is announced politely.
-                                    MarkdownText(
-                                        segment.text.trim(),
-                                        modifier = if (group.isLive) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier,
-                                    )
+    var menuOpen by remember { mutableStateOf(false) }
+    // Selection mode (CHAT-05/A11Y-04): long-press offers "Select text"; the SelectionContainer
+    // then owns long-press for its selection handles, so the exit lives in the Done button
+    // below the bubble, not in the menu.
+    var selecting by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    // CHAT-06: parse the bubble's content once per content change, not per recomposition —
+    // a streaming reply used to re-segment (and re-parse every segment) on every token.
+    val content = group.messages.joinToString("\n\n") { it.content }
+    val segments = remember(group.key, content) { splitContent(content) }
+    val plainText = remember(segments) {
+        segments.filter { it.widget == null && it.text.isNotBlank() }.joinToString("\n\n") { it.text.trim() }
+    }
+    // Same idea for the download-path regex scan.
+    val joinedContents = remember(group.key, content) { group.messages.joinToString(" ") { it.content } }
+    val paths = remember(joinedContents) { mentionedPaths(joinedContents) }
+    // Cached so MarkdownText stays skippable: two Modifier.semantics{} instances are never
+    // equal, and an unstable modifier would re-run the parser on every recomposition.
+    val liveModifier = remember(group.isLive) {
+        if (group.isLive) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier
+    }
+    // The blinking cursor (CHAT-16, WORK-05) rides on the group's still-pending tail message:
+    // visible once real text streams, hidden while the row is still the waiting sentinel
+    // (the ThinkingRow mascot covers "waiting", the cursor covers "writing").
+    val tail = group.messages.lastOrNull()
+    val streamingCursor = group.isLive && tail != null && tail.pending && !isPlaceholder(true, tail.content)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            // Captured: `maxWidth` inside the nested Row lambda cannot be resolved implicitly.
+            val textMax = maxWidth * 0.82f
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                // The avatar aligns to the group's first line; still frames for history so the
+                // transcript does not shimmer while it is read (plan §4.1).
+                BuddyMascot(
+                    mood = mood,
+                    size = ASSISTANT_AVATAR_DP.dp,
+                    animated = animated,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+                Spacer(Modifier.width(AVATAR_GAP_DP.dp))
+                Column(modifier = Modifier.weight(1f, fill = false)) {
+                    Box {
+                        Box(
+                            modifier = Modifier
+                                .widthIn(max = textMax)
+                                .clip(BubbleShape(TailSide.Left))
+                                .background(
+                                    // panel gradient (plan §5.1): surfaceVariant fading into surface.
+                                    Brush.verticalGradient(listOf(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.surface)),
+                                )
+                                // Long-press opens the copy/select menu (CHAT-05). indication is
+                                // suppressed — the bubble must not flash like a button.
+                                .combinedClickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onLongClick = { menuOpen = true },
+                                    onClick = {},
+                                )
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            val segmentContent: @Composable () -> Unit = {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    for (segment in segments) {
+                                        if (segment.text.isNotBlank()) {
+                                            // CHAT-14: the pending flag decides; the literal string
+                                            // only covers rows the host saved with the sentinel inside.
+                                            if (isPlaceholder(pending = group.isLive, content = segment.text)) {
+                                                Text(
+                                                    segment.text.trim(),
+                                                    style = MaterialTheme.typography.bodyLarge,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            } else {
+                                                // Assistant text is real markdown on the desktop — render it
+                                                // the same way; while streaming, new text is announced politely.
+                                                MarkdownText(
+                                                    segment.text.trim(),
+                                                    modifier = liveModifier,
+                                                    onToast = onToast,
+                                                )
+                                            }
+                                        }
+                                        segment.widget?.let { json -> WidgetCard(json, onWidgetSend) }
+                                    }
+                                    if (streamingCursor) StreamingCursor()
                                 }
                             }
-                            segment.widget?.let { json -> WidgetCard(json, onWidgetSend) }
+                            if (selecting) SelectionContainer(content = segmentContent) else segmentContent()
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Copy text") },
+                                onClick = {
+                                    menuOpen = false
+                                    clipboard.setText(AnnotatedString(plainText))
+                                    onToast("Copied")
+                                },
+                            )
+                            // Desktop parity (App.tsx msg-copy): the raw markdown, fences included.
+                            DropdownMenuItem(
+                                text = { Text("Copy markdown") },
+                                onClick = {
+                                    menuOpen = false
+                                    clipboard.setText(AnnotatedString(content))
+                                    onToast("Copied markdown")
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (selecting) "Stop selecting" else "Select text") },
+                                onClick = {
+                                    menuOpen = false
+                                    selecting = !selecting
+                                },
+                            )
                         }
                     }
+                    // Laptop paths become tappable download chips; wrapped so long lists never
+                    // overflow (CHAT-15).
+                    if (paths.isNotEmpty()) {
+                        FlowRow(modifier = Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            paths.forEach { path -> FileChip(path, onOpen = onOpenFile) }
+                        }
+                    }
+                    if (selecting) {
+                        Text(
+                            "Done selecting",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { selecting = false }
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                                .semantics { contentDescription = "Stop selecting text" },
+                        )
+                    }
                 }
-                // Laptop paths become tappable download chips; wrapped so long lists never
-                // overflow (CHAT-15).
-                val paths = mentionedPaths(group.messages.joinToString(" ") { it.content })
-                if (paths.isNotEmpty()) {
-                    FlowRow(modifier = Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        paths.forEach { path -> FileChip(path, onOpen = onOpenFile) }
+            }
+        }
+        if (tools.isNotEmpty()) ToolChipsRow(tools)
+    }
+}
+
+/**
+ * The run's tool calls as one collapsed chip line under the reply group (R1-09): the newest
+ * call, how many steps, ✓ when all closed / ⟳ while one is still open. Tapping expands the
+ * per-call list with status and duration (use → result timestamps).
+ */
+@Composable
+private fun ToolChipsRow(calls: List<ToolCallUi>) {
+    var expanded by remember { mutableStateOf(false) }
+    val running = calls.any { it.isOpen }
+    val label = "${humaniseToolName(calls.last().name)} · ${calls.size} ${if (calls.size == 1) "step" else "steps"}"
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .padding(start = (ASSISTANT_AVATAR_DP + AVATAR_GAP_DP).dp)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 6.dp, vertical = 4.dp)
+                .semantics {
+                    contentDescription = "Tool steps: $label. Tap to ${if (expanded) "hide" else "show"} each call"
+                },
+        ) {
+            Text(
+                "⚙ $label",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Text(
+                if (running) " ⟳" else " ✓",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (running) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.success,
+            )
+        }
+        if (expanded) {
+            for (call in calls) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(start = (ASSISTANT_AVATAR_DP + AVATAR_GAP_DP + 10).dp, top = 2.dp, bottom = 2.dp),
+                ) {
+                    Text(
+                        if (call.isOpen) "⟳" else if (call.ok) "✓" else "✗",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = when {
+                            call.isOpen -> MaterialTheme.colorScheme.tertiary
+                            call.ok -> MaterialTheme.colorScheme.success
+                            else -> MaterialTheme.colorScheme.error
+                        },
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        humaniseToolName(call.name),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (!call.isOpen) {
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            formatToolDuration(call.endedAtMs - call.startedAtMs),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }
         }
     }
+}
+
+/** The 1 s alpha-pulsing block appended while a reply's text is still growing (CHAT-16). */
+@Composable
+private fun StreamingCursor() {
+    val transition = rememberInfiniteTransition(label = "stream-cursor")
+    val alpha by transition.animateFloat(
+        initialValue = 0.15f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 500, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "stream-cursor-alpha",
+    )
+    Text(
+        "▍",
+        style = MaterialTheme.typography.bodyLarge,
+        color = MaterialTheme.colorScheme.secondary,
+        modifier = Modifier.alpha(alpha),
+    )
 }
 
 /** "✓ Done · 2 m 41 s" — the run summary row (WORK-09), aligned under the group bubble. */
