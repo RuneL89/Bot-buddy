@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- VIS-01: flat white-on-transparent head silhouette — notification small icons must be
+     monochrome white so the system can tint them (replaces stat_notify_chat/sync). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M11.7,5.4 H12.3 V8 H11.7 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M10.5,4.2 A1.5,1.5 0 1 0 13.5,4.2 A1.5,1.5 0 1 0 10.5,4.2 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M8.5,7 H15.5 A4,3.4 0 0 1 19.5,10.4 V15.1 A4,3.4 0 0 1 15.5,18.5 H8.5 A4,3.4 0 0 1 4.5,15.1 V10.4 A4,3.4 0 0 1 8.5,7 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M8.1,12.9 A1,1.25 0 1 0 10.1,12.9 A1,1.25 0 1 0 8.1,12.9 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M13.9,12.9 A1,1.25 0 1 0 15.9,12.9 A1,1.25 0 1 0 13.9,12.9 Z" />
+    <path
+        android:pathData="M10.6,16.2 Q12,17.3 13.4,16.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="0.7"
+        android:strokeLineCap="round" />
+</vector>

@@ -640,7 +640,15 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
+    // Follow-the-end only (mirror of the phone's WORK-01 fix): when the owner has scrolled
+    // up to read history, new/streaming content must not hijack the scroll position. Only
+    // keep the view pinned to the newest line when it is already at (or near) the end.
+    const messagesEl = scrollRef.current;
+    if (!messagesEl) return;
+    const distanceFromEnd = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
+    if (distanceFromEnd < 80) {
+      messagesEl.scrollTo({ top: messagesEl.scrollHeight, behavior: 'smooth' });
+    }
   }, [messages, streamingMap]);
 
   useEffect(() => {

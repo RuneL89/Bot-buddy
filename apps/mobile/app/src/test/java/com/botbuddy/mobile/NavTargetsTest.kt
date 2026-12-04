@@ -1,0 +1,80 @@
+package com.botbuddy.mobile
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+/**
+ * The intent-to-target matrix (R0-03 / NAV-09): every entry point (notifications,
+ * shortcuts, later botbuddy:// links) parses through NavTargets.parseNavTarget, so the
+ * whole mapping is pinned here on the JVM.
+ */
+class NavTargetsTest {
+
+    private fun parse(
+        action: String? = null,
+        session: String? = null,
+        tab: String? = null,
+        task: String? = null,
+        routine: String? = null,
+    ): String? = NavTargets.parseNavTarget(action, session, tab, task, routine)
+
+    @Test
+    fun `plain app launch parses to nothing`() {
+        assertNull(parse())
+        assertNull(parse(action = "android.intent.action.MAIN"))
+    }
+
+    @Test
+    fun `empty and null strings parse to nothing`() {
+        assertNull(parse(session = "", tab = "", task = "", routine = ""))
+        assertNull(parse(session = null, tab = null, task = null, routine = null))
+    }
+
+    @Test
+    fun `literal null text is treated as absent everywhere`() {
+        // ENG-02 lesson: hosts have emitted the literal text "null" into fields.
+        assertNull(parse(session = "null", tab = "null", task = "null", routine = "null"))
+        assertEquals("approvals", parse(session = "null", tab = "approvals"))
+    }
+
+    @Test
+    fun `new chat shortcut action wins`() {
+        assertEquals(NavTargets.ACTION_NEW_CHAT, parse(action = NavTargets.ACTION_NEW_CHAT, tab = "approvals"))
+    }
+
+    @Test
+    fun `run result notification opens its conversation`() {
+        assertEquals("session:s-123", parse(session = "s-123", tab = "chat"))
+    }
+
+    @Test
+    fun `task and routine notifications open the exact item`() {
+        assertEquals("task:t-9", parse(task = "t-9", tab = "activity"))
+        assertEquals("routine:r-4", parse(routine = "r-4", tab = "routines"))
+    }
+
+    @Test
+    fun `approval and shortcut tabs parse as bare tab names`() {
+        assertEquals("approvals", parse(tab = "approvals"))
+        assertEquals("activity", parse(tab = "activity"))
+        assertEquals("chat", parse(tab = "chat"))
+        assertEquals("tasks", parse(tab = "tasks"))
+        assertEquals("routines", parse(tab = "routines"))
+    }
+
+    @Test
+    fun `most specific item outranks the tab extra`() {
+        // A sender that carries both a conversation and a tab lands on the conversation;
+        // the same for tasks and routines. (documented priority in NavTargets)
+        assertEquals("session:s-1", parse(session = "s-1", task = "t-1", routine = "r-1", tab = "approvals"))
+        assertEquals("task:t-1", parse(task = "t-1", routine = "r-1", tab = "approvals"))
+        assertEquals("routine:r-1", parse(routine = "r-1", tab = "approvals"))
+    }
+
+    @Test
+    fun `unknown tab names still navigate as themselves`() {
+        // The tab branch is a pass-through: a future sender must not be dropped.
+        assertEquals("somewhere", parse(tab = "somewhere"))
+    }
+}

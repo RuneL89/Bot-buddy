@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- VIS-01: the app background navy behind the mascot head (palette Bg). -->
+<resources>
+    <color name="ic_launcher_background">#0A0C11</color>
+</resources>

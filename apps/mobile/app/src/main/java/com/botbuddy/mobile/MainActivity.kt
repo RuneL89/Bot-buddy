@@ -11,12 +11,19 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -34,7 +41,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.botbuddy.mobile.data.AppGraph
@@ -78,10 +90,12 @@ class MainActivity : ComponentActivity() {
         val requested = navTarget(intent)
         // Consume it: a later recreation (rotation, process restore) must not replay the jump.
         intent?.action = null
-        intent?.removeExtra(LiveService.EXTRA_TAB)
-        intent?.removeExtra(LiveService.EXTRA_SESSION)
+        intent?.removeExtra(NavTargets.EXTRA_TAB)
+        intent?.removeExtra(NavTargets.EXTRA_SESSION)
+        intent?.removeExtra(NavTargets.EXTRA_TASK)
+        intent?.removeExtra(NavTargets.EXTRA_ROUTINE)
         // "New chat" from a shortcut outranks reopening the last conversation.
-        if (requested == LiveService.ACTION_NEW_CHAT) AppGraph.store.lastSessionId = ""
+        if (requested == NavTargets.ACTION_NEW_CHAT) AppGraph.store.lastSessionId = ""
         navRequest.value = navSeq.incrementAndGet() to requested
         setContent {
             BotBuddyTheme {
@@ -109,14 +123,18 @@ class MainActivity : ComponentActivity() {
         navRequest.value = navSeq.incrementAndGet() to navTarget(intent)
     }
 
-    /** A notification names a conversation first, then a tab; a shortcut names an action. */
-    private fun navTarget(intent: Intent?): String? = when {
-        intent?.action == LiveService.ACTION_NEW_CHAT -> LiveService.ACTION_NEW_CHAT
-        else -> intent?.getStringExtra(LiveService.EXTRA_SESSION)
-            ?.takeIf { it.isNotEmpty() && it != "null" }
-            ?.let { SESSION_PREFIX + it }
-            ?: intent?.getStringExtra(LiveService.EXTRA_TAB)?.takeIf { it.isNotEmpty() }
-    }
+    /**
+     * A notification names a specific item first (conversation, task, routine), then a tab;
+     * a shortcut names an action. The whole matrix lives in NavTargets so every entry point
+     * parses identically.
+     */
+    private fun navTarget(intent: Intent?): String? = NavTargets.parseNavTarget(
+        action = intent?.action,
+        session = intent?.getStringExtra(NavTargets.EXTRA_SESSION),
+        tab = intent?.getStringExtra(NavTargets.EXTRA_TAB),
+        task = intent?.getStringExtra(NavTargets.EXTRA_TASK),
+        routine = intent?.getStringExtra(NavTargets.EXTRA_ROUTINE),
+    )
 
     /** Start the link service, ask for notifications once, offer battery exemption once. */
     private fun onPaired() {
@@ -147,9 +165,6 @@ private const val TAB_CODING = 12
 private const val TAB_STATUS = 13
 private const val TAB_REMOTE = 14
 
-/** A pending navigation of the form "session:<id>" opens that conversation. */
-private const val SESSION_PREFIX = "session:"
-
 private val NAV = listOf("Chat", "Approvals", "Activity", "More")
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -158,6 +173,8 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
     // Saveable: a rotation or process restore lands back where the owner was.
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var toast by remember { mutableStateOf("") }
+    // R0-03: the id a deep link wants emphasized in Tasks/Routines (not a detail view).
+    var focusId by remember { mutableStateOf<String?>(null) }
     val conn by AppGraph.live.conn.collectAsState()
     val pending by AppGraph.approvals.pending.collectAsState()
 
@@ -170,13 +187,14 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
     LaunchedEffect(navRequest.value) {
         val (_, target) = navRequest.value
         if (target.isNullOrEmpty()) return@LaunchedEffect
+        focusId = null
         tab = when {
-            target == LiveService.ACTION_NEW_CHAT -> {
+            target == NavTargets.ACTION_NEW_CHAT -> {
                 AppGraph.chat.newChat()
                 0
             }
-            target.startsWith(SESSION_PREFIX) -> {
-                val id = target.removePrefix(SESSION_PREFIX)
+            target.startsWith(NavTargets.SESSION_PREFIX) -> {
+                val id = target.removePrefix(NavTargets.SESSION_PREFIX)
                 // Claim the session before the chat screen composes, so its own "reopen last chat"
                 // restore does not race this one; then load the transcript from the laptop.
                 AppGraph.chat.selectSession(id)
@@ -189,9 +207,18 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                 }
                 0
             }
-            target == LiveService.TAB_APPROVALS -> 1
-            target == LiveService.TAB_ACTIVITY -> 2
-            target == LiveService.TAB_TASKS -> TAB_TASKS
+            target.startsWith(NavTargets.TASK_PREFIX) -> {
+                focusId = target.removePrefix(NavTargets.TASK_PREFIX)
+                TAB_TASKS
+            }
+            target.startsWith(NavTargets.ROUTINE_PREFIX) -> {
+                focusId = target.removePrefix(NavTargets.ROUTINE_PREFIX)
+                TAB_ROUTINES
+            }
+            target == NavTargets.TAB_APPROVALS -> 1
+            target == NavTargets.TAB_ACTIVITY -> 2
+            target == NavTargets.TAB_TASKS -> TAB_TASKS
+            target == NavTargets.TAB_ROUTINES -> TAB_ROUTINES
             else -> 0
         }
         // Not cleared: the request's id makes every future delivery a distinct key, so the
@@ -240,42 +267,82 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
             }
         },
     ) { padding ->
-        androidx.compose.foundation.layout.Box(modifier = Modifier.padding(padding)) {
-            // Each tab renders inside the state holder: rememberSaveable state (scroll
-            // positions, picker selections) survives switching, and the current tab's state
-            // lands in the activity's saved-instance-state for process-death restore.
-            val stateHolder = rememberSaveableStateHolder()
-            stateHolder.SaveableStateProvider(tab) {
-                when (tab) {
-                    0 -> ChatScreen(api = AppGraph.api, chat = AppGraph.chat, store = AppGraph.store, conn = conn, onToast = { toast = it })
-                    1 -> ApprovalsScreen(api = AppGraph.api, approvals = AppGraph.approvals, activity = AppGraph.activity, onToast = { toast = it })
-                    2 -> ActivityScreen(store = AppGraph.store, api = AppGraph.api, activity = AppGraph.activity)
-                    TAB_TASKS -> TasksScreen(api = AppGraph.api, onToast = { toast = it })
-                    TAB_ROUTINES -> RoutinesScreen(api = AppGraph.api, onToast = { toast = it })
-                    TAB_CODING -> CodingScreen(api = AppGraph.api, onToast = { toast = it }, onStarted = { tab = 0 })
-                    TAB_REMOTE -> RemoteScreen(api = AppGraph.api, onToast = { toast = it })
-                    TAB_STATUS -> StatusScreen(
-                        store = AppGraph.store,
-                        api = AppGraph.api,
-                        conn = conn,
-                        approvals = AppGraph.approvals,
-                        onUnpair = onUnpair,
-                    )
-                    else -> MoreScreen(onOpen = { tab = it })
+        androidx.compose.foundation.layout.Column(modifier = Modifier.padding(padding).fillMaxSize()) {
+            // STAT-01: offline is visible on every tab and sub-screen — the shell owns the
+            // state, so no screen can forget it. It persists until the link is live again;
+            // there is no fake dismiss (reconnection is automatic, Status has the controls).
+            if (!conn.live) OfflineBanner(detail = conn.detail)
+            androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
+                // Each tab renders inside the state holder: rememberSaveable state (scroll
+                // positions, picker selections) survives switching, and the current tab's state
+                // lands in the activity's saved-instance-state for process-death restore.
+                val stateHolder = rememberSaveableStateHolder()
+                stateHolder.SaveableStateProvider(tab) {
+                    when (tab) {
+                        0 -> ChatScreen(api = AppGraph.api, chat = AppGraph.chat, store = AppGraph.store, conn = conn, onToast = { toast = it })
+                        1 -> ApprovalsScreen(api = AppGraph.api, approvals = AppGraph.approvals, activity = AppGraph.activity, onToast = { toast = it })
+                        2 -> ActivityScreen(store = AppGraph.store, api = AppGraph.api, activity = AppGraph.activity)
+                        TAB_TASKS -> TasksScreen(api = AppGraph.api, onToast = { toast = it }, focusId = focusId)
+                        TAB_ROUTINES -> RoutinesScreen(api = AppGraph.api, onToast = { toast = it }, focusId = focusId)
+                        TAB_CODING -> CodingScreen(api = AppGraph.api, onToast = { toast = it }, onStarted = { tab = 0 })
+                        TAB_REMOTE -> RemoteScreen(api = AppGraph.api, onToast = { toast = it })
+                        TAB_STATUS -> StatusScreen(
+                            store = AppGraph.store,
+                            api = AppGraph.api,
+                            conn = conn,
+                            approvals = AppGraph.approvals,
+                            onUnpair = onUnpair,
+                        )
+                        else -> MoreScreen(onOpen = { tab = it })
+                    }
                 }
-            }
-            if (toast.isNotEmpty()) {
-                androidx.compose.material3.Card(
-                    colors = androidx.compose.material3.CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                    ),
-                    modifier = Modifier
-                        .align(androidx.compose.ui.Alignment.BottomCenter)
-                        .padding(20.dp),
-                ) {
-                    Text(toast, modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+                if (toast.isNotEmpty()) {
+                    androidx.compose.material3.Card(
+                        colors = androidx.compose.material3.CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        ),
+                        modifier = Modifier
+                            .align(androidx.compose.ui.Alignment.BottomCenter)
+                            .padding(20.dp),
+                    ) {
+                        Text(toast, modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
         }
+    }
+}
+
+/**
+ * STAT-01: the shell-level offline banner — slim, muted surface, Warn dot. It shows
+ * whenever the SSE link is not live (connecting or down) with the connection's own detail
+ * string, and disappears on its own when the link comes back. Not dismissible on purpose:
+ * nothing the owner can do here works better than the automatic reconnect, and hiding the
+ * state would be STAT-01 again. TalkBack reads it as "Offline" plus the message.
+ */
+@Composable
+private fun OfflineBanner(detail: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .semantics { contentDescription = "Offline" }
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        androidx.compose.foundation.layout.Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(com.botbuddy.mobile.ui.theme.Warn),
+        )
+        Text(
+            "Offline — Buddy may still be working on the laptop · $detail",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
