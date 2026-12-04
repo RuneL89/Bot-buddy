@@ -1,0 +1,217 @@
+import { execFile } from 'node:child_process';
+import Fastify, { type FastifyInstance } from 'fastify';
+import type { Store } from './store.js';
+import { hashToken } from './devices.js';
+
+/**
+ * Tailnet device listener: a second Fastify app sharing the loopback API's route table
+ * but authenticating PAIRED DEVICE tokens (not the desktop bearer) and enforcing a
+ * strict route allowlist. Everything not allow-listed — /internal/*, /hooks/*, vault,
+ * Google tokens, settings, ZCode config — is refused for device clients.
+ */
+
+const CGNAT_RE = /\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(\d{1,3})\.(\d{1,3})\b/;
+const TAILSCALE_CLI_CANDIDATES = ['tailscale', 'C:\\Program Files\\Tailscale\\tailscale.exe'];
+
+function run(command: string, args: string[], timeoutMs = 4000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { windowsHide: true, timeout: timeoutMs }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(String(stdout ?? ''));
+    });
+  });
+}
+
+/** The laptop's Tailscale IPv4 (100.64/10): via the CLI, else parsed from ipconfig. */
+export async function detectTailnetIpv4(): Promise<string | null> {
+  for (const cli of TAILSCALE_CLI_CANDIDATES) {
+    try {
+      const out = await run(cli, ['ip', '-4']);
+      const ip = out.split(/\r?\n/).map((line) => line.trim()).find((line) => CGNAT_RE.test(line));
+      if (ip) return ip;
+    } catch {
+      /* CLI missing — try the next candidate */
+    }
+  }
+  try {
+    const out = await run('ipconfig', []);
+    const match = out.match(CGNAT_RE);
+    if (match) return match[0];
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+// ---- device route policy ----------------------------------------------------
+
+const AUTH_EXEMPT: Array<{ m: string; re: RegExp }> = [
+  { m: 'GET', re: /^\/health$/ },
+  { m: 'POST', re: /^\/devices\/claim$/ },
+];
+
+const ALLOWED: Array<{ m: string; re: RegExp }> = [
+  // observation
+  { m: 'GET', re: /^\/state$/ },
+  { m: 'GET', re: /^\/bots$/ },
+  { m: 'GET', re: /^\/models$/ },
+  { m: 'GET', re: /^\/sessions$/ },
+  { m: 'GET', re: /^\/messages$/ },
+  { m: 'GET', re: /^\/runs\/[\w-]+$/ },
+  { m: 'GET', re: /^\/approvals$/ },
+  { m: 'GET', re: /^\/tasks$/ },
+  { m: 'GET', re: /^\/tasks\/[\w-]+\/timeline$/ },
+  { m: 'GET', re: /^\/waits$/ },
+  { m: 'GET', re: /^\/activity$/ },
+  { m: 'GET', re: /^\/screenshots\/[\w.-]+\.(png|jpg)$/ },
+  { m: 'GET', re: /^\/autonomy$/ },
+  { m: 'GET', re: /^\/audit$/ },
+  { m: 'GET', re: /^\/memory$/ },
+  { m: 'GET', re: /^\/routines$/ },
+  { m: 'GET', re: /^\/routines\/[\w-]+\/runs$/ },
+  { m: 'GET', re: /^\/playbooks$/ },
+  { m: 'GET', re: /^\/events$/ },
+  // actions (same policy engine as the desktop — nothing is pre-approved here)
+  { m: 'POST', re: /^\/chat$/ },
+  { m: 'POST', re: /^\/runs\/[\w-]+\/cancel$/ },
+  { m: 'POST', re: /^\/runs\/cancel-all$/ },
+  { m: 'POST', re: /^\/approvals\/[\w-]+\/decide$/ },
+  { m: 'POST', re: /^\/tasks\/[\w-]+\/handoff$/ },
+  { m: 'POST', re: /^\/waits\/[\w-]+\/fire$/ },
+  { m: 'POST', re: /^\/autonomy\/pause$/ },
+  { m: 'POST', re: /^\/routines$/ },
+  { m: 'POST', re: /^\/routines\/[\w-]+\/run$/ },
+  { m: 'POST', re: /^\/routines\/[\w-]+\/opened$/ },
+  { m: 'POST', re: /^\/coding\/start$/ },
+  { m: 'POST', re: /^\/uploads$/ },
+  { m: 'POST', re: /^\/files\/read$/ },
+  { m: 'PUT', re: /^\/bots\/[\w-]+\/model$/ },
+  { m: 'PATCH', re: /^\/routines\/[\w-]+$/ },
+];
+
+/** Remote GUI + app updates join in later phases; kept explicit here. */
+const PLANNED: Array<{ m: string; re: RegExp }> = [
+  { m: 'GET', re: /^\/devices\/apk\/latest$/ },
+  { m: 'GET', re: /^\/remote\/screen$/ },
+  { m: 'POST', re: /^\/remote\/(click|type|key|scroll)$/ },
+];
+
+function matches(list: Array<{ m: string; re: RegExp }>, method: string, url: string): boolean {
+  const path = url.split('?')[0];
+  return list.some((rule) => rule.m === method && rule.re.test(path));
+}
+
+const FAIL_WINDOW_MS = 5 * 60_000;
+const FAIL_LIMIT = 20;
+const CLAIM_LIMIT = 30;
+
+export interface TailnetAuthState {
+  devices: Map<string, { lastTouch: number }>;
+  failures: Map<string, { count: number; windowStart: number; blockedUntil: number }>;
+  claims: Map<string, { count: number; windowStart: number; blockedUntil: number }>;
+}
+
+/**
+ * Build the tailnet-facing Fastify app. `registerApi` reuses the HostServer's route
+ * table; the hooks below sit in front of it.
+ */
+export function buildTailnetApp(opts: {
+  store: Store;
+  registerApi: (api: FastifyInstance) => void;
+  bodyLimit?: number;
+}): FastifyInstance {
+  const { store } = opts;
+  const app = Fastify({ logger: false, bodyLimit: opts.bodyLimit ?? 25_000_000 });
+  const state: TailnetAuthState = { devices: new Map(), failures: new Map(), claims: new Map() };
+
+  const windowEntry = (
+    map: Map<string, { count: number; windowStart: number; blockedUntil: number }>,
+    ip: string,
+  ): { count: number; windowStart: number; blockedUntil: number } => {
+    const now = Date.now();
+    const entry = map.get(ip);
+    if (!entry || entry.windowStart + FAIL_WINDOW_MS < now) {
+      const fresh = { count: 0, windowStart: now, blockedUntil: 0 };
+      map.set(ip, fresh);
+      return fresh;
+    }
+    return entry;
+  };
+
+  const isBlocked = (
+    map: Map<string, { count: number; windowStart: number; blockedUntil: number }>,
+    ip: string,
+  ): boolean => {
+    const entry = map.get(ip);
+    if (!entry) return false;
+    if (entry.blockedUntil > Date.now()) return true;
+    if (entry.windowStart + FAIL_WINDOW_MS < Date.now()) map.delete(ip);
+    return false;
+  };
+
+  const isFailBlocked = (ip: string): boolean => isBlocked(state.failures, ip);
+
+  const recordFailure = (ip: string): void => {
+    const entry = windowEntry(state.failures, ip);
+    entry.count += 1;
+    if (entry.count >= FAIL_LIMIT) entry.blockedUntil = Date.now() + FAIL_WINDOW_MS;
+  };
+
+  /** Every pairing attempt counts — a legit phone only claims a handful of times ever. */
+  const recordClaimAttempt = (ip: string): boolean => {
+    const entry = windowEntry(state.claims, ip);
+    entry.count += 1;
+    if (entry.count > CLAIM_LIMIT) {
+      entry.blockedUntil = Date.now() + FAIL_WINDOW_MS;
+      return false;
+    }
+    return true;
+  };
+
+  app.addHook('onRequest', async (req, reply) => {
+    const method = req.method.toUpperCase();
+    const ip = req.ip ?? 'unknown';
+
+    // Never reveal the internal surface to network clients, regardless of auth.
+    const path = req.url.split('?')[0];
+    if (path.startsWith('/internal/') || path.startsWith('/hooks/')) {
+      await reply.code(404).send({ error: 'not found' });
+      return;
+    }
+    if (matches(AUTH_EXEMPT, method, req.url)) {
+      if (method === 'POST' && path === '/devices/claim') {
+        if (isBlocked(state.claims, ip) || !recordClaimAttempt(ip)) {
+          await reply.code(429).send({ error: 'too many pairing attempts; wait a few minutes' });
+        }
+      }
+      return;
+    }
+    if (isFailBlocked(ip)) {
+      await reply.code(429).send({ error: 'too many failed attempts; wait a few minutes' });
+      return;
+    }
+
+    const header = req.headers.authorization ?? '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+    const device = token ? store.findDeviceByTokenHash(hashToken(token)) : undefined;
+    if (!device) {
+      recordFailure(ip);
+      await reply.code(401).send({ error: 'device unauthorized' });
+      return;
+    }
+    if (!matches(ALLOWED, method, req.url) && !matches(PLANNED, method, req.url)) {
+      await reply.code(403).send({ error: 'not available to device clients' });
+      return;
+    }
+
+    (req as any).device = device;
+    const last = state.devices.get(device.id)?.lastTouch ?? 0;
+    if (Date.now() - last > 60_000) {
+      state.devices.set(device.id, { lastTouch: Date.now() });
+      store.touchDevice(device.id);
+    }
+  });
+
+  opts.registerApi(app);
+  return app;
+}

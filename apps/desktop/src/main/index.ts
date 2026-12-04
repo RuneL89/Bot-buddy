@@ -1,5 +1,5 @@
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import {
   BrowserWindow,
@@ -89,13 +89,16 @@ async function ensureHost(): Promise<HostInfo> {
   const entry = app.isPackaged ? path.join(hostDir, 'dist/index.js') : path.join(hostDir, 'src/index.ts');
   const args = app.isPackaged ? [entry] : ['--import', 'tsx', entry];
   const node = resolveNode();
-  hostChild = spawn(node, args, {
+  const child = spawn(node, args, {
     cwd: hostDir,
     env: { ...process.env, BOTBUDDY_DOCS: docsHome },
     windowsHide: true,
     stdio: 'ignore',
   });
-  hostChild.on('exit', () => {
+  hostChild = child;
+  child.on('exit', () => {
+    // A restart detaches the child first — only unexpected deaths respawn.
+    if (hostChild !== child) return;
     hostChild = null;
     scheduleRespawn();
   });
@@ -128,6 +131,80 @@ function scheduleRespawn(attempt = 0): void {
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+let hostRestarting = false;
+
+/** /health echoes its own pid — verifies a host.json pid is really a Bot Buddy host
+ *  before killing it (pids get reused; never kill a stranger). */
+async function verifiedHostPid(info: HostInfo): Promise<number | null> {
+  try {
+    const response = await fetch(`${info.url}/health`, { signal: AbortSignal.timeout(1500) });
+    if (!response.ok) return null;
+    const body = (await response.json()) as { pid?: number };
+    return typeof body.pid === 'number' ? body.pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Kill a host and everything it spawned. On Windows process.kill terminates only the
+ * host, orphaning in-flight ZCode CLI turns; taskkill /T takes the whole tree.
+ */
+function killProcessTree(pid: number): void {
+  try {
+    execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+  } catch {
+    try {
+      process.kill(pid);
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+/**
+ * Kill the local engine and boot a fresh one. Resolves after the new host is listening,
+ * so the caller (button / tray item) can report success or the failure reason.
+ */
+async function restartHost(): Promise<{ ok: boolean; version?: string; error?: string }> {
+  if (hostRestarting) return { ok: false, error: 'A restart is already running' };
+  hostRestarting = true;
+  try {
+    sseAbort?.abort();
+    sseAbort = null;
+    if (respawnTimer) {
+      clearTimeout(respawnTimer);
+      respawnTimer = null;
+    }
+
+    const child = hostChild;
+    const existing = readHostInfo();
+    const pid = child?.pid ?? (existing ? await verifiedHostPid(existing) : null);
+
+    // Detach before killing: the exit handler must not schedule a competing respawn.
+    hostChild = null;
+    hostInfo = null;
+    if (pid) killProcessTree(pid);
+    try {
+      rmSync(hostInfoPath, { force: true });
+    } catch {
+      /* ignore */
+    }
+
+    await delay(700); // let the old process release its ephemeral port and the SQLite write lock
+    hostInfo = await ensureHost();
+    mainWindow?.webContents.send('host:ready', { version: hostInfo.version ?? '', respawned: true });
+    void connectEvents(hostInfo);
+    void refreshTray();
+    return { ok: true, version: hostInfo.version ?? '' };
+  } catch (error) {
+    scheduleRespawn();
+    return { ok: false, error: String(error) };
+  } finally {
+    hostRestarting = false;
+  }
 }
 
 async function connectEvents(initial: HostInfo): Promise<void> {
@@ -259,10 +336,7 @@ function createTray(): void {
   const menu = Menu.buildFromTemplate([
     {
       label: 'Open Bot Buddy',
-      click: () => {
-        mainWindow?.show();
-        mainWindow?.focus();
-      },
+      click: () => showMainWindow(),
     },
     new MenuItem({ label: 'Pending approvals: 0', enabled: false }),
     new MenuItem({
@@ -272,6 +346,16 @@ function createTray(): void {
       click: (item) => void setAutonomyPaused(item.checked),
     }),
     { type: 'separator' },
+    {
+      label: 'Restart engine',
+      click: () => {
+        // Safety valve for a wedged host — works even when the window is hidden or broken.
+        void restartHost().then((result) => {
+          if (result.ok || !Notification.isSupported()) return;
+          new Notification({ title: 'Bot Buddy', body: `Engine restart failed: ${result.error}` }).show();
+        });
+      },
+    },
     {
       label: 'Quit',
       click: () => {
@@ -283,10 +367,7 @@ function createTray(): void {
   pendingItem = menu.items[1] ?? null;
   pauseItem = menu.items[2] ?? null;
   tray.setContextMenu(menu);
-  tray.on('click', () => {
-    mainWindow?.show();
-    mainWindow?.focus();
-  });
+  tray.on('click', () => showMainWindow());
 }
 
 async function refreshTray(): Promise<void> {
@@ -320,6 +401,20 @@ async function refreshTray(): Promise<void> {
   }
 }
 
+/**
+ * Bring the window back, recreating it if it was closed. Tray apps that keep running with
+ * no window must be able to reopen themselves: a relaunch only fires `second-instance`.
+ */
+function showMainWindow(): void {
+  if (!mainWindow) {
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
 function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1380,
@@ -338,6 +433,12 @@ function createWindow(): void {
   });
 
   mainWindow.on('ready-to-show', () => mainWindow?.show());
+  // A recreated window loads after the host is already up: tell it so it leaves the splash.
+  mainWindow.webContents.on('did-finish-load', () => {
+    if (hostInfo) {
+      mainWindow?.webContents.send('host:ready', { version: hostInfo.version ?? '' });
+    }
+  });
   mainWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
     try {
       appendFileSync(
@@ -360,6 +461,14 @@ function createWindow(): void {
     void mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
   }
 
+  mainWindow.on('close', (event) => {
+    // Tray app: X hides the window instead of destroying it, so the tray icon and a
+    // relaunch can bring back the exact same view. Real quits go through `quitting`.
+    if (quitting) return;
+    event.preventDefault();
+    mainWindow?.hide();
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -373,6 +482,8 @@ function registerIpc(): void {
     platform: process.platform,
     docsHome,
   }));
+
+  ipcMain.handle('host:restart', () => restartHost());
 
   ipcMain.handle('host:request', async (_event, payload: { path: string; method?: string; body?: unknown }) => {
     if (!hostInfo) throw new Error('host not ready');
@@ -435,11 +546,7 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    showMainWindow();
   });
 
   app.whenReady().then(async () => {
@@ -483,12 +590,7 @@ if (!gotLock) {
   app.on('before-quit', () => {
     quitting = true;
     sseAbort?.abort();
-    if (hostChild && !hostChild.killed) {
-      try {
-        hostChild.kill();
-      } catch {
-        /* ignore */
-      }
-    }
+    // Whole tree: in-flight ZCode turns must not outlive the app.
+    if (hostChild?.pid) killProcessTree(hostChild.pid);
   });
 }

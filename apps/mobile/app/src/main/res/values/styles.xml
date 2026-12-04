@@ -1,0 +1,8 @@
+<resources>
+    <!-- Dark, Bot Buddy navy — matches the Compose theme and avoids a white flash on launch. -->
+    <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0A0C11</item>
+        <item name="android:statusBarColor">#0A0C11</item>
+        <item name="android:navigationBarColor">#0A0C11</item>
+    </style>
+</resources>

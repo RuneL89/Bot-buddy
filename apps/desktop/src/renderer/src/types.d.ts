@@ -18,6 +18,7 @@ declare global {
         docsHome: string;
       }>;
       pickFolder(): Promise<string | null>;
+      restartHost(): Promise<{ ok: boolean; version?: string; error?: string }>;
       onEvent(callback: (event: BotBuddyHostEvent) => void): () => void;
       onNavigate(callback: (tab: string) => void): () => void;
       onHostReady(callback: (info: { version?: string }) => void): () => void;

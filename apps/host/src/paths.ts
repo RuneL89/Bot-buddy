@@ -9,6 +9,7 @@ export const docsHome = process.env.BOTBUDDY_DOCS ?? path.join(userProfile, 'Doc
 export const botsRoot = path.join(docsHome, 'Bots');
 export const officeRoot = path.join(docsHome, 'Office');
 export const artifactsHome = path.join(docsHome, 'Artifacts');
+export const uploadsDir = path.join(docsHome, 'Uploads');
 
 export const dbPath = path.join(appHome, 'botbuddy.sqlite');
 export const logsDir = path.join(appHome, 'logs');
@@ -32,6 +33,7 @@ export function ensureDirs(): void {
     botsRoot,
     officeRoot,
     artifactsHome,
+    uploadsDir,
     logsDir,
     auditDir,
     artifactsDir,

@@ -1,7 +1,8 @@
-import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
-import { hostFile } from './paths.js';
+import { appHome, hostFile } from './paths.js';
 import { log } from './logger.js';
 import { applyModelForSpawn, parseModelRef } from './models.js';
 
@@ -57,6 +58,71 @@ export function resolveZcode(): string {
   return DEFAULT_ZCODE;
 }
 
+/**
+ * The CLI resolves its built-in provider config relative to ITS OWN entry dir:
+ * `<entryDir>/provider/zcode-builtin.json`, then `<entryDir>/../../../../../config/provider/…`.
+ * The Dec-2026 ZCode app update moved zcode.cjs two levels shallower AND the provider
+ * config from `glm/provider/` to `resources/config/provider/`, breaking both candidates
+ * for every spawn ("无法定位 CLI ZCode Built-in Provider Config").
+ *
+ * Fix: mirror the entry + provider config into a user-writable dir so candidate 1 hits.
+ * Program Files is not writable, so the mirror is the only admin-free option. Re-syncs
+ * whenever the source bundle changes (app updates), and falls back to the source entry
+ * on any mirror failure so a broken mirror can never make things worse.
+ */
+export function findBuiltinProviderConfig(entryPath: string): string | null {
+  const entryDir = path.dirname(path.resolve(entryPath));
+  const candidates = [
+    path.join(entryDir, 'provider', 'zcode-builtin.json'),
+    path.join(entryDir, '..', 'config', 'provider', 'zcode-builtin.json'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (existsSync(candidate)) return candidate;
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+export function resolveZcodeSpawnEntry(sourceEntry = resolveZcode(), mirrorDir = path.join(appHome, 'zcode-cli')): string {
+  try {
+    if (existsSync(path.join(path.dirname(path.resolve(sourceEntry)), 'provider', 'zcode-builtin.json'))) {
+      return sourceEntry; // original layout — the CLI can find its own config
+    }
+    const builtin = findBuiltinProviderConfig(sourceEntry);
+    if (!builtin) return sourceEntry; // nothing to fix; let the CLI report its own error
+    const entryDir = path.dirname(path.resolve(sourceEntry));
+    mkdirSync(path.join(mirrorDir, 'provider'), { recursive: true });
+    const mirrorEntry = path.join(mirrorDir, 'zcode.cjs');
+    const source = statSync(sourceEntry);
+    const stale =
+      !existsSync(mirrorEntry) ||
+      statSync(mirrorEntry).size !== source.size ||
+      statSync(mirrorEntry).mtimeMs !== source.mtimeMs;
+    if (stale) copyFileSync(sourceEntry, mirrorEntry);
+    copyFileSync(builtin, path.join(mirrorDir, 'provider', 'zcode-builtin.json'));
+    // Sibling asset dirs (packages/, node-runtime/) may be loaded relative to the entry.
+    // Junction them (no admin required) so the mirror tracks app updates for free.
+    for (const name of ['packages', 'node-runtime']) {
+      const link = path.join(mirrorDir, name);
+      const target = path.join(entryDir, name);
+      if (existsSync(target) && !existsSync(link)) {
+        try {
+          execFileSync('cmd.exe', ['/c', 'mklink', '/J', link, target], { windowsHide: true, stdio: 'ignore' });
+        } catch (error) {
+          log.warn({ error, name }, 'zcode cli mirror junction failed');
+        }
+      }
+    }
+    return mirrorEntry;
+  } catch (error) {
+    log.warn({ error }, 'zcode cli mirror failed; spawning the source entry');
+    return sourceEntry;
+  }
+}
+
 function killTree(pid: number | undefined): void {
   if (!pid) return;
   try {
@@ -103,7 +169,7 @@ export class ZcodeRunner {
 
   async run(options: RunnerOptions): Promise<RunnerResult> {
     const node = resolveNode();
-    const zcode = resolveZcode();
+    const zcode = resolveZcodeSpawnEntry();
     const args = [
       zcode,
       '--prompt',

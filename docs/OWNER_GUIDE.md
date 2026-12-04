@@ -85,3 +85,46 @@ want, done. Until then `launch-bot-buddy.cmd` in the project folder starts every
 **Security reminders (unchanged):** payments always show a card; the hard-deny list cannot
 be bypassed; secrets never leave this PC except card data typed into the site you're buying
 from and Google API calls; the audit log is hash-chained and verifiable in Settings.
+
+---
+
+## 7. Mobile app — your phone as the on-the-go remote (one-time setup, ~10 min)
+
+The phone app is a thin remote: everything executes on the laptop, nothing on the phone.
+It connects only through your Tailscale network — never the public internet.
+
+### One-time setup
+
+1. **Tailscale on the phone**: install Tailscale from the Play Store, sign in with the
+   same account as the laptop, and turn the VPN on (keep it on; it costs almost nothing).
+2. **Laptop**: start Bot Buddy as usual. When the host boots it listens on the Tailscale
+   address (port 8787) automatically. Check the host log for `tailnet device listener up`.
+3. **Sideload the app**: copy `apps/mobile/app/build/outputs/apk/release/app-release.apk`
+   to the phone (USB, or the bot can fetch it), tap it, and allow "install unknown apps"
+   when Android asks. One time only.
+4. **Pair**: Bot Buddy desktop → **Settings ▸ Paired phones ▸ Pair a phone…** → scan the
+   QR with a QR app or paste the payload into the app's Pair screen. Codes last 5 minutes.
+5. When Android offers **"Let app always run in background"**, choose **Allow** — that's
+   what keeps approval notifications instant.
+
+### What the phone can do
+
+Everything the desktop can, over the same approval policy: chat (streaming), decide all
+approval cards (payments included), watch activity/screenshots, tasks (Take control +
+Resume), routines, start coding runs, attach photos/camera shots/documents to chats,
+preview and download files the bot produced, and Remote — see the laptop's screen and
+drive mouse/keyboard (works only while the Windows session is unlocked).
+
+Cards that start from the phone never expire; background cards from the laptop keep the
+30-minute clock.
+
+### Losing the phone
+
+Desktop ▸ **Settings ▸ Paired phones ▸ revoke** cuts access instantly (90 days of silence
+auto-revokes too). On the phone, Settings ▸ Status ▸ Unpair forgets the local key.
+
+### Updating the app
+
+After a rebuild, copy the new APK to `Documents\Bot Buddy\apks\` on the laptop named
+`botbuddy-<versionCode>-<versionName>.apk` (e.g. `botbuddy-3-0.3.0.apk`). The phone's
+**Status ▸ Check for update** finds it over Tailscale and installs it.

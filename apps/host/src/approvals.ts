@@ -154,13 +154,14 @@ export class ApprovalManager {
     decision: 'allow' | 'deny',
     scope: 'once' | 'always' | 'task',
     reason?: string,
+    decidedBy = 'owner',
   ): any {
     const approval = this.store.getApproval(id);
     if (!approval) throw new Error('approval not found');
     if (approval.status !== 'pending') return approval;
 
     const status = decision === 'allow' ? 'allowed' : 'denied';
-    this.store.updateApproval(id, { status, decidedBy: 'owner', reason, decidedAt: new Date().toISOString() });
+    this.store.updateApproval(id, { status, decidedBy, reason, decidedAt: new Date().toISOString() });
 
     if (decision === 'allow' && scope === 'always') {
       const input = JSON.parse(approval.args_redacted_json ?? '{}') as Record<string, unknown>;

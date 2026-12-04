@@ -1,0 +1,137 @@
+package com.botbuddy.mobile.data
+
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+class ApiException(message: String, val code: Int) : IOException(message)
+
+/**
+ * Thin JSON client for the laptop's tailnet listener. The device token proves identity;
+ * the X-BB-Device header lets the laptop mark runs started from this phone.
+ * Nothing is interpreted or executed here — every call just talks to the laptop.
+ */
+class ApiClient(private val store: ConnectionStore) {
+
+    private val json = "application/json".toMediaType()
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    /** OkHttp with the device auth headers, for image loaders (screenshots, previews). */
+    val imageClient: OkHttpClient = client.newBuilder().addInterceptor { chain ->
+        chain.proceed(
+            chain.request().newBuilder()
+                .header("Authorization", "Bearer ${store.token}")
+                .header("X-BB-Device", store.deviceId)
+                .build(),
+        )
+    }.build()
+
+    fun screenshotUrl(file: String): String = "$baseUrl/screenshots/$file"
+
+    private val baseUrl: String get() = store.baseUrl
+
+    /** Synchronous request returning the raw body; call from Dispatchers.IO. */
+    fun request(path: String, method: String = "GET", body: JSONObject? = null): String {
+        val builder = Request.Builder()
+            .url(store.baseUrl + path)
+            .header("Authorization", "Bearer ${store.token}")
+            .header("X-BB-Device", store.deviceId)
+        when (method.uppercase()) {
+            "GET" -> builder.get()
+            "DELETE" -> builder.delete()
+            else -> builder.method(method.uppercase(), (body?.toString() ?: "{}").toRequestBody(json))
+        }
+        client.newCall(builder.build()).execute().use { response ->
+            val text = response.body?.string() ?: ""
+            if (!response.isSuccessful) {
+                val message = runCatching { JSONObject(text).optString("error") }.getOrNull()
+                throw ApiException(message?.ifEmpty { null } ?: "HTTP ${response.code}", response.code)
+            }
+            return text
+        }
+    }
+
+    /** Exchange a one-time pairing code for a device token (no auth yet, by design). */
+    fun claim(host: String, port: Int, code: String, name: String): JSONObject {
+        val payload = JSONObject().put("code", code.trim().uppercase()).put("name", name)
+        val request = Request.Builder()
+            .url("http://$host:$port/devices/claim")
+            .post(payload.toString().toRequestBody(json))
+            .build()
+        client.newCall(request).execute().use { response ->
+            val text = response.body?.string() ?: ""
+            if (!response.isSuccessful) {
+                val message = runCatching { JSONObject(text).optString("error") }.getOrNull()
+                throw ApiException(message?.ifEmpty { null } ?: "HTTP ${response.code}", response.code)
+            }
+            return JSONObject(text)
+        }
+    }
+
+    /** Multipart upload to the laptop; returns {uploadId, files:[{name,size}]}. */
+    fun upload(fileName: String, bytes: ByteArray): JSONObject {
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart(
+                "file",
+                fileName,
+                bytes.toRequestBody("application/octet-stream".toMediaType()),
+            )
+            .build()
+        val request = Request.Builder()
+            .url(store.baseUrl + "/uploads")
+            .header("Authorization", "Bearer ${store.token}")
+            .header("X-BB-Device", store.deviceId)
+            .post(body)
+            .build()
+        client.newCall(request).execute().use { response ->
+            val text = response.body?.string() ?: ""
+            if (!response.isSuccessful) {
+                val message = runCatching { JSONObject(text).optString("error") }.getOrNull()
+                throw ApiException(message?.ifEmpty { null } ?: "upload failed HTTP ${response.code}", response.code)
+            }
+            return JSONObject(text)
+        }
+    }
+
+    /** Fetch a bot-produced file (root-bounded on the laptop). Throws with server message on refusal. */
+    fun readBytes(path: String): ByteArray {
+        val request = Request.Builder()
+            .url(store.baseUrl + "/files/read")
+            .header("Authorization", "Bearer ${store.token}")
+            .header("X-BB-Device", store.deviceId)
+            .post(JSONObject().put("path", path).toString().toRequestBody(json))
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                val text = response.body?.string() ?: ""
+                val message = runCatching { JSONObject(text).optString("error") }.getOrNull()
+                throw ApiException(message?.ifEmpty { null } ?: "HTTP ${response.code}", response.code)
+            }
+            return response.body?.bytes() ?: ByteArray(0)
+        }
+    }
+
+    /** Raw GET (e.g. the in-app update APK download). */
+    fun readBytesForUpdate(path: String): ByteArray {
+        val request = Request.Builder()
+            .url(store.baseUrl + path)
+            .header("Authorization", "Bearer ${store.token}")
+            .header("X-BB-Device", store.deviceId)
+            .get()
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw ApiException("HTTP ${response.code}", response.code)
+            return response.body?.bytes() ?: ByteArray(0)
+        }
+    }
+}

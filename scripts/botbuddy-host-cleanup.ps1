@@ -27,18 +27,24 @@ function Test-IsBuddyHost([int]$port) {
 }
 
 $killed = 0
+# One listener snapshot for the whole machine: querying per process made the launcher
+# sit silent for ~25s on a machine running many node processes (ZCode MCP servers).
+$listeners = @{}
+foreach ($conn in (Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue)) {
+  $owner = [int]$conn.OwningProcess
+  if (-not $listeners.ContainsKey($owner)) { $listeners[$owner] = New-Object System.Collections.Generic.HashSet[int] }
+  [void]$listeners[$owner].Add([int]$conn.LocalPort)
+}
+
 foreach ($candidate in (Get-Process -Name node -ErrorAction SilentlyContinue)) {
   if ($candidate.Id -eq $keepPid) { continue }
-  $ports = Get-NetTCPConnection -State Listen -OwningProcess $candidate.Id -ErrorAction SilentlyContinue |
-    Select-Object -ExpandProperty LocalPort -Unique
+  $ports = $listeners[[int]$candidate.Id]
   if (-not $ports) { continue }
   foreach ($port in $ports) {
     if (Test-IsBuddyHost $port) {
-      if ($candidate.Id -ne $keepPid) {
-        Write-Host "Stopping stale Bot Buddy host (pid $($candidate.Id), port $port)"
-        Stop-Process -Id $candidate.Id -Force -ErrorAction SilentlyContinue
-        $killed++
-      }
+      Write-Host "Stopping stale Bot Buddy host (pid $($candidate.Id), port $port)"
+      Stop-Process -Id $candidate.Id -Force -ErrorAction SilentlyContinue
+      $killed++
       break
     }
   }

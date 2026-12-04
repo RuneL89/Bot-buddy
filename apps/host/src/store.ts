@@ -164,6 +164,11 @@ CREATE TABLE IF NOT EXISTS owner_addresses (
   city TEXT, country TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS devices (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL, last_seen_at TEXT, revoked_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS process_registry (
   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, pid INTEGER NOT NULL, kind TEXT NOT NULL,
   workspace TEXT, started_at TEXT NOT NULL, ended_at TEXT
@@ -209,6 +214,19 @@ export class Store {
         /* column already exists */
       }
       this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?)').run(nowIso());
+    }
+    const v4 = this.db.prepare('SELECT version FROM schema_migrations WHERE version = 4').get() as
+      | { version: number }
+      | undefined;
+    if (!v4) {
+      // v4: phone-origin tracking — runs started from a paired device keep their origin
+      // so the approval policy can extend card lifetimes for remote-started work.
+      try {
+        this.db.exec('ALTER TABLE runs ADD COLUMN origin TEXT');
+      } catch {
+        /* column already exists */
+      }
+      this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?)').run(nowIso());
     }
   }
 
@@ -355,13 +373,13 @@ export class Store {
   }
 
   // ---------- runs / events ----------
-  createRun(input: { sessionId: string; botId: string; taskId?: string; mode: string; prompt: string }): any {
+  createRun(input: { sessionId: string; botId: string; taskId?: string; mode: string; prompt: string; origin?: string }): any {
     const id = newId('run');
     this.db
       .prepare(
-        'INSERT INTO runs (id, session_id, bot_id, task_id, mode, prompt, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO runs (id, session_id, bot_id, task_id, mode, prompt, origin, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(id, input.sessionId, input.botId, input.taskId ?? null, input.mode, input.prompt, 'running', nowIso());
+      .run(id, input.sessionId, input.botId, input.taskId ?? null, input.mode, input.prompt, input.origin ?? null, 'running', nowIso());
     return this.getRun(id);
   }
 
@@ -750,8 +768,23 @@ export class Store {
     return { ok: true, checked: rows.length };
   }
 
-  listAudit(limit = 100): AuditEntry[] {    const rows = this.db.prepare('SELECT body_json FROM audit_log ORDER BY rowid DESC LIMIT ?').all(limit) as any[];
-    return rows.map((r) => JSON.parse(r.body_json) as AuditEntry);
+  listAudit(limit = 100): AuditEntry[] {
+    const rows = this.db.prepare('SELECT body_json FROM audit_log ORDER BY rowid DESC LIMIT ?').all(limit) as any[];
+    // Legacy rows written before the canonicalJson undefined fix can contain literal
+    // `undefined` — surface them as unparseable placeholders instead of failing /audit.
+    return rows.map((r) => {
+      try {
+        return JSON.parse(r.body_json) as AuditEntry;
+      } catch {
+        return {
+          id: 'corrupt',
+          ts: '',
+          actor: 'system',
+          decision: 'unknown',
+          body_json: r.body_json,
+        } as unknown as AuditEntry;
+      }
+    });
   }
 
   // ---------- memory ----------
@@ -1113,6 +1146,16 @@ export class Store {
     return id;
   }
 
+  /** Last assistant message of a session — the briefing summary for routine notifications. */
+  lastAssistantMessage(sessionId: string): string {
+    const row = this.db
+      .prepare(
+        "SELECT content FROM messages WHERE session_id = ? AND role = 'assistant' AND pending = 0 ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(sessionId) as { content?: string } | undefined;
+    return String(row?.content ?? '');
+  }
+
   markRoutineOpened(id: string): void {
     this.db.prepare('UPDATE routines SET consecutive_unopened = 0 WHERE id = ?').run(id);
   }
@@ -1247,6 +1290,48 @@ export class Store {
 
   deleteOwnerAddress(id: string): void {
     this.db.prepare('DELETE FROM owner_addresses WHERE id = ?').run(id);
+  }
+
+  // ---------- devices (paired phones) ----------
+  createDevice(input: { name: string; tokenHash: string }): any {
+    const id = newId('dev');
+    const ts = nowIso();
+    this.db
+      .prepare('INSERT INTO devices (id, name, token_hash, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)')
+      .run(id, input.name, input.tokenHash, ts, ts);
+    return this.getDevice(id);
+  }
+
+  getDevice(id: string): any {
+    return this.db.prepare('SELECT * FROM devices WHERE id = ?').get(id);
+  }
+
+  listDevices(): any[] {
+    return this.db.prepare('SELECT * FROM devices ORDER BY created_at').all();
+  }
+
+  findDeviceByTokenHash(tokenHash: string): any {
+    return this.db.prepare('SELECT * FROM devices WHERE token_hash = ? AND revoked_at IS NULL').get(tokenHash);
+  }
+
+  touchDevice(id: string, at = nowIso()): void {
+    this.db.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ?').run(at, id);
+  }
+
+  revokeDevice(id: string): void {
+    this.db.prepare('UPDATE devices SET revoked_at = ? WHERE id = ?').run(nowIso(), id);
+  }
+
+  /** Auto-revoke devices that have not connected in 90 days. Returns revoked names. */
+  revokeStaleDevices(maxAgeMs = 90 * 24 * 3600_000): string[] {
+    const cutoff = Date.now() - maxAgeMs;
+    const stale = (
+      this.db
+        .prepare('SELECT * FROM devices WHERE revoked_at IS NULL AND last_seen_at IS NOT NULL')
+        .all() as any[]
+    ).filter((row) => Date.parse(row.last_seen_at) < cutoff);
+    for (const row of stale) this.revokeDevice(row.id);
+    return stale.map((row) => row.name);
   }
 
   redacted(value: unknown): unknown {

@@ -89,6 +89,16 @@ async function main(): Promise<void> {
 
   log.info({ port, hostFile }, 'Bot Buddy host listening');
 
+  // Paired phone clients (Tailscale-only, device tokens, route allowlist).
+  const tailnet = await server.listenTailnet();
+  if (tailnet) log.info({ host: tailnet.host, ip: tailnet.ip, port: tailnet.port }, 'tailnet device listener up');
+  try {
+    const stale = store.revokeStaleDevices();
+    if (stale.length) log.info({ devices: stale }, 'auto-revoked devices not seen in 90 days');
+  } catch (error) {
+    log.warn({ error }, 'device sweep failed');
+  }
+
   const sweep = setInterval(() => approvals.sweep(), 30_000);
   sweep.unref();
   const tick = setInterval(() => {

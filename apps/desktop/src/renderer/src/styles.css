@@ -270,6 +270,17 @@ button {
   background: var(--ok);
   box-shadow: 0 0 10px rgba(95, 212, 138, 0.7);
 }
+.side-foot .icon-btn.restart {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  font-size: 12px;
+  flex: none;
+}
+.icon-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
 
 /* ---------- main ---------- */
 .main {

@@ -5,6 +5,7 @@ const api = {
     ipcRenderer.invoke('host:request', payload),
   fileUrl: (file: string) => ipcRenderer.invoke('host:fileDataUrl', file),
   getInfo: () => ipcRenderer.invoke('app:info'),
+  restartHost: () => ipcRenderer.invoke('host:restart'),
   pickFolder: () => ipcRenderer.invoke('dialog:pickFolder'),
   onEvent: (callback: (event: { event: string; data: any }) => void) => {
     const listener = (_e: unknown, payload: { event: string; data: any }) => callback(payload);

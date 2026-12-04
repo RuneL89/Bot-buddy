@@ -1,0 +1,140 @@
+package com.botbuddy.mobile.data
+
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+data class ConnState(val live: Boolean, val detail: String)
+
+/**
+ * One long-lived SSE connection to the laptop while the app is open, on a background
+ * thread, with exponential-backoff reconnect (mirrors the desktop app's reconnect loop).
+ * Comment frames (`: hb`) are heartbeats — they confirm the stream is alive.
+ * Every parsed event is dispatched to the in-memory stores; nothing is persisted.
+ */
+class LiveConnection(
+    private val store: ConnectionStore,
+    private val chat: ChatStore,
+    private val approvals: ApprovalsStore,
+    private val activity: ActivityStore,
+) {
+
+    val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
+    @Volatile
+    private var running = false
+
+    @Volatile
+    private var call: Call? = null
+
+    private var thread: Thread? = null
+
+    private val _conn = MutableStateFlow(ConnState(false, "offline"))
+    val conn: StateFlow<ConnState> = _conn
+
+    /** Raw events for the notification service; replay-free, drops on overflow. */
+    val rawEvents = MutableSharedFlow<Pair<String, JSONObject>>(
+        replay = 0,
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    fun start() {
+        if (running) return
+        running = true
+        thread = Thread({ loop() }, "botbuddy-live").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun stop() {
+        running = false
+        call?.cancel()
+        thread?.interrupt()
+        thread = null
+    }
+
+    private fun loop() {
+        var backoffMs = 1500L
+        while (running) {
+            try {
+                _conn.value = ConnState(false, "connecting…")
+                val request = Request.Builder()
+                    .url(store.baseUrl + "/events")
+                    .header("Authorization", "Bearer ${store.token}")
+                    .header("X-BB-Device", store.deviceId)
+                    .header("Accept", "text/event-stream")
+                    .build()
+                val newCall = client.newCall(request)
+                call = newCall
+                newCall.execute().use { response ->
+                    if (!response.isSuccessful) throw IOException("laptop answered HTTP ${response.code}")
+                    _conn.value = ConnState(true, "live")
+                    backoffMs = 1500L
+                    val source = response.body?.source() ?: throw IOException("empty stream")
+                    var event = ""
+                    val data = StringBuilder()
+                    while (running) {
+                        val line = source.readUtf8Line() ?: throw IOException("stream closed")
+                        when {
+                            line.startsWith("event:") -> event = line.removePrefix("event:").trim()
+                            line.startsWith("data:") -> {
+                                data.append(line.removePrefix("data:").trim())
+                                data.append('\n')
+                            }
+                            line.isEmpty() -> {
+                                if (event.isNotEmpty() || data.isNotEmpty()) {
+                                    dispatch(event.ifEmpty { "message" }, data.toString().trim())
+                                }
+                                event = ""
+                                data.setLength(0)
+                            }
+                            line.startsWith(":") -> _conn.value = ConnState(true, "live")
+                        }
+                    }
+                    throw IOException("stream closed")
+                }
+            } catch (error: IOException) {
+                if (!running) return
+                _conn.value = ConnState(false, error.message ?: "offline")
+            } catch (error: InterruptedException) {
+                return
+            }
+            try {
+                Thread.sleep(backoffMs)
+            } catch (_: InterruptedException) {
+                return
+            }
+            backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
+        }
+    }
+
+    private fun dispatch(name: String, data: String) {
+        val payload = runCatching { JSONObject(data) }.getOrNull() ?: return
+        rawEvents.tryEmit(name to payload)
+        runCatching {
+            when (name) {
+                "run.started" -> chat.onRunStarted(payload)
+                "message.delta" -> chat.onDelta(payload)
+                "run.finished" -> chat.onRunFinished(payload)
+                "approval.created" -> approvals.onCreated(payload)
+                "approval.decided" -> approvals.onDecided(payload)
+                "run.event" -> {
+                    activity.onRunEvent(payload)
+                    chat.onToolEvent(payload)
+                }
+            }
+        }
+    }
+}

@@ -7,6 +7,7 @@ release/
 
 # local runtime state (status JSONs, evidence, screenshots, config backups) — stays on this machine
 .state/
+.e2e/
 
 # local ZCode workspace data (session plans etc.)
 .zcode/
@@ -24,3 +25,8 @@ plugins/marketplace.local.json
 *.log
 .DS_Store
 Thumbs.db
+
+# Mobile signing material (local only)
+apps/mobile/keystore.properties
+apps/mobile/keystore/*.jks
+apps/mobile/keystore/*.jks.old

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import path from 'node:path';
 import { backupsDir } from './paths.js';
 import { log } from './logger.js';
-import { resolveNode, resolveZcode } from './runner.js';
+import { resolveNode, resolveZcodeSpawnEntry } from './runner.js';
 import { zcodeDir } from './models.js';
 
 /**
@@ -211,7 +211,7 @@ export function listAvailablePlugins(marketplaceId: string): AvailablePlugin[] {
 }
 
 function runZcodeCli(args: string[], timeoutMs = 180_000): string {
-  const output = execFileSync(resolveNode(), [resolveZcode(), ...args], {
+  const output = execFileSync(resolveNode(), [resolveZcodeSpawnEntry(), ...args], {
     encoding: 'utf8',
     windowsHide: true,
     timeout: timeoutMs,

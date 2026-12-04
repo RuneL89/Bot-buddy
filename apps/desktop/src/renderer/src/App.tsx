@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import { MemoMarkdown } from './components/Markdown';
 
 const isRichContent = (text: string) =>
@@ -189,6 +190,7 @@ function ApprovalCard({
 export default function App() {
   const [ready, setReady] = useState(false);
   const [hostError, setHostError] = useState('');
+  const [restartingHost, setRestartingHost] = useState(false);
   const [bots, setBots] = useState<Bot[]>([]);
   const [activeBot, setActiveBot] = useState('');
   const [sessions, setSessions] = useState<any[]>([]);
@@ -237,6 +239,9 @@ export default function App() {
   const [memoryDraft, setMemoryDraft] = useState('');
   const [info, setInfo] = useState<any>(null);
   const [audit, setAudit] = useState<{ ok: boolean; checked: number } | null>(null);
+  const [devices, setDevices] = useState<any[]>([]);
+  const [pairOffer, setPairOffer] = useState<{ code: string; expiresAt: string; qr: string } | null>(null);
+  const [pairDeviceName, setPairDeviceName] = useState('My phone');
   const [composer, setComposer] = useState('');
   const [elevated, setElevated] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
@@ -286,6 +291,7 @@ export default function App() {
 
   useEffect(() => {
     void loadModels();
+    void loadDevices();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -308,6 +314,40 @@ export default function App() {
   const loadApprovalHistory = async () => {
     const all = await api.request({ path: '/approvals' });
     setApprovalHistory((all ?? []).filter((item: any) => item.status !== 'pending').slice(0, 20));
+  };
+
+  const loadDevices = useCallback(async () => {
+    try {
+      setDevices(await api.request({ path: '/devices' }));
+    } catch {
+      /* host not ready */
+    }
+  }, []);
+
+  const startPairing = async () => {
+    setPairOffer(null);
+    try {
+      const offer = await api.request({
+        path: '/devices/pair',
+        method: 'POST',
+        body: { name: pairDeviceName.trim() || 'My phone' },
+      });
+      // Dark modules on a light tile — the most reliably scanned combination.
+      const qr = await QRCode.toDataURL(offer.payload, {
+        margin: 1,
+        width: 240,
+        color: { dark: '#0a0c11', light: '#f2f4fa' },
+      });
+      setPairOffer({ code: offer.code, expiresAt: offer.expiresAt, qr });
+    } catch (error) {
+      setToast(String((error as Error).message ?? error).slice(0, 160));
+    }
+  };
+
+  const revokeDevice = async (id: string) => {
+    await api.request({ path: `/devices/${id}`, method: 'DELETE' });
+    setToast('Device revoked — the phone loses access immediately');
+    void loadDevices();
   };
 
   const loadZcodeExtensions = async () => {
@@ -966,6 +1006,19 @@ export default function App() {
     setMemory(list ?? []);
   };
 
+  const restartEngine = async () => {
+    if (restartingHost) return;
+    setRestartingHost(true);
+    try {
+      const result = await api.restartHost();
+      setToast(result?.ok ? 'Local engine restarted' : `Restart failed: ${result?.error ?? 'unknown error'}`);
+    } catch (error) {
+      setToast(`Restart failed: ${String(error).slice(0, 140)}`);
+    } finally {
+      setRestartingHost(false);
+    }
+  };
+
   const navItems: Array<{ id: Tab; icon: string; label: string; count?: number }> = [
     { id: 'chat', icon: '●', label: 'Chat' },
     { id: 'tasks', icon: '◆', label: 'Tasks' },
@@ -1076,6 +1129,15 @@ export default function App() {
         <div className="side-foot">
           <span className="status-dot" /> host ready
           <span className="muted">v{info?.version ?? '0.1.0'}</span>
+          <button
+            className="icon-btn restart"
+            title="Restart the local engine (stops running turns)"
+            aria-label="Restart the local engine"
+            disabled={restartingHost}
+            onClick={() => void restartEngine()}
+          >
+            {restartingHost ? '◌' : '⟳'}
+          </button>
         </div>
       </aside>
 
@@ -1534,6 +1596,12 @@ export default function App() {
                 <span>{info?.docsHome ?? ''}</span>
               </div>
               <div className="kv">
+                <span>Local engine</span>
+                <button className="link-btn" disabled={restartingHost} onClick={() => void restartEngine()}>
+                  {restartingHost ? 'restarting…' : 'restart host'}
+                </button>
+              </div>
+              <div className="kv">
                 <span>Approval mode</span>
                 <span>Auto Review (ordinary actions auto, sensitive carded)</span>
               </div>
@@ -1630,6 +1698,62 @@ export default function App() {
                   {audit.ok ? `Chain intact · ${audit.checked} entries` : `Chain broken at ${audit.checked}`}
                 </p>
               ) : null}
+            </section>
+
+            <section className="settings-card">
+              <h3>Paired phones</h3>
+              <p className="muted">
+                Let the Bot Buddy phone app reach this laptop over Tailscale. Pairing codes last 5 minutes; a
+                paired phone uses the same approval policy as this app and can be revoked at any time.
+              </p>
+              <div className="row wrap">
+                <input
+                  value={pairDeviceName}
+                  placeholder="Device name"
+                  onChange={(event) => setPairDeviceName(event.target.value)}
+                />
+                <button className="btn primary" onClick={() => void startPairing()}>
+                  Pair a phone…
+                </button>
+              </div>
+              {pairOffer ? (
+                <div className="row wrap" style={{ alignItems: 'center', marginTop: 10 }}>
+                  <img src={pairOffer.qr} alt="Pairing QR code" width={200} height={200} />
+                  <div>
+                    <p className="muted" style={{ margin: '0 0 6px' }}>
+                      In the app: <strong>Pair a laptop</strong> → scan, or enter the code.
+                    </p>
+                    <div className="kv">
+                      <span>Code</span>
+                      <span>
+                        <strong style={{ letterSpacing: 2 }}>{pairOffer.code}</strong>
+                      </span>
+                    </div>
+                    <div className="kv">
+                      <span>Expires</span>
+                      <span>{time(pairOffer.expiresAt)}</span>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+              <div className="memory-list">
+                {devices.map((device) => (
+                  <div key={device.id} className="memory-item">
+                    <Badge tone={device.revoked_at ? 'neutral' : 'cyan'}>
+                      {device.revoked_at ? 'revoked' : 'paired'}
+                    </Badge>
+                    <span>
+                      <strong>{device.name}</strong>
+                      {device.last_seen_at ? ` · last seen ${time(device.last_seen_at)}` : ' · never connected'}
+                    </span>
+                    {!device.revoked_at ? (
+                      <button className="link-btn" onClick={() => void revokeDevice(device.id)}>
+                        revoke
+                      </button>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
             </section>
 
             <section className="settings-card">

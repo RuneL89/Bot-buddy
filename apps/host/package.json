@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@botbuddy/shared": "workspace:*",
+    "@fastify/multipart": "^10.1.9",
     "@modelcontextprotocol/sdk": "latest",
     "chokidar": "latest",
     "croner": "latest",

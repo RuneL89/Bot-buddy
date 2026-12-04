@@ -6,7 +6,8 @@ export interface PolicyInput {
   input: Record<string, unknown>;
   botId: string;
   taskId?: string;
-  origin: 'chat' | 'background' | 'routine' | 'trigger';
+  /** 'phone' = started from a paired device; its cards wait for the owner instead of expiring. */
+  origin: 'chat' | 'background' | 'routine' | 'trigger' | 'phone';
   existingPath?: boolean;
   coding?: boolean;
 }

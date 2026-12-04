@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Bot Buddy</string>
+    <string name="shortcut_new_chat">New chat</string>
+    <string name="shortcut_approvals">Approvals</string>
+</resources>
