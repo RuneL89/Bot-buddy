@@ -2,4 +2,8 @@
     <string name="app_name">Bot Buddy</string>
     <string name="shortcut_new_chat">New chat</string>
     <string name="shortcut_approvals">Approvals</string>
+    <!-- R5-04: the Quick Settings tile. The state word (Linked / Offline) is set at
+         runtime from the same connection state the app banner reads; the label stays
+         the app so the tile reads "Bot Buddy" first. -->
+    <string name="tile_label">Bot Buddy</string>
 </resources>

@@ -547,17 +547,21 @@ fun RemoteScreen(
                     }
                 }
             }
-            OutlinedButton(onClick = { keyboardOpen = !keyboardOpen }) { Text(if (keyboardOpen) "⌨ ✕" else "⌨ Keyboard") }
+            // A11Y-02: the key buttons are glyphs (⌫ ← ↑ ↓ → ▲ ▼) that TalkBack cannot
+            // speak meaningfully — each carries its plain-words action on the button.
+            OutlinedButton(onClick = { keyboardOpen = !keyboardOpen }, modifier = Modifier.semantics {
+                contentDescription = if (keyboardOpen) "Hide the keyboard" else "Type on the laptop keyboard"
+            }) { Text(if (keyboardOpen) "⌨ ✕" else "⌨ Keyboard") }
             OutlinedButton(onClick = { sendKey("esc") }) { Text("Esc") }
             OutlinedButton(onClick = { sendKey("tab") }) { Text("Tab") }
-            OutlinedButton(onClick = { sendKey("backspace") }) { Text("⌫") }
+            RemoteGlyphButton("⌫", "Backspace") { sendKey("backspace") }
             OutlinedButton(onClick = { sendKey("enter") }) { Text("Enter") }
-            OutlinedButton(onClick = { sendKey("left") }) { Text("←") }
-            OutlinedButton(onClick = { sendKey("up") }) { Text("↑") }
-            OutlinedButton(onClick = { sendKey("down") }) { Text("↓") }
-            OutlinedButton(onClick = { sendKey("right") }) { Text("→") }
-            OutlinedButton(onClick = { scrollBy(-360) }) { Text("▲") }
-            OutlinedButton(onClick = { scrollBy(360) }) { Text("▼") }
+            RemoteGlyphButton("←", "Arrow left") { sendKey("left") }
+            RemoteGlyphButton("↑", "Arrow up") { sendKey("up") }
+            RemoteGlyphButton("↓", "Arrow down") { sendKey("down") }
+            RemoteGlyphButton("→", "Arrow right") { sendKey("right") }
+            RemoteGlyphButton("▲", "Scroll up") { scrollBy(-360) }
+            RemoteGlyphButton("▼", "Scroll down") { scrollBy(360) }
         }
 
         // REM-06: typing happens through the real keyboard now, not a dialog — the field's
@@ -594,6 +598,18 @@ fun RemoteScreen(
                 keyboard?.show()
             }
         }
+    }
+}
+
+/**
+ * A Remote toolbar button whose visible label is a glyph (backspace, arrows, scroll).
+ * A11Y-02: the glyph alone reads as nothing (or a math symbol) in TalkBack, so the
+ * plain-words action is the button's content description.
+ */
+@Composable
+private fun RemoteGlyphButton(glyph: String, description: String, onClick: () -> Unit) {
+    OutlinedButton(onClick = onClick, modifier = Modifier.semantics { contentDescription = description }) {
+        Text(glyph)
     }
 }
 

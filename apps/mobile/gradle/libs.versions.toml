@@ -9,6 +9,8 @@ okhttp = "4.12.0"
 coil = "2.7.0"
 markdownRenderer = "0.31.0"
 securityCrypto = "1.1.0-alpha06"
+coreSplashscreen = "1.0.1"
+profileinstaller = "1.4.1"
 junit = "4.13.2"
 json = "20240303"
 
@@ -27,6 +29,12 @@ coil-compose = { group = "io.coil-kt", name = "coil-compose", version.ref = "coi
 multiplatform-markdown-renderer = { group = "com.mikepenz", name = "multiplatform-markdown-renderer", version.ref = "markdownRenderer" }
 multiplatform-markdown-renderer-m3 = { group = "com.mikepenz", name = "multiplatform-markdown-renderer-m3", version.ref = "markdownRenderer" }
 androidx-security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }
+# R5-01: the Theme.SplashScreen indirection — the cold-start splash shows Buddy on navy
+# and hands over to AppTheme without a flash (system splash on API 31+; minSdk is 34).
+androidx-core-splashscreen = { group = "androidx.core", name = "core-splashscreen", version.ref = "coreSplashscreen" }
+# R5-03: ships the baseline-profile installer hook. No profile file is generated this
+# sprint (macrobenchmark generation is out of scope) — recorded in the sprint status.
+androidx-profileinstaller = { group = "androidx.profileinstaller", name = "profileinstaller", version.ref = "profileinstaller" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 org-json = { group = "org.json", name = "json", version.ref = "json" }
 

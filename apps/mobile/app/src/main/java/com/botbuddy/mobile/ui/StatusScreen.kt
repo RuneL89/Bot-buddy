@@ -32,6 +32,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.botbuddy.mobile.data.ApiClient
@@ -130,7 +133,11 @@ fun StatusScreen(
             BuddyMascot(mood = if (conn.live) com.botbuddy.mobile.data.Mood.IDLE else com.botbuddy.mobile.data.Mood.OFFLINE, size = 48.dp, animated = conn.live)
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text("Connection", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "Connection",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.semantics { heading() },
+                )
                 Text(
                     store.deviceName.ifBlank { "phone" },
                     style = MaterialTheme.typography.bodySmall,
@@ -192,12 +199,20 @@ fun ConnectionChip(conn: ConnState) {
         conn.detail.startsWith("connecting") -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.error
     }
+    // A11Y-02: the chip's colour dot is invisible to TalkBack, so the state is spoken
+    // in words on the chip itself ("Connection: live — detail"), not left to colour.
+    val spokenState = when {
+        conn.live -> "live"
+        conn.detail.startsWith("connecting") -> "connecting"
+        else -> "offline"
+    }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .clip(RoundedCornerShape(50))
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .padding(horizontal = 10.dp, vertical = 5.dp),
+            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .semantics { contentDescription = "Connection: $spokenState — ${conn.detail}" },
     ) {
         Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(color))
         Spacer(Modifier.width(6.dp))

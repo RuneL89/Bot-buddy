@@ -91,6 +91,15 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     /** Sees every session change; the app graph uses it to remember the last open chat. */
     var onSessionChanged: ((String) -> Unit)? = null
 
+    /**
+     * NTF-06: fired ONCE per install, the first time a run finishes with status
+     * `completed` — the "first value delivered" moment the notification-permission
+     * prompt waits for. The app graph sets the persisted flag and raises the prompt
+     * gate there; kept as a callback so this store stays free of Android classes and
+     * the timing stays JVM-testable.
+     */
+    var onFirstSuccessfulReply: (() -> Unit)? = null
+
     private val runsBySession = HashMap<String, RunInfo>()
     private val buffers = HashMap<String, StringBuilder>()
 
@@ -337,6 +346,10 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
 
     fun onRunFinished(payload: JSONObject) {
         val session = payload.optText("sessionId")
+        // NTF-06: the first completed run is the moment notifications have proven their
+        // worth. Fires on every completed run — the app graph makes it once-per-install
+        // by checking the persisted flag before acting.
+        if (payload.optText("status") == "completed") onFirstSuccessfulReply?.invoke()
         // Capture the run's true start before removing it — the outcome row's duration is
         // started→finished, not the message-timestamp spread (sprint-6 ISSUE-1).
         val startedAtMs = runsBySession[session.ifEmpty { sessionId.value }]?.startedAt ?: 0L

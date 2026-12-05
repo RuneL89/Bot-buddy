@@ -44,6 +44,17 @@ class ConnectionStore(context: Context) {
         get() = prefs.getString(KEY_ACTIVE_BOT, "") ?: ""
         set(value) = prefs.edit().putString(KEY_ACTIVE_BOT, value).apply()
 
+    /**
+     * NTF-06: whether the first run has completed successfully since this install — the
+     * point at which notifications have proven their worth and the POST_NOTIFICATIONS
+     * prompt becomes askable. Set once by the app graph when a `run.finished (completed)`
+     * arrives; cleared only by [clear] (unpair), which restores fresh-install behaviour.
+     * An id-level fact like [lastSessionId], never message content.
+     */
+    var firstReplySeen: Boolean
+        get() = prefs.getBoolean(KEY_FIRST_REPLY, false)
+        set(value) = prefs.edit().putBoolean(KEY_FIRST_REPLY, value).apply()
+
     val isPaired: Boolean
         get() = baseUrl.isNotEmpty() && token.isNotEmpty() && deviceId.isNotEmpty()
 
@@ -59,6 +70,7 @@ class ConnectionStore(context: Context) {
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_LAST_SESSION = "last_session_id"
         private const val KEY_ACTIVE_BOT = "active_bot_id"
+        private const val KEY_FIRST_REPLY = "first_reply_seen"
         private const val FILE = "botbuddy_connection"
 
         private fun createPrefs(context: Context): SharedPreferences {

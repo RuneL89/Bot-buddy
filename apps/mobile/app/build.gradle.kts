@@ -20,8 +20,8 @@ android {
         applicationId = "com.botbuddy.mobile"
         minSdk = 34
         targetSdk = 35
-        versionCode = 16
-        versionName = "0.9.0"
+        versionCode = 17
+        versionName = "1.0.0"
     }
 
     signingConfigs {
@@ -37,7 +37,16 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R5-03 (ENG-01): R8 + resource shrinking on. Everything here is statically
+            // referenced (Compose UI, org.json from the platform, OkHttp/Coil ship their
+            // own consumer rules); the keep file only pins what R8 provably needs beyond
+            // that — see proguard-rules.pro.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             if (signingProps.isNotEmpty()) {
                 signingConfig = signingConfigs.getByName("release")
             }
@@ -74,6 +83,10 @@ dependencies {
     implementation(libs.multiplatform.markdown.renderer)
     implementation(libs.multiplatform.markdown.renderer.m3)
     implementation(libs.androidx.security.crypto)
+    // R5-01: splash screen (Theme.SplashScreen + installSplashScreen).
+    implementation(libs.androidx.core.splashscreen)
+    // R5-03: baseline-profile installer hook (no profile file generated this sprint).
+    implementation(libs.androidx.profileinstaller)
     testImplementation(libs.junit)
     // Real org.json for unit tests: the android.jar stub throws, and JsonTextTest pins the
     // null-text behavior the app relies on (ENG-02).

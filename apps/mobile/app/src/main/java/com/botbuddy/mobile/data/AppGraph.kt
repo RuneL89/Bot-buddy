@@ -38,6 +38,14 @@ object AppGraph {
      */
     val appInForeground = MutableStateFlow(false)
 
+    /**
+     * NTF-06: rises once, when the first run completes successfully after install (the
+     * persisted [ConnectionStore.firstReplySeen] makes it once). MainActivity collects
+     * this while STARTED and asks for POST_NOTIFICATIONS then — the prompt comes after
+     * the app has delivered value, not at first launch.
+     */
+    val permissionPromptNeeded = MutableStateFlow(false)
+
     @Synchronized
     fun init(context: Context) {
         if (::store.isInitialized) return
@@ -45,6 +53,14 @@ object AppGraph {
         store = ConnectionStore(app)
         api = ApiClient(store)
         chat = ChatStore(uiPrefs = app.getSharedPreferences("botbuddy_ui", Context.MODE_PRIVATE))
+        // NTF-06 wiring: the store says "a run completed"; the persisted flag decides
+        // whether this is still the install's FIRST success and only then raises the gate.
+        chat.onFirstSuccessfulReply = {
+            if (!store.firstReplySeen) {
+                store.firstReplySeen = true
+                permissionPromptNeeded.value = true
+            }
+        }
         approvals = ApprovalsStore()
         activity = ActivityStore()
         runs = RunStore()

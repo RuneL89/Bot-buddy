@@ -11,6 +11,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.Mood
 import com.botbuddy.mobile.data.topBarMoodFor
@@ -45,7 +47,9 @@ fun ShellTopBar(
         Text(
             title,
             style = MaterialTheme.typography.titleLarge,
-            modifier = Modifier.weight(1f),
+            // A11Y-02: the screen title is a heading — TalkBack users can jump between
+            // screens by heading navigation instead of walking every row.
+            modifier = Modifier.weight(1f).semantics { heading() },
             maxLines = 1,
         )
         NeedsYouPill(pendingCount, onOpen = onOpenDecisions)

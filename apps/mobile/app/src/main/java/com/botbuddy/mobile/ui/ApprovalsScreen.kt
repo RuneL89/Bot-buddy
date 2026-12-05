@@ -21,6 +21,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ActivityStore
 import com.botbuddy.mobile.data.ApiClient
@@ -120,7 +122,11 @@ fun ApprovalsScreen(
             if (history.isNotEmpty()) {
                 item(key = "history-header") {
                     Spacer(Modifier.height(8.dp))
-                    Text("Past decisions", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Past decisions",
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.semantics { heading() },
+                    )
                 }
                 items(history, key = { it.id }) { decision ->
                     DecisionTrailRow(decision)

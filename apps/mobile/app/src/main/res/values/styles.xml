@@ -5,4 +5,16 @@
         <item name="android:statusBarColor">#0A0C11</item>
         <item name="android:navigationBarColor">#0A0C11</item>
     </style>
+
+    <!-- R5-01: the cold-start splash (core-splashscreen). Buddy's head — the launcher
+         foreground drawable — sits on the same navy as the launcher icon and the app
+         background, so icon → splash → app reads as one surface with no flash. The
+         108 dp adaptive-icon viewport already carries the safe-zone padding the system
+         splash expects around its icon. Static by design (locked decision: no animation).
+         installSplashScreen() in MainActivity swaps this for AppTheme before first frame. -->
+    <style name="Theme.App.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/ic_launcher_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/AppTheme</item>
+    </style>
 </resources>

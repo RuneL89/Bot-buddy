@@ -35,6 +35,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.optText
@@ -188,6 +191,10 @@ fun RoutinesScreen(
                             )
                             Switch(checked = enabled, onCheckedChange = {
                                 call("PATCH", "/routines/$id", JSONObject().put("enabled", it))
+                            }, modifier = Modifier.semantics {
+                                // A11Y-02: an unlabelled bare switch announces nothing but
+                                // "on/off" — name the routine it toggles.
+                                contentDescription = "Enable ${routine.optText("name").ifBlank { "routine" }}"
                             })
                         }
                         Text(
@@ -257,7 +264,7 @@ private fun RoutineDetailView(
             TextButton(onClick = onBack) { Text("← Routines") }
             Spacer(Modifier.weight(1f))
         }
-        Text(routine.optText("name"), style = MaterialTheme.typography.titleMedium)
+        Text(routine.optText("name"), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
         Text(
             buildString {
                 append(if (routine.optBoolean("enabled")) "enabled" else "paused")
@@ -275,7 +282,12 @@ private fun RoutineDetailView(
             Switch(checked = routine.optBoolean("enabled"), onCheckedChange = onToggleEnabled)
         }
         Spacer(Modifier.height(12.dp))
-        Text("Last briefing", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            "Last briefing",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.semantics { heading() },
+        )
         Spacer(Modifier.height(6.dp))
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(modifier = Modifier.padding(12.dp)) {
@@ -295,7 +307,12 @@ private fun RoutineDetailView(
             }
         }
         Spacer(Modifier.height(12.dp))
-        Text("Past runs", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            "Past runs",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.semantics { heading() },
+        )
         Spacer(Modifier.height(6.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxSize()) {
             items(runs, key = { it.optText("id") }) { run ->

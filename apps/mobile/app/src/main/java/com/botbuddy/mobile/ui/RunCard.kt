@@ -35,7 +35,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -144,6 +146,11 @@ fun RunCardView(
                             cardLine(state, nowMs, status),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface,
+                            // A11Y-02: the action line is the run's narration — mark it
+                            // polite-live so TalkBack speaks each phase change ("Running
+                            // a command" → "Still running a command — 42 s") without
+                            // stealing focus from whatever is being read.
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         )
                         Text(
                             progressLine(state, nowMs),
@@ -160,7 +167,12 @@ fun RunCardView(
                         if (expanded) "▾ Details" else "▸ Details",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.clickable(onClick = { expanded = !expanded }),
+                        modifier = Modifier
+                            .clickable(onClick = { expanded = !expanded })
+                            .semantics {
+                                contentDescription =
+                                    "Step details. ${if (expanded) "Hide" else "Show"} each tool call"
+                            },
                     )
                     // Visible summary affordance (sprint-6 R2-ISSUE-1): the plan's hidden
                     // long-press lost the gesture fight with Details toggling and the bubble

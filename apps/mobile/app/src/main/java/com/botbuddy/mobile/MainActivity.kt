@@ -51,6 +51,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.botbuddy.mobile.data.AppGraph
 import com.botbuddy.mobile.data.ApprovalUi
 import com.botbuddy.mobile.ui.AboutScreen
@@ -92,9 +96,27 @@ class MainActivity : ComponentActivity() {
     private val navRequest = mutableStateOf(0 to null as String?)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // R5-01: install the splash BEFORE super.onCreate — the system splash (Buddy on
+        // navy, see Theme.App.Starting) hands over to AppTheme on this call, keeping the
+        // cold start one continuous navy surface. Static by design; no exit animation.
+        installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         AppGraph.init(this)
+        // NTF-06 (see maybeAskForNotifications): the prompt fires the moment the first
+        // successful reply lands while the app is on screen. If it lands in the
+        // background the StateFlow holds true and this STARTED collection re-fires on
+        // the next foreground — never a dialog launched from the background.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                AppGraph.permissionPromptNeeded.collect { needed ->
+                    if (needed) {
+                        AppGraph.permissionPromptNeeded.value = false
+                        maybeAskForNotifications()
+                    }
+                }
+            }
+        }
         // R2-06 (HW-8 phone side): ProcessLifecycleOwner fires for the whole process, so
         // both the activity UI and the background LiveService share one foreground flag.
         // onResume/onPause (not onStart/onStop) — a screen the owner can see and act on.
@@ -159,16 +181,15 @@ class MainActivity : ComponentActivity() {
         routine = intent?.getStringExtra(NavTargets.EXTRA_ROUTINE),
     )
 
-    /** Start the link service, ask for notifications once, offer battery exemption once. */
+    /**
+     * Start the link service, offer battery exemption once, and catch up on the
+     * notification prompt if a first success was delivered while this activity was
+     * closed (NTF-06 — the gate was raised in a process that is now gone).
+     */
     private fun onPaired() {
         ContextCompat.startForegroundService(this, Intent(this, LiveService::class.java))
+        maybeAskForNotifications()
         val prefs = getSharedPreferences("botbuddy_flags", MODE_PRIVATE)
-        if (!prefs.getBoolean("prompts_done", false)) {
-            if (Build.VERSION.SDK_INT >= 33) {
-                notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
-            prefs.edit().putBoolean("prompts_done", true).apply()
-        }
         if (!prefs.getBoolean("battery_asked", false)) {
             prefs.edit().putBoolean("battery_asked", true).apply()
             runCatching {
@@ -177,6 +198,27 @@ class MainActivity : ComponentActivity() {
                         .setData(Uri.parse("package:$packageName")),
                 )
             }
+        }
+    }
+
+    /**
+     * NTF-06: the POST_NOTIFICATIONS prompt no longer runs at first launch — it waits
+     * for the first run that completes successfully (the "after first value" rule).
+     * The three paths that can reach it: the gate rises while the app is on screen
+     * (STARTED collector in onCreate), while it is backgrounded (the same collector on
+     * the next foreground), or after a process death (the persisted firstReplySeen
+     * flag, re-checked here). The one-shot notif_prompted flag keeps a denied
+     * permission from being re-asked on every open — same once-per-install contract
+     * the old prompts_done flag had.
+     */
+    private fun maybeAskForNotifications() {
+        val prefs = getSharedPreferences("botbuddy_flags", MODE_PRIVATE)
+        if (prefs.getBoolean("notif_prompted", false)) return
+        val due = AppGraph.permissionPromptNeeded.value || AppGraph.store.firstReplySeen
+        if (!due) return
+        prefs.edit().putBoolean("notif_prompted", true).apply()
+        if (Build.VERSION.SDK_INT >= 33) {
+            notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 }

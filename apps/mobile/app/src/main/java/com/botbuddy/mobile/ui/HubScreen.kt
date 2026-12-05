@@ -34,6 +34,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.Destinations
 import com.botbuddy.mobile.R
@@ -348,7 +351,8 @@ fun HubSettingsScreen(
 private fun SettingsRow(label: String, value: String, caption: String) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
-            Text(label, style = MaterialTheme.typography.titleSmall)
+            // A11Y-02: each managed setting reads as its own heading + value + caption.
+            Text(label, style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
             Text(value, style = MaterialTheme.typography.bodyLarge)
             Spacer(Modifier.height(4.dp))
             Text(
@@ -398,7 +402,7 @@ fun AboutScreen(
     ) {
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("This phone", style = MaterialTheme.typography.titleSmall)
+                Text("This phone", style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
                 AboutLine("App version", "v$appVersion")
                 AboutLine("Device name", store.deviceName.ifBlank { "phone" })
                 AboutLine("Device id", store.deviceId.ifBlank { "—" })
@@ -406,7 +410,7 @@ fun AboutScreen(
         }
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("The laptop", style = MaterialTheme.typography.titleSmall)
+                Text("The laptop", style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
                 AboutLine("Bot Buddy host", hostStatus?.let { "v${it.hostVersion}" } ?: "…")
                 AboutLine("Running for", hostStatus?.let { formatUptime(it.uptimeSeconds) } ?: "…")
                 AboutLine("Computer name", hostStatus?.deviceName?.ifBlank { null } ?: "…")

@@ -118,13 +118,29 @@ drive mouse/keyboard (works only while the Windows session is unlocked).
 Cards that start from the phone never expire; background cards from the laptop keep the
 30-minute clock.
 
+Entry points worth knowing:
+
+- **Long-press the app icon** for two shortcuts: **New chat** and **Approvals**.
+- **Quick Settings tile** — pull down the notification shade and find "Bot Buddy" in
+  your tiles (add it once). It shows **Linked** or **Offline** and a tap opens the app.
+- **Notifications**: approval cards and "needs you" tasks pop up even when the app is
+  closed. The permission prompt asks only after Buddy's first successful reply —
+  notifications exist because there is something worth telling you.
+- Chat extras: pick a model per message, switch bots, search/rename/delete chats from
+  the title bar, "Full access for this task" from the permission chip (one message only,
+  laptop-side audited), and Stop anywhere a run is visible.
+
+Accessibility: every screen works with TalkBack (labelled controls, headings, the run
+card narrates what Buddy is doing), and text scales to your Android font size.
+
 ### Losing the phone
 
 Desktop ▸ **Settings ▸ Paired phones ▸ revoke** cuts access instantly (90 days of silence
-auto-revokes too). On the phone, Settings ▸ Status ▸ Unpair forgets the local key.
+auto-revokes too). On the phone, Hub ▸ Laptop ▸ Unpair forgets the local key.
 
 ### Updating the app
 
 After a rebuild, copy the new APK to `Documents\Bot Buddy\apks\` on the laptop named
 `botbuddy-<versionCode>-<versionName>.apk` (e.g. `botbuddy-3-0.3.0.apk`). The phone's
-**Status ▸ Check for update** finds it over Tailscale and installs it.
+**Laptop ▸ Check for update** finds it over Tailscale and installs it (the app
+downloads, then Android's installer takes over — confirm the prompt).

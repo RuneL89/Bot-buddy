@@ -82,6 +82,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -951,6 +952,12 @@ fun ChatScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             softWrap = false,
+                            // A11Y-02: state in words — which model is picked, and that the
+                            // tap opens the picker, not that a model is applied right away.
+                            modifier = Modifier.semantics {
+                                contentDescription =
+                                    "Model: ${models.firstOrNull { it.ref == modelRef }?.label ?: "automatic"}. Opens the model picker"
+                            },
                         )
                     }
                     // R3-08 (COMP-07): the old "Do anything" checkbox never sent anything —
@@ -964,6 +971,15 @@ fun ChatScreen(
                             color = if (elevated) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             softWrap = false,
+                            // A11Y-02: the permission STATE matters — say which mode is
+                            // active in words, not via the ⚡ glyph or the colour alone.
+                            modifier = Modifier.semantics {
+                                contentDescription = if (elevated) {
+                                    "Permission mode: full access for the next message. Tap to change"
+                                } else {
+                                    "Permission mode: Auto Review. Tap to change"
+                                }
+                            },
                         )
                     }
                     if (running) {
@@ -1017,7 +1033,11 @@ fun ChatScreen(
         if (permissionOpen) {
             ModalBottomSheet(onDismissRequest = { permissionOpen = false }) {
                 Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
-                    Text("Permissions for the next message", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Permissions for the next message",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
+                    )
                     Spacer(Modifier.height(8.dp))
                     PermissionRow(
                         label = "Auto Review",
@@ -1184,7 +1204,12 @@ private fun WelcomeBlock(
         }
         if (sessions.isNotEmpty()) {
             Spacer(Modifier.height(12.dp))
-            Text("Recent chats", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                "Recent chats",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.semantics { heading() },
+            )
             Spacer(Modifier.height(6.dp))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 sessions.take(3).forEach { session ->
@@ -1745,7 +1770,7 @@ private fun ChatsDrawer(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Text("Chats", style = MaterialTheme.typography.titleMedium)
+            Text("Chats", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -1783,7 +1808,8 @@ private fun ChatsDrawer(
                                 group.label,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
+                                // A11Y-02: the date groups are the drawer's section headers.
+                                modifier = Modifier.padding(top = 12.dp, bottom = 4.dp).semantics { heading() },
                             )
                         }
                         items(group.sessions, key = { it.id }) { session ->
@@ -2006,7 +2032,11 @@ private fun ModelSheet(
     val groups = remember(filtered) { groupModelOptions(filtered) }
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
-            Text("Model", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Model",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.semantics { heading() },
+            )
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -2046,7 +2076,8 @@ private fun ModelSheet(
                                 provider,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
+                                // A11Y-02: provider groups are the sheet's section headers.
+                                modifier = Modifier.padding(top = 12.dp, bottom = 4.dp).semantics { heading() },
                             )
                         }
                         items(options, key = { it.ref }) { option ->
