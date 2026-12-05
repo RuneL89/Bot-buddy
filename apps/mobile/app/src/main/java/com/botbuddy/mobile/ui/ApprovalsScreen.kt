@@ -172,7 +172,9 @@ private fun ApprovalCard(approval: ApprovalUi, enabled: Boolean, nowMs: Long, on
                     color = toneBorder(approval.actionClass),
                     modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(MaterialTheme.colorScheme.surfaceVariant).padding(horizontal = 6.dp, vertical = 2.dp),
                 )
-                Text(approval.toolName, style = MaterialTheme.typography.titleSmall)
+                // HW-7: the host's human title ("Run command") since sprint 5; the local
+                // humaniser covers older hosts.
+                Text(approval.displayTitle, style = MaterialTheme.typography.titleSmall)
             }
             Spacer(Modifier.height(6.dp))
             if (approval.riskSummary.isNotBlank()) {

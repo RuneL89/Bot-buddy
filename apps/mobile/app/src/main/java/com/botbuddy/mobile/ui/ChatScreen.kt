@@ -47,7 +47,9 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Send
@@ -78,7 +80,6 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
@@ -90,10 +91,12 @@ import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.ApprovalUi
 import com.botbuddy.mobile.data.ApprovalsStore
 import com.botbuddy.mobile.data.ChatMessageUi
+import com.botbuddy.mobile.data.ChatNotice
 import com.botbuddy.mobile.data.ChatStore
 import com.botbuddy.mobile.data.ConnState
 import com.botbuddy.mobile.data.ConnectionStore
 import com.botbuddy.mobile.data.HAPPY_HOLD_MS
+import com.botbuddy.mobile.data.ModelOption
 import com.botbuddy.mobile.data.Mood
 import com.botbuddy.mobile.data.OutcomeStatus
 import com.botbuddy.mobile.data.SendState
@@ -101,13 +104,18 @@ import com.botbuddy.mobile.data.SessionUi
 import com.botbuddy.mobile.data.ToolCallUi
 import com.botbuddy.mobile.data.TranscriptItem
 import com.botbuddy.mobile.data.buildTranscript
+import com.botbuddy.mobile.data.filterModelOptions
+import com.botbuddy.mobile.data.filterSessions
 import com.botbuddy.mobile.data.formatToolDuration
+import com.botbuddy.mobile.data.groupModelOptions
+import com.botbuddy.mobile.data.groupSessionsByDate
 import com.botbuddy.mobile.data.humaniseToolName
 import com.botbuddy.mobile.data.isPlaceholder
 import com.botbuddy.mobile.data.isOpen
 import com.botbuddy.mobile.data.mascotMoodFor
 import com.botbuddy.mobile.data.optText
-import com.botbuddy.mobile.data.textAt
+import com.botbuddy.mobile.data.parseModelOptions
+import com.botbuddy.mobile.data.sessionRelativeTime
 import com.botbuddy.mobile.ui.theme.CoralDeep
 import com.botbuddy.mobile.ui.theme.success
 import kotlinx.coroutines.Dispatchers
@@ -218,6 +226,8 @@ fun ChatScreen(
     val toolCalls by chat.toolCalls.collectAsState()
     val sendState by chat.sendState.collectAsState()
     val outcome by chat.outcome.collectAsState()
+    // Buddy's own update lines (CHAT-13) — memory-only, rendered as muted centred rows.
+    val notices by chat.notices.collectAsState()
     val pendingCards by approvals.pending.collectAsState()
     val attachments by chat.attachments.collectAsState()
     val models by chat.models.collectAsState()
@@ -300,37 +310,9 @@ fun ChatScreen(
     fun fetchModels() {
         scope.launch {
             try {
-                val options = withContext(Dispatchers.IO) {
-                    val inventory = JSONObject(api.request("/models"))
-                    val options = mutableListOf<Pair<String, String>>()
-                    val providers = inventory.optJSONArray("providers") ?: JSONArray()
-                    for (p in 0 until providers.length()) {
-                        val provider = providers.getJSONObject(p)
-                        if (!provider.optBoolean("enabled", true)) continue
-                        val providerId = provider.optText("id")
-                        val providerLabel = provider.optText("label").ifBlank { providerId }
-                        val modelArray = provider.optJSONArray("models") ?: JSONArray()
-                        for (m in 0 until modelArray.length()) {
-                            val model = modelArray.getJSONObject(m)
-                            val modelId = model.optText("id")
-                            // Hosts vary: some rows carry "label", some leave it empty, and
-                            // vendor-prefixed ids (openrouter: "vendor/model") duplicate the
-                            // provider name — show the distinguishing part.
-                            val label = model.optText("label").ifBlank { modelId }
-                            val display = if (modelId.contains('/')) modelId.substringAfterLast('/') else label
-                            val levels = model.optJSONArray("reasoningLevels")
-                            if (levels != null && levels.length() > 0) {
-                                for (l in 0 until levels.length()) {
-                                    val level = levels.textAt(l)
-                                    options.add("$providerId/$modelId\$$level" to "$providerLabel · $display ($level)")
-                                }
-                            } else {
-                                options.add("$providerId/$modelId" to "$providerLabel · $display")
-                            }
-                        }
-                    }
-                    options
-                }
+                // R1-04: parsing moved to data/parseModelOptions (pure, JVM-tested) so the
+                // sheet can group by provider; refs keep the exact old format.
+                val options = withContext(Dispatchers.IO) { parseModelOptions(api.request("/models")) }
                 chat.models.value = options
                 modelsError = ""
             } catch (throwable: Exception) {
@@ -427,7 +409,9 @@ fun ChatScreen(
         val trailing = (if (pendingVisible) 1 else 0) +
             (if (running) 1 else 0) +
             (if (alertLineVisible) 1 else 0) +
-            (if (showWelcome) 1 else 0)
+            (if (showWelcome) 1 else 0) +
+            // Buddy's notify lines are transcript items rendered after the messages.
+            notices.size
         val total = transcript.size + trailing
         if (total == 0) return@LaunchedEffect
         val lastIndex = total - 1
@@ -505,25 +489,11 @@ fun ChatScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         // Session bar — the chevron keeps the title from reading like a user message (SESS-05).
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box {
-                TextButton(onClick = { sessionsOpen = true }) {
-                    Text(
-                        (sessions.firstOrNull { it.id == sessionId }?.title?.ifBlank { "This chat" } ?: "New chat") + " ⌄",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                DropdownMenu(expanded = sessionsOpen, onDismissRequest = { sessionsOpen = false }) {
-                    DropdownMenuItem(text = { Text("New chat") }, onClick = { chat.newChat(); follow = true; sessionsOpen = false })
-                    sessions.take(12).forEach { session ->
-                        DropdownMenuItem(
-                            text = { Text(session.title.ifBlank { session.id }, maxLines = 1) },
-                            onClick = {
-                                sessionsOpen = false
-                                openSession(session.id)
-                            },
-                        )
-                    }
-                }
+            TextButton(onClick = { sessionsOpen = true }) {
+                Text(
+                    (sessions.firstOrNull { it.id == sessionId }?.title?.ifBlank { "This chat" } ?: "New chat") + " ⌄",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
             Spacer(Modifier.weight(1f))
             if (running) {
@@ -582,6 +552,9 @@ fun ChatScreen(
                     is TranscriptItem.StoppedRow -> StoppedRowView()
                 }
             }
+            // Buddy's own updates (CHAT-13, R1-07): SSE `notify` text as a muted centred
+            // row at the transcript's end. Memory-only — a reload drops them with the deltas.
+            items(notices, key = { it.id }) { notice -> NoticeRow(notice) }
             // A decision waiting while nothing runs: Buddy's line beside its alert face,
             // tapping it opens the Approvals tab (plan §4.1).
             if (alertLineVisible) {
@@ -692,10 +665,15 @@ fun ChatScreen(
                 }
                 // Scrolls sideways as one line: a control must never be squeezed to zero width
                 // (that used to stretch this card to three times its height while a run was active).
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp).horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
+                // Touch-target enforcement is scoped to this row: Material's 48 dp minimum made
+                // the Model trigger bleed upward into the composer's tap zone (sprint-5 ISSUE-2).
+                androidx.compose.runtime.CompositionLocalProvider(
+                    androidx.compose.material3.LocalMinimumInteractiveComponentSize provides 40.dp,
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 10.dp).horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                     // Attach photo / camera shot / file — uploads straight to the laptop.
                     Box {
                         TextButton(onClick = { attachMenu = true }, enabled = !uploading) {
@@ -728,34 +706,14 @@ fun ChatScreen(
                             )
                         }
                     }
-                    // Model picker
-                    Box {
-                        TextButton(onClick = { modelsOpen = true }) {
-                            Text(
-                                models.firstOrNull { it.first == modelRef }?.second ?: "Model: automatic",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                        DropdownMenu(expanded = modelsOpen, onDismissRequest = { modelsOpen = false }) {
-                            DropdownMenuItem(text = { Text("Model: automatic") }, onClick = { chat.modelRef.value = ""; modelsOpen = false })
-                            if (models.isEmpty()) {
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            if (modelsError.isEmpty()) "Loading models…" else "$modelsError — reopen to retry",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    },
-                                    onClick = { fetchModels() },
-                                )
-                            }
-                            models.forEach { (ref, label) ->
-                                DropdownMenuItem(text = { Text(label, maxLines = 1) }, onClick = { chat.modelRef.value = ref; modelsOpen = false })
-                            }
-                        }
+                    // Model picker (R1-04): the trigger opens the grouped bottom sheet below.
+                    TextButton(onClick = { modelsOpen = true }) {
+                        Text(
+                            models.firstOrNull { it.ref == modelRef }?.label ?: "Model: automatic",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = elevated, onCheckedChange = { elevated = it })
@@ -772,12 +730,43 @@ fun ChatScreen(
                             Text("Stop & redirect", maxLines = 1, softWrap = false)
                         }
                     }
+                    }
                 }
             }
         }
 
         previewPath?.let { path ->
             FilePreviewDialog(path = path, api = api, onDismiss = { previewPath = null })
+        }
+
+        // Chats drawer (R1-05, SESS-01): search + date groups + relative times, no cap.
+        if (sessionsOpen) {
+            ChatsDrawer(
+                sessions = sessions,
+                sessionId = sessionId,
+                onOpen = { id ->
+                    sessionsOpen = false
+                    openSession(id)
+                },
+                onNewChat = {
+                    sessionsOpen = false
+                    chat.newChat()
+                    follow = true
+                },
+                onDismiss = { sessionsOpen = false },
+            )
+        }
+
+        // Model sheet (R1-04, COMP-08): provider groups, search, reasoning sub-rows.
+        if (modelsOpen) {
+            ModelSheet(
+                models = models,
+                modelRef = modelRef,
+                modelsError = modelsError,
+                onPick = { chat.modelRef.value = it; modelsOpen = false },
+                onRetry = { fetchModels() },
+                onDismiss = { modelsOpen = false },
+            )
         }
 
         // Full-screen markdown image (CHAT-09). Rendered ONCE here — a stable composition
@@ -995,9 +984,11 @@ private fun AssistantGroupRow(
     }
     // The blinking cursor (CHAT-16, WORK-05) rides on the group's still-pending tail message:
     // visible once real text streams, hidden while the row is still the waiting sentinel
-    // (the ThinkingRow mascot covers "waiting", the cursor covers "writing").
+    // (the ThinkingRow mascot covers "waiting", the cursor covers "writing"). HOST-05:
+    // the host's `placeholder` flag decides; the literal string stays as fallback.
     val tail = group.messages.lastOrNull()
-    val streamingCursor = group.isLive && tail != null && tail.pending && !isPlaceholder(true, tail.content)
+    val streamingCursor = group.isLive && tail != null && tail.pending &&
+        !tail.placeholder && !isPlaceholder(true, tail.content)
 
     Column(modifier = Modifier.fillMaxWidth()) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -1055,7 +1046,7 @@ private fun AssistantGroupRow(
                                                 )
                                             }
                                         }
-                                        segment.widget?.let { json -> WidgetCard(json, onWidgetSend) }
+                                        segment.widget?.let { json -> WidgetCard(json, onWidgetSend, onToast) }
                                     }
                                     if (streamingCursor) StreamingCursor()
                                 }
@@ -1415,81 +1406,238 @@ private fun ThinkingRow(
     }
 }
 
-/** Same shape sniffing as the desktop (widgets.tsx `inferWidget`): models often omit "type". */
-private fun widgetType(json: JSONObject): String {
-    json.optText("type").takeIf { it.isNotBlank() }?.let { return it }
-    val items = json.optJSONArray("items")
-    return when {
-        json.has("steps") -> "order-status"
-        json.has("options") -> "choice"
-        items != null && items.length() > 0 && items.opt(0) is String -> "chips"
-        json.has("products") || items != null -> "products"
-        json.has("chips") -> "chips"
-        else -> "card"
+/**
+ * One "Buddy says: …" row (CHAT-13): muted and centred like the date separators — it
+ * is Buddy talking about the run, not a reply. Memory-only (see ChatStore.onNotify).
+ */
+@Composable
+private fun NoticeRow(notice: ChatNotice) {
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Text(
+            "Buddy says: ${notice.text}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+                .semantics { contentDescription = "Buddy says: ${notice.text}" },
+        )
     }
 }
 
-/** Interactive chat cards from the laptop. Field names follow the desktop contract in widgets.tsx. */
+/**
+ * The chats drawer (R1-05, SESS-01): the old dropdown showed at most 12 bare titles —
+ * this sheet searches every session the host returned, groups them by last-active day
+ * with relative times, highlights the open chat, and pins "New chat" first.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun WidgetCard(json: JSONObject, onWidgetSend: (String) -> Unit) {
-    val type = widgetType(json)
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = Modifier.padding(vertical = 4.dp).widthIn(max = 300.dp),
-    ) {
-        Column(modifier = Modifier.padding(10.dp)) {
-            val title = json.optText("title").ifBlank { json.optText("name") }
-            if (title.isNotBlank()) {
-                Text(title, style = MaterialTheme.typography.titleSmall)
-                Spacer(Modifier.height(4.dp))
+private fun ChatsDrawer(
+    sessions: List<SessionUi>,
+    sessionId: String,
+    onOpen: (String) -> Unit,
+    onNewChat: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(sessions, query) { filterSessions(sessions, query) }
+    val groups = remember(filtered) { groupSessionsByDate(filtered) }
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+            Text("Chats", style = MaterialTheme.typography.titleMedium)
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("Search chats…") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onNewChat)
+                    .padding(horizontal = 10.dp, vertical = 10.dp)
+                    .semantics { contentDescription = "Start a new chat" },
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text("New chat", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
             }
-            // chips carry their labels in `items`; choice carries them in `options`.
-            val options = when {
-                type == "chips" -> json.optJSONArray("items") ?: json.optJSONArray("chips")
-                type == "choice" -> json.optJSONArray("options")
-                json.has("chips") -> json.optJSONArray("chips")
-                json.has("options") -> json.optJSONArray("options")
-                else -> null
-            }
-            if (options != null) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (index in 0 until options.length()) {
-                        val label = options.textAt(index)
-                        if (label.isEmpty()) continue
-                        OutlinedButton(onClick = { onWidgetSend(label) }, modifier = Modifier.fillMaxWidth()) {
-                            Text(label, maxLines = 2)
-                        }
-                    }
-                }
+            if (groups.isEmpty()) {
+                Text(
+                    if (query.isBlank()) "No chats yet — say hello to Buddy." else "No chats match “${query.trim()}”.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 12.dp, bottom = 8.dp),
+                )
             } else {
-                val subtitle = json.optText("subtitle").ifBlank { json.optText("description").ifBlank { json.optText("text") } }
-                if (subtitle.isNotBlank()) Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (type == "products") {
-                    val items = json.optJSONArray("products") ?: json.optJSONArray("items")
-                    if (items != null) {
-                        for (index in 0 until items.length()) {
-                            val product = items.optJSONObject(index) ?: continue
-                            val name = product.optText("title").ifBlank { product.optText("name") }
-                            val price = product.optText("price")
-                            Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(name, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 2)
-                                Text(price, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                // Every session the host returned renders — the 12-item cap is gone.
+                LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
+                    for (group in groups) {
+                        item(key = "header-${group.label}") {
+                            Text(
+                                group.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
+                            )
+                        }
+                        items(group.sessions, key = { it.id }) { session ->
+                            val active = session.id == sessionId
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (active) MaterialTheme.colorScheme.primaryContainer else androidx.compose.ui.graphics.Color.Transparent)
+                                    .clickable { onOpen(session.id) }
+                                    .padding(horizontal = 10.dp, vertical = 10.dp)
+                                    .semantics {
+                                        contentDescription = "Open chat: ${session.title.ifBlank { "Untitled" }}${if (active) ", currently open" else ""}"
+                                    },
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        session.title.ifBlank { "Untitled chat" },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 2,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    sessionRelativeTime(session.lastActiveAt),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (active) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("✓", color = MaterialTheme.colorScheme.primary)
+                                }
                             }
                         }
                     }
                 }
-                if (json.has("url")) {
-                    val url = json.optText("url")
-                    val browser = LocalUriHandler.current
-                    Text(
-                        url,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.secondary,
-                        maxLines = 2,
-                        modifier = Modifier.clickable { runCatching { browser.openUri(url) } },
-                    )
+            }
+        }
+    }
+}
+
+/**
+ * The model sheet (R1-04, COMP-08): the old flat dropdown of every model × level
+ * becomes a searchable bottom sheet grouped by provider, with "Model: automatic"
+ * pinned first and the current pick highlighted. Refetch-on-open is unchanged.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ModelSheet(
+    models: List<ModelOption>,
+    modelRef: String,
+    modelsError: String,
+    onPick: (String) -> Unit,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(models, query) { filterModelOptions(models, query) }
+    val groups = remember(filtered) { groupModelOptions(filtered) }
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+            Text("Model", style = MaterialTheme.typography.titleMedium)
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("Search models or providers…") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            )
+            // "Model: automatic" pinned first (desktop parity) — the host's default.
+            ModelRow(
+                label = "Model: automatic",
+                sublabel = "Buddy picks per task",
+                selected = modelRef.isEmpty(),
+                onClick = { onPick("") },
+            )
+            if (models.isEmpty()) {
+                Text(
+                    if (modelsError.isEmpty()) "Loading models…" else "$modelsError — tap to retry",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = modelsError.isNotEmpty(), onClick = onRetry)
+                        .padding(vertical = 12.dp),
+                )
+            } else if (groups.isEmpty()) {
+                Text(
+                    "No models match “${query.trim()}”.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 12.dp),
+                )
+            } else {
+                LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
+                    for ((provider, options) in groups) {
+                        item(key = "provider-$provider") {
+                            Text(
+                                provider,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 12.dp, bottom = 4.dp),
+                            )
+                        }
+                        items(options, key = { it.ref }) { option ->
+                            ModelRow(
+                                label = option.label,
+                                sublabel = "",
+                                selected = option.ref == modelRef,
+                                onClick = { onPick(option.ref) },
+                            )
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+/** One pickable row of the model sheet; the selected one is highlighted (COMP-08). */
+@Composable
+private fun ModelRow(label: String, sublabel: String, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else androidx.compose.ui.graphics.Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 10.dp)
+            .semantics {
+                contentDescription = "$label${if (selected) ", selected" else ""}"
+            },
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+            )
+            if (sublabel.isNotBlank()) {
+                Text(
+                    sublabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (selected) {
+            Text("✓", color = MaterialTheme.colorScheme.primary)
         }
     }
 }

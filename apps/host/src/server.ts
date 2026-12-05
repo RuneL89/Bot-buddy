@@ -8,7 +8,7 @@ import multipart from '@fastify/multipart';
 import { type ServerResponse } from 'node:http';
 import { chromium } from 'playwright-core';
 import type { ChatMessage } from '@botbuddy/shared';
-import { ApprovalManager } from './approvals.js';
+import { ApprovalManager, approvalTitle } from './approvals.js';
 import { PairingBroker, hashToken } from './devices.js';
 import type { GoogleConnector } from './google.js';
 import type { GmailMessage } from './gmail-watch.js';
@@ -19,7 +19,7 @@ import { PaymentTokenVault, type PaymentGrant } from './payments.js';
 import { MessageSegmenter } from './segments.js';
 import { PolicyEngine, type PolicyInput } from './policy.js';
 import { ZcodeRunner } from './runner.js';
-import type { Store } from './store.js';
+import { MESSAGE_PLACEHOLDER_TEXT, type Store } from './store.js';
 import type { Vault } from './vault.js';
 import { RemoteControl } from './remote.js';
 import { composePrompt, ensureBotWorkspace } from './workspace.js';
@@ -548,7 +548,11 @@ export class HostServer {
 
     api.get('/approvals', async (req) => {
       const status = String((req.query as any)?.status ?? '');
-      return this.store.listApprovals(status || undefined);
+      // HW-7: rows gain a human `title` (additive — the desktop ignores it).
+      return (this.store.listApprovals(status || undefined) as any[]).map((row) => ({
+        ...row,
+        title: approvalTitle(row.tool_name, row.action_class),
+      }));
     });
 
     api.get('/tasks', async (req) => {
@@ -1942,7 +1946,7 @@ export class HostServer {
       assistantId = null;
     };
     // Immediate visible ack: the bubble exists (and says so) before the CLI even boots.
-    startSegment('Working on it…');
+    startSegment(MESSAGE_PLACEHOLDER_TEXT);
     const prompt = composePrompt({
       botName: bot.name,
       userText: input.text,

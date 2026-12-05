@@ -199,6 +199,14 @@ export interface ChatMessage {
   createdAt: string;
   runId?: string;
   pending?: boolean;
+  /** Owner message parked while a run was active (HW-7; phone shows a queued badge). */
+  queued?: boolean;
+  /**
+   * Computed at read time (HW-7): the row is the host's pending sentinel, not real
+   * content. Clients should render it as a waiting shimmer, not the literal text.
+   * The stored content is unchanged — the desktop renderer keeps matching its string.
+   */
+  placeholder?: boolean;
 }
 
 export interface HostState {

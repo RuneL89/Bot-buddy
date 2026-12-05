@@ -13,6 +13,14 @@ export function newId(prefix: string): string {
   return `${prefix}_${randomUUID()}`;
 }
 
+/**
+ * The visible ack written into a pending assistant row before the CLI's first token
+ * (HW-7). /messages marks rows whose content is exactly this as `placeholder: true`
+ * instead of having clients string-match the sentinel — but the stored text is kept
+ * verbatim so the desktop renderer (which still matches the string) is unaffected.
+ */
+export const MESSAGE_PLACEHOLDER_TEXT = 'Working on it…';
+
 const SCHEMA = `
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -350,6 +358,7 @@ export class Store {
       createdAt: ts,
       runId: input.runId,
       pending: input.pending,
+      queued: input.queued,
     };
   }
 
@@ -369,6 +378,11 @@ export class Store {
       createdAt: r.created_at,
       runId: r.run_id ?? undefined,
       pending: Boolean(r.pending),
+      // HW-7: the queued flag was persisted at insert time but never served; the
+      // placeholder flag is computed at read time from the sentinel content (the
+      // stored text stays verbatim for the desktop renderer's string match).
+      queued: Boolean(r.queued),
+      placeholder: r.content === MESSAGE_PLACEHOLDER_TEXT,
     }));
   }
 

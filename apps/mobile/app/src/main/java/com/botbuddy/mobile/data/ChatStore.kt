@@ -14,6 +14,12 @@ data class ChatMessageUi(
     val content: String,
     val pending: Boolean,
     val queued: Boolean = false,
+    /**
+     * HW-7/HOST-05: the host flags its pending sentinel rows so the phone no longer has
+     * to string-match "Working on it…". The literal text stays as the fallback for old
+     * cached transcripts (see [isPlaceholder]).
+     */
+    val placeholder: Boolean = false,
     /** The run this message belongs to (host /messages rows carry it); blank when unknown. */
     val runId: String = "",
     /** Epoch ms from the host's createdAt ISO stamp; 0 when unknown (live deltas). */
@@ -21,6 +27,12 @@ data class ChatMessageUi(
 )
 
 data class ToolActivity(val name: String, val since: Long)
+
+/**
+ * One "Buddy says: …" line (CHAT-13, R1-07) from an SSE `notify` event. In-memory only
+ * — the laptop owns the transcript; a reload or chat switch drops them, like deltas.
+ */
+data class ChatNotice(val id: String, val text: String, val atMs: Long)
 
 /** One live run per session (WORK-06: running is per chat, not global). */
 data class RunInfo(val runId: String, val startedAt: Long)
@@ -53,9 +65,21 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     /** Attachments uploaded but not yet sent (uploadId → display name). */
     val attachments = MutableStateFlow<List<Pair<String, String>>>(emptyList())
 
-    /** Model inventory (ref → label) and the owner's pick; survives tab switches. */
-    val models = MutableStateFlow<List<Pair<String, String>>>(emptyList())
+    /** Model inventory (R1-04) and the owner's pick; survives tab switches. */
+    val models = MutableStateFlow<List<ModelOption>>(emptyList())
     val modelRef = MutableStateFlow("")
+
+    /**
+     * Buddy's own update lines (CHAT-13): SSE `notify` events appended to the current
+     * transcript. Memory-only — [loadMessages] and chat switches clear them.
+     */
+    val notices = MutableStateFlow<List<ChatNotice>>(emptyList())
+
+    /**
+     * The laptop's autonomy pause (HOST-01), stored so the pause banner (plan §4.4)
+     * has a single source of truth once R3 wires the UI; nothing reads it yet.
+     */
+    val autonomyPaused = MutableStateFlow(false)
 
     /** Send pipeline (R0-05): optimistic bubble + retry, driven by [SendStateMachine]. */
     private val _sendState = MutableStateFlow<SendState>(SendState.Idle)
@@ -94,6 +118,7 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         if (sessionId.value.isNotEmpty() && sessionId.value != id) {
             outcome.value = null
             toolCalls.value = emptyList()
+            notices.value = emptyList()
         }
         sessionId.value = id
         onSessionChanged?.invoke(id)
@@ -150,6 +175,7 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         selectSession(session)
         buffers.clear()
         lastEmitAt.clear()
+        notices.value = emptyList() // the laptop owns the transcript; Buddy lines are memory-only
         val array = JSONArray(body)
         val rows = (0 until array.length()).map { index ->
             val row = array.getJSONObject(index)
@@ -159,6 +185,7 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
                 content = row.optText("content"),
                 pending = row.optBoolean("pending"),
                 queued = row.optBoolean("queued"),
+                placeholder = row.optBoolean("placeholder"),
                 // The transcript groups by these (audit CHAT-01/CHAT-04): the host already
                 // returns them on every /messages row.
                 runId = row.optText("runId"),
@@ -191,6 +218,7 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         messages.value = emptyList()
         buffers.clear()
         lastEmitAt.clear()
+        notices.value = emptyList()
         setDraft("")
     }
 
@@ -215,7 +243,22 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
                 _thinking.value = null
                 closeToolCall(payload.optText("toolCallId"), payload.optBoolean("ok", true))
             }
-            "error" -> _thinking.value = null
+            "error" -> {
+                // CHAT-12: a run-fatal CLI error must not look like silence — mark the
+                // outcome failed so the transcript renders the failure row. The host also
+                // broadcasts run.finished failed shortly after; setting it here only makes
+                // the row appear one event earlier.
+                _thinking.value = null
+                val session = sessionId.value
+                if (session.isNotEmpty()) {
+                    outcome.value = RunOutcome(
+                        sessionId = session,
+                        status = OutcomeStatus.FAILED,
+                        finishedAtMs = System.currentTimeMillis(),
+                        error = payload.optText("message"),
+                    )
+                }
+            }
         }
     }
 
@@ -280,7 +323,9 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
             val rendered = buffer.toString()
             val index = updated.indexOfFirst { it.id == id }
             if (index >= 0) {
-                updated[index] = updated[index].copy(content = rendered, pending = true)
+                // Real streamed text replaces the sentinel — the placeholder flag must go
+                // with it or the blinking cursor would be suppressed on the live tail.
+                updated[index] = updated[index].copy(content = rendered, pending = true, placeholder = false)
             } else {
                 // Delta payloads carry no timestamp or runId — the next /messages refetch fills
                 // both in; blank runId keeps the streaming tail in the group it belongs to.
@@ -329,6 +374,45 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
             if (call.isOpen) call.copy(endedAtMs = now) else call
         }
         recomputeRunning()
+    }
+
+    /**
+     * SSE `message.queued` (CHAT-11): the host parked the owner's message behind an
+     * active run — flag the transcript row so its queued badge can appear before any
+     * refetch. The payload carries the row id; a text match (same dedupe rule as the
+     * send-confirm) covers hosts that only send the content. The flag self-corrects on
+     * the next /messages refetch: the host clears `queued` when it delivers the park.
+     */
+    fun onQueuedMessage(payload: JSONObject) {
+        val session = payload.optText("sessionId").ifEmpty { sessionId.value }
+        if (sessionId.value.isNotEmpty() && session != sessionId.value) return
+        val messageId = payload.optText("messageId")
+        val text = payload.optText("text")
+        messages.value = messages.value.map { row ->
+            val match = (messageId.isNotEmpty() && row.id == messageId) ||
+                (text.isNotEmpty() && row.role == "user" && row.content == text)
+            if (match && !row.queued) row.copy(queued = true) else row
+        }
+    }
+
+    /**
+     * SSE `notify` (CHAT-13): Buddy's own update ("Order started…") becomes a muted
+     * line appended to the current transcript. Memory-only — cleared on reload or chat
+     * switch. A blank message (e.g. a bare /internal/notify ping) adds nothing.
+     */
+    fun onNotify(payload: JSONObject) {
+        val text = payload.optText("message").trim()
+        if (text.isEmpty()) return
+        notices.value = notices.value + ChatNotice(
+            id = "notice-${System.nanoTime()}",
+            text = text,
+            atMs = System.currentTimeMillis(),
+        )
+    }
+
+    /** SSE `autonomy.changed` (HOST-01): remember the laptop-wide pause for the banner. */
+    fun onAutonomyChanged(payload: JSONObject) {
+        autonomyPaused.value = payload.optBoolean("paused")
     }
 
     /** running is derived: only the open session's run toggles this chat's Stop button. */

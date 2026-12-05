@@ -140,12 +140,28 @@ class LiveConnection(
                 "run.started" -> chat.onRunStarted(payload)
                 "message.delta" -> chat.onDelta(payload)
                 "run.finished" -> chat.onRunFinished(payload)
+                // R1-07/HOST-01: every event below used to be silently dropped.
+                "message.queued" -> chat.onQueuedMessage(payload) // CHAT-11: the queued badge
+                "notify" -> chat.onNotify(payload) // CHAT-13: Buddy's own line in the chat
+                "autonomy.changed" -> chat.onAutonomyChanged(payload) // laptop-wide pause flag
                 "approval.created" -> approvals.onCreated(payload)
                 "approval.decided" -> approvals.onDecided(payload)
                 "run.event" -> {
                     activity.onRunEvent(payload)
-                    chat.onToolEvent(payload)
+                    chat.onToolEvent(payload) // run errors land here as outcome FAILED (CHAT-12)
                 }
+                // Task/routine/gmail status reaches the phone through REST refreshes of
+                // their screens and through LiveService notifications (rawEvents above) —
+                // there is nothing to update in the chat stores for them. Listed
+                // explicitly so a renamed event or new payload shows up here, never as a
+                // silent drop (HOST-01).
+                "task.updated",
+                "routine.started",
+                "routine.paused",
+                "routine.finished",
+                "gmail.newMessage",
+                "event.emitted",
+                -> Unit
             }
         }
     }

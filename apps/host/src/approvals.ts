@@ -16,6 +16,27 @@ const BACKGROUND_ORIGINS = new Set(['background', 'routine', 'trigger']);
 const HOOK_WAIT_MS = 80_000;
 const BACKGROUND_TTL_MS = 30 * 60 * 1000;
 
+/**
+ * Human title for an approval card (HW-7): the phone renders `title` when present
+ * instead of a raw `mcp__botbuddy-shell__run_command`. Mirrors the phone's own
+ * `humaniseToolName` semantics — tool words only, capitalised first word ("Run
+ * command", "Read page", "Delete file"); no per-tool verb rewriting, and no arg
+ * interpolation ("Pay 45,90 €" stays out of scope). `actionClass` is accepted for
+ * call-site clarity but the title stays tool-based by design.
+ */
+export function approvalTitle(toolName: string, _actionClass = ''): string {
+  let cleaned = String(toolName ?? '').trim();
+  if (cleaned.startsWith('mcp__')) {
+    cleaned = cleaned.slice('mcp__'.length);
+    const split = cleaned.lastIndexOf('__');
+    if (split >= 0) cleaned = cleaned.slice(split + 2);
+  }
+  const words = cleaned.split(/[_\-. ]+/).filter((word) => word.length > 0);
+  if (words.length === 0) return 'Tool';
+  const title = words.map((word) => word.toLowerCase()).join(' ');
+  return title.charAt(0).toUpperCase() + title.slice(1);
+}
+
 export class ApprovalManager {
   private waiters = new Map<string, (status: string) => void>();
   private timedOut = new Set<string>();
@@ -89,7 +110,8 @@ export class ApprovalManager {
       expiresAt,
     });
 
-    this.events.emit('approval.created', approval);
+    // HW-7: SSE listeners (phone) get a human title; the DB row keeps its schema.
+    this.events.emit('approval.created', { ...approval, title: approvalTitle(input.toolName, decision.actionClass) });
     log.info({ approvalId: approval.id, tool: input.toolName, class: decision.actionClass }, 'approval requested');
 
     const status = await this.waitFor(approval.id, HOOK_WAIT_MS);

@@ -147,3 +147,53 @@ describe('rules', () => {
     store.close();
   });
 });
+
+describe('message flags (HW-7)', () => {
+  it('marks the sentinel row as placeholder and keeps queued on parked user rows', () => {
+    const store = tempStore();
+    const session = store.createSession('bot_m', 'flags');
+    const placeholder = store.insertMessage({
+      sessionId: session.id,
+      role: 'assistant',
+      content: 'Working on it…',
+      pending: true,
+    });
+    const queued = store.insertMessage({
+      sessionId: session.id,
+      role: 'user',
+      content: 'buy the blue one',
+      queued: true,
+    });
+    const normal = store.insertMessage({
+      sessionId: session.id,
+      role: 'assistant',
+      content: 'Done — the order is placed.',
+    });
+
+    const rows = store.listMessages(session.id);
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    // Placeholder is computed at read time; the stored text stays verbatim for the
+    // desktop renderer's string match.
+    expect(byId.get(placeholder.id)?.placeholder).toBe(true);
+    expect(byId.get(placeholder.id)?.content).toBe('Working on it…');
+    expect(byId.get(placeholder.id)?.pending).toBe(true);
+    expect(byId.get(queued.id)?.queued).toBe(true);
+    expect(byId.get(queued.id)?.placeholder).toBe(false);
+    expect(byId.get(normal.id)?.queued).toBe(false);
+    expect(byId.get(normal.id)?.placeholder).toBe(false);
+    store.close();
+  });
+
+  it('does not flag similar but real content as placeholder', () => {
+    const store = tempStore();
+    const session = store.createSession('bot_m', 'near');
+    const row = store.insertMessage({
+      sessionId: session.id,
+      role: 'assistant',
+      content: 'Working on it… and here is what I found:',
+      pending: true,
+    });
+    expect(store.listMessages(session.id).find((m) => m.id === row.id)?.placeholder).toBe(false);
+    store.close();
+  });
+});

@@ -12,7 +12,13 @@ data class ApprovalUi(
     val origin: String,
     val expiresAt: String,
     val createdAt: String,
-)
+    /** HW-7: the host's human title ("Run command"); falls back to the tool humaniser. */
+    val title: String = "",
+) {
+    /** What the card shows as the headline — the host title when present, else local. */
+    val displayTitle: String
+        get() = title.ifBlank { humaniseToolName(toolName) }
+}
 
 /** Pending approval cards. SSE keeps it live; GET /approvals fills it on entry. */
 class ApprovalsStore {
@@ -50,5 +56,7 @@ class ApprovalsStore {
         origin = optText("origin"),
         expiresAt = optText("expires_at"),
         createdAt = optText("created_at"),
+        // HW-7: hosts since sprint 5 send a humanised `title` on rows and SSE events.
+        title = optText("title"),
     )
 }
