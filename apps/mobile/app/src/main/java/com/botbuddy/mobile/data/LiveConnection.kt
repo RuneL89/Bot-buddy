@@ -24,6 +24,7 @@ class LiveConnection(
     private val chat: ChatStore,
     private val approvals: ApprovalsStore,
     private val activity: ActivityStore,
+    private val runs: RunStore,
 ) {
 
     val client = OkHttpClient.Builder()
@@ -137,9 +138,15 @@ class LiveConnection(
         rawEvents.tryEmit(name to payload)
         runCatching {
             when (name) {
-                "run.started" -> chat.onRunStarted(payload)
+                "run.started" -> {
+                    chat.onRunStarted(payload)
+                    runs.onRunStarted(payload) // the card's acknowledged → running hand-over
+                }
                 "message.delta" -> chat.onDelta(payload)
-                "run.finished" -> chat.onRunFinished(payload)
+                "run.finished" -> {
+                    chat.onRunFinished(payload)
+                    runs.onRunFinished(payload) // the card collapses into the run summary row
+                }
                 // R1-07/HOST-01: every event below used to be silently dropped.
                 "message.queued" -> chat.onQueuedMessage(payload) // CHAT-11: the queued badge
                 "notify" -> chat.onNotify(payload) // CHAT-13: Buddy's own line in the chat
@@ -149,6 +156,7 @@ class LiveConnection(
                 "run.event" -> {
                     activity.onRunEvent(payload)
                     chat.onToolEvent(payload) // run errors land here as outcome FAILED (CHAT-12)
+                    runs.onRunEvent(payload) // R2-01: steps, action phrase, reasoning buffer
                 }
                 // Task/routine/gmail status reaches the phone through REST refreshes of
                 // their screens and through LiveService notifications (rawEvents above) —

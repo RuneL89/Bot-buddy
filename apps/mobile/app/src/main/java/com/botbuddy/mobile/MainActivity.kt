@@ -282,6 +282,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                         0 -> ChatScreen(
                             api = AppGraph.api,
                             chat = AppGraph.chat,
+                            runs = AppGraph.runs,
                             store = AppGraph.store,
                             conn = conn,
                             approvals = AppGraph.approvals,

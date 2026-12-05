@@ -337,6 +337,9 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
 
     fun onRunFinished(payload: JSONObject) {
         val session = payload.optText("sessionId")
+        // Capture the run's true start before removing it — the outcome row's duration is
+        // started→finished, not the message-timestamp spread (sprint-6 ISSUE-1).
+        val startedAtMs = runsBySession[session.ifEmpty { sessionId.value }]?.startedAt ?: 0L
         if (session.isNotEmpty()) runsBySession.remove(session) else runsBySession.clear()
         if (session.isEmpty() || session == sessionId.value) {
             // WORK-09: remember how this chat's run ended — the transcript shows a done/
@@ -351,6 +354,7 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
                 },
                 finishedAtMs = System.currentTimeMillis(),
                 error = payload.optText("error"),
+                startedAtMs = startedAtMs,
             )
             // The laptop owns the truth (final text, splits, errors) — refetch on next poll.
             // Another session finishing must not touch this chat's buffers or working row.

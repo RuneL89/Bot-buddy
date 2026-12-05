@@ -19,6 +19,8 @@ data class RunOutcome(
     val status: OutcomeStatus,
     val finishedAtMs: Long,
     val error: String = "",
+    /** When the run started (send receipt / run.started) — 0 for reloaded history. */
+    val startedAtMs: Long = 0,
 )
 
 /** Host `createdAt` values are ISO instants; anything unreadable means "time unknown". */
@@ -131,7 +133,7 @@ fun buildTranscript(
     closeGroup()
 
     when (outcome?.status) {
-        OutcomeStatus.COMPLETED -> items += TranscriptItem.RunSummaryRow(lastGroupDurationMs(items))
+        OutcomeStatus.COMPLETED -> items += TranscriptItem.RunSummaryRow(runDurationMs(outcome, items))
         OutcomeStatus.FAILED -> items += TranscriptItem.FailureRow(
             error = outcome.error.ifBlank { "something went wrong on the laptop" },
             retryText = messages.lastOrNull { it.role == "user" }?.content.orEmpty(),
@@ -140,6 +142,19 @@ fun buildTranscript(
         null -> Unit
     }
     return items
+}
+
+/**
+ * Duration shown on the summary row. Live runs know their true elapsed (started → finished);
+ * message-timestamp spread is only the history fallback — the host writes a batch of rows at
+ * completion, so their spread can read as "0 s" while the run took minutes (sprint-6 ISSUE-1).
+ */
+private fun runDurationMs(outcome: RunOutcome?, items: List<TranscriptItem>): Long {
+    val fromOutcome = outcome?.let { o ->
+        if (o.startedAtMs > 0 && o.finishedAtMs > o.startedAtMs) o.finishedAtMs - o.startedAtMs else 0L
+    } ?: 0L
+    if (fromOutcome > 0L) return fromOutcome
+    return lastGroupDurationMs(items)
 }
 
 /** Duration shown on the summary row: first-to-last message time of the last group. */

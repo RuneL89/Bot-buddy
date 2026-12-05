@@ -99,6 +99,7 @@ import com.botbuddy.mobile.data.HAPPY_HOLD_MS
 import com.botbuddy.mobile.data.ModelOption
 import com.botbuddy.mobile.data.Mood
 import com.botbuddy.mobile.data.OutcomeStatus
+import com.botbuddy.mobile.data.RunStore
 import com.botbuddy.mobile.data.SendState
 import com.botbuddy.mobile.data.SessionUi
 import com.botbuddy.mobile.data.ToolCallUi
@@ -211,6 +212,7 @@ private const val AVATAR_GAP_DP = 8
 fun ChatScreen(
     api: ApiClient,
     chat: ChatStore,
+    runs: RunStore,
     store: ConnectionStore,
     conn: ConnState,
     approvals: ApprovalsStore,
@@ -221,7 +223,6 @@ fun ChatScreen(
     val sessions by chat.sessions.collectAsState()
     val running by chat.running.collectAsState()
     val sessionId by chat.sessionId.collectAsState()
-    val thinking by chat.thinking.collectAsState()
     // R1-09: the current run's tool calls, rendered as the chip line under the latest group.
     val toolCalls by chat.toolCalls.collectAsState()
     val sendState by chat.sendState.collectAsState()
@@ -284,6 +285,11 @@ fun ChatScreen(
     val liveGroupKey = transcript.filterIsInstance<TranscriptItem.AssistantGroup>().lastOrNull()?.key
     val showWelcome = messages.isEmpty() && !running && sendState is SendState.Idle
     val alertLineVisible = !running && pendingCards.isNotEmpty() && !showWelcome
+    // The run card (R2-01): the open session's active run state, present from the instant
+    // a send is requested (ACKNOWLEDGED) until the run finishes — one component owns
+    // everything while Buddy works (plan §4.2).
+    val runStates by runs.states.collectAsState()
+    val runCard = remember(runStates, sessionId) { runs.cardFor(sessionId) }
 
     // Follow the end of the transcript only while the owner is at the end. Stop following when
     // they scroll up to read; resume when they return. Evaluated when a scroll settles, so a
@@ -403,11 +409,13 @@ fun ChatScreen(
     // (the item after the last message), otherwise the last message. The second scroll pins
     // the end of that item to the bottom of the viewport, so a streaming reply shows its
     // newest line instead of freezing on its first screen.
-    LaunchedEffect(transcript.size, messages.lastOrNull()?.content?.length, sendState, running, follow) {
+    LaunchedEffect(transcript.size, messages.lastOrNull()?.content?.length, sendState, runCard, follow) {
         if (!follow || listState.isScrollInProgress) return@LaunchedEffect
         val pendingVisible = sendState !is SendState.Idle
         val trailing = (if (pendingVisible) 1 else 0) +
-            (if (running) 1 else 0) +
+            // The run card counts, not `running`: it is also up in the acknowledged gap
+            // before run.started, and the end of the list is what follows.
+            (if (runCard != null) 1 else 0) +
             (if (alertLineVisible) 1 else 0) +
             (if (showWelcome) 1 else 0) +
             // Buddy's notify lines are transcript items rendered after the messages.
@@ -441,9 +449,16 @@ fun ChatScreen(
                 val queued = result.optBoolean("queued")
                 chat.onPosted(queued)
                 if (queued) {
+                    // The host parked the message behind the active run — no run starts
+                    // here, so the card's acknowledged placeholder must not linger.
+                    runs.onSendAbandoned(sessionId)
                     onToast("Queued — Buddy answers after the current step")
                 } else {
+                    val previousSession = sessionId
                     chat.selectSession(result.optText("sessionId").ifEmpty { sessionId })
+                    // The card's acknowledged state was keyed by the pre-send session; a
+                    // brand-new chat now has its real id, so the card moves with it.
+                    runs.adoptSession(previousSession, chat.sessionId.value)
                     // Confirm immediately (don't wait for the run to end): the fresh
                     // /messages copy carries the user row and retires the pending bubble.
                     val sid = chat.sessionId.value
@@ -455,6 +470,8 @@ fun ChatScreen(
                 }
             } catch (throwable: Exception) {
                 // The text stays on screen as "Not sent · Tap to retry" — never auto-retry.
+                // No run will start either, so the acknowledged card goes with the failure.
+                runs.onSendAbandoned(sessionId)
                 chat.onSendFailed(throwable.message ?: "send failed")
             }
         }
@@ -469,6 +486,10 @@ fun ChatScreen(
         // so a slow or broken link still shows the send (COMP-06). Also retires the last
         // run's outcome row — a failed run's CONCERNED face lasts until the next message.
         chat.onSendRequested(trimmed)
+        // R2-01: the run card appears on the same instant — before run.started arrives
+        // (acceptance check 1). The store skips this itself when a run is already active
+        // (a send while Buddy works is queued, never a new acknowledged card).
+        runs.onSendRequested(sessionId)
         follow = true
         postMessage(trimmed, interrupt)
     }
@@ -498,7 +519,11 @@ fun ChatScreen(
             Spacer(Modifier.weight(1f))
             if (running) {
                 OutlinedButton(onClick = {
-                    scope.launch { runCatching { withContext(Dispatchers.IO) { api.request("/runs/cancel-all", "POST") } }; chat.stopLocalRun() }
+                    scope.launch {
+                        runCatching { withContext(Dispatchers.IO) { api.request("/runs/cancel-all", "POST") } }
+                        chat.stopLocalRun()
+                        runs.onStoppedLocally(sessionId)
+                    }
                 }) { Text("Stop", color = MaterialTheme.colorScheme.error) }
             }
         }
@@ -533,8 +558,10 @@ fun ChatScreen(
                             mood = if (live) liveMood else Mood.IDLE,
                             // When Buddy's spoken alert line is up, THAT avatar carries the
                             // entrance bounce — otherwise the group avatar and the line's
-                            // mascot would both bounce on a pending decision.
-                            animated = live && !alertLineVisible,
+                            // mascot would both bounce on a pending decision. With the run
+                            // card up, the card's mascot is the live one instead (single-
+                            // animated-mascot rule, sprint 3).
+                            animated = live && !alertLineVisible && runCard == null,
                             // Tool chips belong to the latest reply group — ChatStore keeps the
                             // most recent run's calls until the next run starts (R1-09).
                             tools = if (live) toolCalls else emptyList(),
@@ -567,18 +594,27 @@ fun ChatScreen(
             if (sendState !is SendState.Idle) {
                 item(key = "pending-send") { PendingSendBubble(sendState, onRetry = ::retryFailedSend) }
             }
-            if (running) {
-                item(key = "thinking") {
-                    ThinkingRow(
-                        thinking = thinking,
-                        connLive = conn.live,
-                        mascotMood = when {
-                            !conn.live -> Mood.OFFLINE
-                            pendingCards.isNotEmpty() -> Mood.ALERT
-                            else -> Mood.LISTENING
-                        },
-                        mascotAnimated = liveGroupKey == null,
+            // The run card (R2-01, plan §4.2) replaces the old ThinkingRow: mascot, action
+            // phrase, progress, screenshot, Details and Stop in one component — shown from
+            // the acknowledged send until the run finishes, not keyed on `running`.
+            if (runCard != null) {
+                item(key = "run-card") {
+                    RunCardView(
+                        state = runCard,
+                        pendingDecisions = pendingCards.size,
+                        linkLive = conn.live,
                         alert = pendingCards.firstOrNull(),
+                        api = api,
+                        onStop = {
+                            scope.launch {
+                                runCatching { withContext(Dispatchers.IO) { api.request("/runs/cancel-all", "POST") } }
+                                chat.stopLocalRun()
+                                runs.onStoppedLocally(sessionId)
+                            }
+                        },
+                        // Long-press asks Buddy for a progress summary — a normal send the
+                        // host queues behind the current step (plan §4.2).
+                        onAskProgress = { sendText("Give me a progress summary", interrupt = false) },
                         onOpenAlert = onOpenApprovals,
                     )
                 }
@@ -726,8 +762,12 @@ fun ChatScreen(
                         )
                     }
                     if (running) {
+                        // R2-02 final wording (plan §4.3): while Buddy works the arrow is
+                        // Queue and this affordance is "Send now" — it interrupts the run
+                        // with the new message (the old label "Stop & redirect" read like
+                        // it only stopped). Semantics unchanged: same interrupt POST.
                         TextButton(onClick = { doSend(interrupt = true) }, enabled = composer.isNotBlank() && !sending) {
-                            Text("Stop & redirect", maxLines = 1, softWrap = false)
+                            Text("Send now", maxLines = 1, softWrap = false)
                         }
                     }
                     }
@@ -984,7 +1024,7 @@ private fun AssistantGroupRow(
     }
     // The blinking cursor (CHAT-16, WORK-05) rides on the group's still-pending tail message:
     // visible once real text streams, hidden while the row is still the waiting sentinel
-    // (the ThinkingRow mascot covers "waiting", the cursor covers "writing"). HOST-05:
+    // (the run card covers "waiting", the cursor covers "writing"). HOST-05:
     // the host's `placeholder` flag decides; the literal string stays as fallback.
     val tail = group.messages.lastOrNull()
     val streamingCursor = group.isLive && tail != null && tail.pending &&
@@ -1264,7 +1304,8 @@ private fun AlertLine(approval: ApprovalUi, onOpen: () -> Unit) {
         verticalAlignment = Alignment.Top,
     ) {
         // The one visible alert avatar animates its §5.4 double-bounce; alertLineVisible is
-        // already mutually exclusive with the running state's ThinkingRow mascot.
+        // already mutually exclusive with the run card's own alert mascot (the card shows
+        // its alert block when a decision pends mid-run).
         BuddyMascot(mood = Mood.ALERT, size = ASSISTANT_AVATAR_DP.dp, animated = true)
         Spacer(Modifier.width(AVATAR_GAP_DP.dp))
         Column {
@@ -1331,76 +1372,6 @@ private fun PendingSendBubble(state: SendState, onRetry: () -> Unit) {
                 } else {
                     Modifier
                 },
-            )
-        }
-    }
-}
-
-/**
- * The "Buddy is working" row: the 28 dp mascot in its listening (or alert) mood replaces the
- * dots (plan §4.1), with the live tool action beside it, mirroring the desktop activity
- * peek. A dead link reads honestly instead of a tool name ticking forever (WORK-08); a
- * waiting decision turns the line into Buddy asking for the owner's okay.
- */
-@Composable
-private fun ThinkingRow(
-    thinking: com.botbuddy.mobile.data.ToolActivity?,
-    connLive: Boolean,
-    mascotMood: Mood,
-    mascotAnimated: Boolean,
-    alert: ApprovalUi?,
-    onOpenAlert: () -> Unit,
-) {
-    var nowMs by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            kotlinx.coroutines.delay(1000)
-            nowMs = System.currentTimeMillis()
-        }
-    }
-    Row(
-        verticalAlignment = Alignment.Top,
-        modifier = Modifier
-            .padding(vertical = 6.dp)
-            // Status line: TalkBack hears changes without stealing focus (A11Y-02 basic).
-            .semantics { liveRegion = LiveRegionMode.Polite },
-    ) {
-        BuddyMascot(mood = mascotMood, size = ASSISTANT_AVATAR_DP.dp, animated = mascotAnimated)
-        Spacer(Modifier.width(AVATAR_GAP_DP.dp))
-        if (alert != null) {
-            // The mood in words (plan §5.4): Buddy's own line, tapping opens the decision.
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable(onClick = onOpenAlert)
-                    .padding(vertical = 2.dp)
-                    .semantics { contentDescription = "Buddy needs your okay. Open approvals" },
-            ) {
-                Text("I need your okay to continue", style = MaterialTheme.typography.titleSmall)
-                if (alert.riskSummary.isNotBlank()) {
-                    Text(
-                        alert.riskSummary,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                    )
-                }
-            }
-        } else {
-            val detail = if (!connLive) {
-                "connection lost — waiting for the laptop…"
-            } else {
-                thinking?.let { activity ->
-                    val seconds = ((nowMs - activity.since) / 1000).coerceAtLeast(0)
-                    "${activity.name} · ${seconds}s"
-                } ?: "Buddy is thinking…"
-            }
-            Text(
-                detail,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 6.dp),
             )
         }
     }
