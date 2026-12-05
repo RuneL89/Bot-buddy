@@ -2,7 +2,7 @@
     <shortcut
         android:shortcutId="new-chat"
         android:enabled="true"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@drawable/ic_short_new_chat"
         android:shortcutShortLabel="@string/shortcut_new_chat"
         android:shortcutLongLabel="@string/shortcut_new_chat">
         <intent
@@ -13,7 +13,7 @@
     <shortcut
         android:shortcutId="approvals"
         android:enabled="true"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@drawable/ic_short_approvals"
         android:shortcutShortLabel="@string/shortcut_approvals"
         android:shortcutLongLabel="@string/shortcut_approvals">
         <intent

@@ -73,6 +73,8 @@ const ALLOWED: Array<{ m: string; re: RegExp }> = [
   { m: 'GET', re: /^\/waits$/ },
   { m: 'GET', re: /^\/activity$/ },
   { m: 'GET', re: /^\/screenshots\/[\w.-]+\.(png|jpg)$/ },
+  // F-09: the deliverables card's size lookups (same root bounds as /files/read).
+  { m: 'POST', re: /^\/files\/sizes$/ },
   { m: 'GET', re: /^\/autonomy$/ },
   // HW-1/HW-4 (sprint 8, owner-review list): laptop state for Hub ▸ Laptop; the approval
   // mode setting is readable via its EXACT key only — /settings/* stays desktop-only, and

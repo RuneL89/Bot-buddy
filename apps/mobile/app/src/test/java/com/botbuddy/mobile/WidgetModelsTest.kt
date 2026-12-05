@@ -2,6 +2,7 @@ package com.botbuddy.mobile
 
 import com.botbuddy.mobile.data.buyConfirmQuestion
 import com.botbuddy.mobile.data.inferWidgetType
+import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.orderMessage
 import com.botbuddy.mobile.data.orderSteps
 import com.botbuddy.mobile.data.productUiFrom
@@ -122,5 +123,23 @@ class WidgetModelsTest {
         assertEquals(0, orderSteps(JSONObject("{}")).size)
         // An unknown state value falls back to todo rather than leaking through.
         assertEquals("todo", orderSteps(JSONObject("""{"steps":[{"label":"X","state":"weird"}]}"""))[0].state)
+    }
+
+    @Test
+    fun `save address posts the place fields`() {
+        // F-23: the places widget's Save address → POST /addresses, field names exactly
+        // as the host route reads them (label required; street/number/postalCode/city/country).
+        val body = com.botbuddy.mobile.data.addressBodyFrom(
+            label = "Home",
+            address = "12 Marina Way",
+            notes = "blue door",
+        )
+        assertEquals("Home", body.optText("label"))
+        assertEquals("12 Marina Way", body.optText("street"))
+        assertEquals("blue door", body.optText("notes"))
+        assertEquals("", body.optText("number"))
+        assertEquals("", body.optText("postalCode"))
+        assertEquals("", body.optText("city"))
+        assertEquals("", body.optText("country"))
     }
 }

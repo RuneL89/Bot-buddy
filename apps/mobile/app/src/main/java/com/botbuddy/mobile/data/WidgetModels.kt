@@ -119,6 +119,22 @@ fun orderMessage(item: ProductUi): String {
 fun buyConfirmQuestion(item: ProductUi): String =
     if (item.price.isBlank()) "Buy ${item.title}?" else "Buy ${item.title} for ${item.price}?"
 
+// ---------- F-23: the places widget's Save address ----------
+
+/**
+ * The POST /addresses body for one place card, field names read from the host route
+ * (label required; street/number/postalCode/city/country). The widget's single address
+ * string goes into `street` — the laptop's address list stores it verbatim.
+ */
+fun addressBodyFrom(label: String, address: String, notes: String): JSONObject = JSONObject()
+    .put("label", label.trim())
+    .put("street", address.trim())
+    .put("number", "")
+    .put("postalCode", "")
+    .put("city", "")
+    .put("country", "")
+    .let { body -> if (notes.isBlank()) body else body.put("notes", notes.trim()) }
+
 /** One step of an `order-status` widget. */
 data class OrderStepUi(val label: String, val state: String)
 

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import com.botbuddy.mobile.ui.theme.Danger
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -179,7 +180,7 @@ internal object CoilImageTransformer : ImageTransformer {
         )
         val state = painter.state
         val modifier = (if (state is AsyncImagePainter.State.Error) {
-            Modifier.background(androidx.compose.ui.graphics.Color(0xFFFF5F6D))
+            Modifier.background(Danger)
         } else {
             Modifier
         })
@@ -373,9 +374,7 @@ private fun BuddyMarkdownImage(model: MarkdownComponentModel) {
         model = request,
         contentDescription = alt.ifBlank { "image" },
         contentScale = ContentScale.Fit,
-        error = androidx.compose.ui.graphics.painter.ColorPainter(
-            androidx.compose.ui.graphics.Color(0xFFFF5F6D),
-        ),
+        error = ColorPainter(Danger),
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 120.dp, max = 200.dp)

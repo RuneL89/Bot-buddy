@@ -22,10 +22,14 @@ fun statusColor(status: String): Color = when (status) {
     else -> MaterialTheme.colorScheme.secondary
 }
 
+/**
+ * The status chip (F-41): the WORD is what the card says ("Starting", "Working"…), the
+ * colour still keys on the raw host status.
+ */
 @Composable
-fun StatusChip(status: String) {
+fun StatusChip(statusWord: String, status: String = statusWord) {
     Text(
-        status,
+        statusWord,
         style = MaterialTheme.typography.labelSmall,
         color = statusColor(status),
         modifier = Modifier

@@ -46,6 +46,13 @@ data class DecisionUi(
             "expired" -> "Expired"
             else -> "Cancelled"
         }
+
+    /**
+     * F-19: the row's headline — action class + verb phrase ("Sent an email"), never the
+     * raw tool identifier. Same vocabulary the notification title uses (HW-7).
+     */
+    val displayTitle: String
+        get() = decisionTitle(toolName, actionClass)
 }
 
 /** Pending approval cards. SSE keeps it live; GET /approvals fills it on entry. */
@@ -56,6 +63,14 @@ class ApprovalsStore {
     /** Decided cards, newest first (APPR-06 trail + past decisions). */
     val history = MutableStateFlow<List<DecisionUi>>(emptyList())
 
+    /**
+     * F-10: the last load's outcome for the screen's honest states — a failure message
+     * while the last /approvals fetch failed, and [loaded] only true after one succeeded
+     * (the "nothing is waiting on you" empty text may only ever show then).
+     */
+    val loadError = MutableStateFlow<String?>(null)
+    val loaded = MutableStateFlow(false)
+
     /** Pending + decided in one snapshot for the decision sheet's context line. */
     fun load(body: String) {
         val array = JSONArray(body)
@@ -65,6 +80,13 @@ class ApprovalsStore {
         // (the SSE trail only remembers what happened while this process was alive).
         val past = rows.filter { it.optString("status") != "pending" }.map { it.toDecision() }
         history.value = mergeHistory(past)
+        loaded.value = true
+        loadError.value = null
+    }
+
+    /** F-10: a failed /approvals fetch is a state — the screen renders it, never the empty text. */
+    fun onLoadFailed(message: String) {
+        loadError.value = message
     }
 
     fun onCreated(payload: JSONObject) {

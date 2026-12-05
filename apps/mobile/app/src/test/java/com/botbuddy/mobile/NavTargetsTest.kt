@@ -7,7 +7,9 @@ import org.junit.Test
 /**
  * The intent-to-target matrix (R0-03 / NAV-09): every entry point (notifications,
  * shortcuts, later botbuddy:// links) parses through NavTargets.parseNavTarget, so the
- * whole mapping is pinned here on the JVM.
+ * whole mapping is pinned here on the JVM. F-29 adds the per-decision target: an
+ * approval notification (or botbuddy://approval/<id> link) lands on `approval/<id>`
+ * and the shell opens THAT card's decision sheet.
  */
 class NavTargetsTest {
 
@@ -17,7 +19,8 @@ class NavTargetsTest {
         tab: String? = null,
         task: String? = null,
         routine: String? = null,
-    ): String? = NavTargets.parseNavTarget(action, session, tab, task, routine)
+        approval: String? = null,
+    ): String? = NavTargets.parseNavTarget(action, session, tab, task, routine, approval)
 
     @Test
     fun `plain app launch parses to nothing`() {
@@ -27,14 +30,14 @@ class NavTargetsTest {
 
     @Test
     fun `empty and null strings parse to nothing`() {
-        assertNull(parse(session = "", tab = "", task = "", routine = ""))
-        assertNull(parse(session = null, tab = null, task = null, routine = null))
+        assertNull(parse(session = "", tab = "", task = "", routine = "", approval = ""))
+        assertNull(parse(session = null, tab = null, task = null, routine = null, approval = null))
     }
 
     @Test
     fun `literal null text is treated as absent everywhere`() {
         // ENG-02 lesson: hosts have emitted the literal text "null" into fields.
-        assertNull(parse(session = "null", tab = "null", task = "null", routine = "null"))
+        assertNull(parse(session = "null", tab = "null", task = "null", routine = "null", approval = "null"))
         assertEquals("approvals", parse(session = "null", tab = "approvals"))
     }
 
@@ -55,7 +58,21 @@ class NavTargetsTest {
     }
 
     @Test
-    fun `approval and shortcut tabs parse as bare tab names`() {
+    fun `approval notification opens that decision not just the tab`() {
+        // F-29: the approval id rides its own extra and parses to approval/<id>.
+        assertEquals("approval:apr_1", parse(approval = "apr_1", tab = "approvals"))
+    }
+
+    @Test
+    fun `botbuddy approval deep link parses to the same target`() {
+        assertEquals("approval:apr_9", NavTargets.parseDeepLink("botbuddy://approval/apr_9"))
+        assertNull(NavTargets.parseDeepLink("botbuddy://task/t_1"))
+        assertNull(NavTargets.parseDeepLink(null))
+        assertNull(NavTargets.parseDeepLink("https://example.com/approval/x"))
+    }
+
+    @Test
+    fun `bare tabs still parse as themselves`() {
         assertEquals("approvals", parse(tab = "approvals"))
         assertEquals("activity", parse(tab = "activity"))
         assertEquals("chat", parse(tab = "chat"))
@@ -66,8 +83,9 @@ class NavTargetsTest {
     @Test
     fun `most specific item outranks the tab extra`() {
         // A sender that carries both a conversation and a tab lands on the conversation;
-        // the same for tasks and routines. (documented priority in NavTargets)
-        assertEquals("session:s-1", parse(session = "s-1", task = "t-1", routine = "r-1", tab = "approvals"))
+        // the same for decisions, tasks and routines. (documented priority in NavTargets)
+        assertEquals("session:s-1", parse(session = "s-1", task = "t-1", routine = "r-1", approval = "a-1", tab = "approvals"))
+        assertEquals("approval:a-1", parse(task = "t-1", routine = "r-1", approval = "a-1", tab = "approvals"))
         assertEquals("task:t-1", parse(task = "t-1", routine = "r-1", tab = "approvals"))
         assertEquals("routine:r-1", parse(routine = "r-1", tab = "approvals"))
     }

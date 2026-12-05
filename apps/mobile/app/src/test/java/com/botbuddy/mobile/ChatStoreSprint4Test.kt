@@ -128,6 +128,30 @@ class ChatStoreSprint4Test {
     }
 
     @Test
+    fun `run finished closes open calls`() {
+        // F-32: a run that ends with a call the host never answered must not leave the chip
+        // line spinning under the finished reply group — run end closes whatever is open.
+        val store = storeWithSession()
+        store.onToolEvent(use("t1", "mcp__botbuddy-browser__open"))
+        store.onToolEvent(use("t2", "mcp__botbuddy-browser__read_page"))
+        store.onToolEvent(result("t1"))
+        store.onRunFinished(JSONObject().put("sessionId", "s1").put("status", "completed"))
+        val calls = store.toolCalls.value
+        assertTrue(calls.none { it.isOpen })
+        assertEquals("the line itself survives run end (R1-09)", 2, calls.size)
+    }
+
+    @Test
+    fun `message reload closes open calls`() {
+        // F-32: the laptop's transcript is the word — a chip left open by a missed
+        // tool.result closes when the reload lands.
+        val store = storeWithSession()
+        store.onToolEvent(use("t1", "read_page"))
+        store.loadMessages("s1", """[{"id":"m1","role":"assistant","content":"done","pending":false}]""")
+        assertTrue(store.toolCalls.value.none { it.isOpen })
+    }
+
+    @Test
     fun `unmatched result leaves calls untouched`() {
         val store = storeWithSession()
         store.onToolEvent(use("t1", "read_page"))

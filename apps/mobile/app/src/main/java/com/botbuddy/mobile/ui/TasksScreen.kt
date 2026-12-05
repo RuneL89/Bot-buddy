@@ -3,10 +3,10 @@ package com.botbuddy.mobile.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,8 +56,10 @@ import com.botbuddy.mobile.data.filterByKind
 import com.botbuddy.mobile.data.formatToolDuration
 import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.segmentCounts
+import com.botbuddy.mobile.data.taskIsStalled
 import com.botbuddy.mobile.data.taskSegment
 import com.botbuddy.mobile.data.taskKind
+import com.botbuddy.mobile.data.taskStatusWord
 import com.botbuddy.mobile.data.tasksInSegment
 import com.botbuddy.mobile.data.timelineMark
 import com.botbuddy.mobile.ui.theme.success
@@ -79,6 +82,7 @@ import java.time.format.DateTimeFormatter
  * poll keeps ordering and counts true. Sprint-2 error honesty (TASK-06) and the R0-03
  * deep-link focus carry over unchanged.
  */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun TasksScreen(
     api: ApiClient,
@@ -95,22 +99,28 @@ fun TasksScreen(
     val activity by tasksStore.activity.collectAsState()
     val handbacks by tasksStore.handbacks.collectAsState()
 
-    var openTaskId by remember { mutableStateOf<String?>(null) }
+    var openTaskId by rememberSaveable { mutableStateOf("") }
     // TASK-06: the fetch failure is a state, not a swallowed exception — an unreachable
     // laptop must never read as "No tasks yet."
     var loadError by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var retryTrigger by remember { mutableIntStateOf(0) }
-    var segment by remember { mutableStateOf(TaskSegment.ACTIVE) }
-    var kindFilter by remember { mutableStateOf<TaskKind?>(null) }
+    // F-31: the segment, the source filter and the open card survive a tab switch (and
+    // process restore) — "" is the null filter, "" is no open card.
+    var segment by rememberSaveable { mutableStateOf(TaskSegment.ACTIVE.name) }
+    var kindFilter by rememberSaveable { mutableStateOf("") }
+    // F-11: pull-to-refresh indicator state.
+    var pullRefreshing by remember { mutableStateOf(false) }
     // Elapsed durations are presentation: a 30 s tick re-derives them without polling.
     var tickMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
     val counts = remember(tasks) { segmentCounts(tasks) }
-    val visible = remember(tasks, segment, kindFilter) {
-        filterByKind(tasksInSegment(tasks, segment), kindFilter)
+    val segmentValue = remember(segment) { TaskSegment.valueOf(segment) }
+    val kindFilterValue = remember(kindFilter) { kindFilter.takeIf { it.isNotEmpty() }?.let { TaskKind.valueOf(it) } }
+    val visible = remember(tasks, segmentValue, kindFilterValue) {
+        filterByKind(tasksInSegment(tasks, segmentValue), kindFilterValue)
     }
 
     /** Timelines for the live tasks plus the open one; the feed is shared across cards. */
@@ -153,7 +163,7 @@ fun TasksScreen(
         while (isActive && linkLive) {
             delay(5_000)
             val anythingLive = tasksStore.tasks.value.any { taskSegment(it) != TaskSegment.DONE }
-            if (anythingLive || openTaskId != null) refresh()
+            if (anythingLive || openTaskId.isNotEmpty()) refresh()
         }
     }
 
@@ -171,8 +181,8 @@ fun TasksScreen(
         if (focusId == null) return@LaunchedEffect
         val focusedTask = tasks.firstOrNull { it.id == focusId } ?: return@LaunchedEffect
         if (visible.none { it.id == focusId }) {
-            segment = taskSegment(focusedTask)
-            if (kindFilter != null && taskKind(focusedTask) != kindFilter) kindFilter = null
+            segment = taskSegment(focusedTask).name
+            if (kindFilterValue != null && taskKind(focusedTask) != kindFilterValue) kindFilter = ""
         }
         val index = visible.indexOfFirst { it.id == focusId }
         if (index >= 0) listState.animateScrollToItem(index)
@@ -228,25 +238,23 @@ fun TasksScreen(
         // Shared shell header (sprint 8): Tasks is a bottom tab; the pill waits above it.
         ShellTopBar(title = "Tasks", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions)
 
-        // Segments with counts (TASK-02) — the chips ARE the counts' home.
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
-            SegmentChip("Active", counts.active, segment == TaskSegment.ACTIVE) { segment = TaskSegment.ACTIVE }
-            SegmentChip("Waiting", counts.waiting, segment == TaskSegment.WAITING) { segment = TaskSegment.WAITING }
-            SegmentChip("Done", counts.done, segment == TaskSegment.DONE) { segment = TaskSegment.DONE }
+        // Segments with counts (TASK-02) — the chips ARE the counts' home. F-17: a FlowRow
+        // so the largest font wraps to a second line instead of crushing or hiding chips.
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+            SegmentChip("Active", counts.active, segmentValue == TaskSegment.ACTIVE) { segment = TaskSegment.ACTIVE.name }
+            SegmentChip("Waiting", counts.waiting, segmentValue == TaskSegment.WAITING) { segment = TaskSegment.WAITING.name }
+            SegmentChip("Done", counts.done, segmentValue == TaskSegment.DONE) { segment = TaskSegment.DONE.name }
         }
         // Source filters: All · Chats · Routines · Coding (kind derived from the host's own
-        // origin/title stamps — there is no kind column). Scrolls sideways so the fourth
-        // chip never hides behind the scrollbar (sprint-9 verifier ISSUE-2).
-        Row(
+        // origin/title stamps — there is no kind column). F-17: wraps the same way.
+        FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .padding(top = 4.dp)
-                .horizontalScroll(rememberScrollState()),
+            modifier = Modifier.padding(top = 4.dp),
         ) {
-            SegmentChip("All", counts.total, kindFilter == null) { kindFilter = null }
-            SegmentChip("Chats", counts.total - countKind(tasks, TaskKind.ROUTINE) - countKind(tasks, TaskKind.CODING), kindFilter == TaskKind.CHAT) { kindFilter = TaskKind.CHAT }
-            SegmentChip("Routines", countKind(tasks, TaskKind.ROUTINE), kindFilter == TaskKind.ROUTINE) { kindFilter = TaskKind.ROUTINE }
-            SegmentChip("Coding", countKind(tasks, TaskKind.CODING), kindFilter == TaskKind.CODING) { kindFilter = TaskKind.CODING }
+            SegmentChip("All", counts.total, kindFilterValue == null) { kindFilter = "" }
+            SegmentChip("Chats", counts.total - countKind(tasks, TaskKind.ROUTINE) - countKind(tasks, TaskKind.CODING), kindFilterValue == TaskKind.CHAT) { kindFilter = TaskKind.CHAT.name }
+            SegmentChip("Routines", countKind(tasks, TaskKind.ROUTINE), kindFilterValue == TaskKind.ROUTINE) { kindFilter = TaskKind.ROUTINE.name }
+            SegmentChip("Coding", countKind(tasks, TaskKind.CODING), kindFilterValue == TaskKind.CODING) { kindFilter = TaskKind.CODING.name }
         }
 
         when {
@@ -265,7 +273,7 @@ fun TasksScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             visible.isEmpty() -> Text(
-                when (segment) {
+                when (segmentValue) {
                     TaskSegment.ACTIVE -> "No active tasks right now."
                     TaskSegment.WAITING -> "Nothing is waiting on you."
                     TaskSegment.DONE -> "No finished tasks here yet."
@@ -280,26 +288,39 @@ fun TasksScreen(
             )
         }
         Spacer(Modifier.height(10.dp))
-        LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
-            items(visible, key = { it.id }) { task ->
-                TaskCard(
-                    task = task,
-                    tickMs = tickMs,
-                    focused = focusId != null && task.id == focusId,
-                    expanded = openTaskId == task.id,
-                    timeline = timelines[task.id],
-                    activity = activity,
-                    handbackAtMs = handbacks[task.id],
-                    rows = { tasksStore.rowsFor(task.id) },
-                    onToggle = {
-                        val wasOpen = openTaskId == task.id
-                        openTaskId = if (wasOpen) null else task.id
-                        if (!wasOpen) scope.launch { fetchTimelines() }
-                    },
-                    onStop = { stopTask(task) },
-                    onTakeControl = { takeControl(task) },
-                    onResume = { waitId -> call("/waits/$waitId/fire") },
-                )
+        // F-11: a pull reloads the tasks and their feeds.
+        androidx.compose.material3.pulltorefresh.PullToRefreshBox(
+            isRefreshing = pullRefreshing,
+            onRefresh = {
+                scope.launch {
+                    pullRefreshing = true
+                    refresh()
+                    pullRefreshing = false
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
+                items(visible, key = { it.id }) { task ->
+                    TaskCard(
+                        task = task,
+                        tickMs = tickMs,
+                        focused = focusId != null && task.id == focusId,
+                        expanded = openTaskId == task.id,
+                        timeline = timelines[task.id],
+                        activity = activity,
+                        handbackAtMs = handbacks[task.id],
+                        rows = { tasksStore.rowsFor(task.id) },
+                        onToggle = {
+                            val wasOpen = openTaskId == task.id
+                            openTaskId = if (wasOpen) "" else task.id
+                            if (!wasOpen) scope.launch { fetchTimelines() }
+                        },
+                        onStop = { stopTask(task) },
+                        onTakeControl = { takeControl(task) },
+                        onResume = { waitId -> call("/waits/$waitId/fire") },
+                    )
+                }
             }
         }
     }
@@ -356,6 +377,13 @@ private fun TaskCard(
 ) {
     val active = taskSegment(task) == TaskSegment.ACTIVE
     val wait = pendingOwnerWait(timeline)
+    // Derived rows, recomputed when any source moves (timeline fetch, feed poll,
+    // hand-back) — the poll touches one shared array, not N cards.
+    val allRows = remember(expanded, timeline, activity, handbackAtMs) { rows() }
+    val stepCount = allRows.count { it.kind == TimelineRowKind.STEP }
+    // F-41: a task with no steps that has sat past the stall window is STALLED — no
+    // ticking timer, no Stop, no Take control; the chip says what actually happened.
+    val stalled = taskIsStalled(task, hasSteps = stepCount > 0, nowMs = tickMs)
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(
@@ -367,12 +395,24 @@ private fun TaskCard(
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusChip(task.status)
+                // F-41: the chip speaks a word ("Starting", "Working"), never the raw token.
+                // The colour still keys on the raw status (Shared.statusColor).
+                StatusChip(statusWord = taskStatusWord(task.status), status = task.status)
                 Spacer(Modifier.width(8.dp))
-                Text(task.title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                // F-17: the title has a line budget inside the weighted column, so the
+                // largest font wraps within its share instead of pushing everything out.
+                Text(
+                    task.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
                 // Right edge: how long it ran (or has been running) — the number one says.
+                // A stalled task gets NO ticking timer (that clock was a lie).
                 val durationText = when {
                     task.startedAtMs <= 0L -> ""
+                    stalled -> ""
                     active -> formatToolDuration((tickMs - task.startedAtMs).coerceAtLeast(0L))
                     else -> formatToolDuration((task.finishedAtMs - task.startedAtMs).coerceAtLeast(0L))
                 }
@@ -391,12 +431,10 @@ private fun TaskCard(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            // Derived rows, recomputed when any source moves (timeline fetch, feed poll,
-            // hand-back) — the poll touches one shared array, not N cards.
-            val allRows = remember(expanded, timeline, activity, handbackAtMs) { rows() }
             if (expanded) {
                 Spacer(Modifier.height(8.dp))
-                if (task.goal.isNotEmpty()) {
+                // F-41: the goal is omitted when it only repeats the title.
+                if (task.goal.isNotEmpty() && task.goal.trim() != task.title.trim()) {
                     Text(task.goal, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(8.dp))
                 }
@@ -414,26 +452,25 @@ private fun TaskCard(
             } else {
                 // Collapsed: last step + count (plan §4.7). Only when a timeline is known —
                 // an empty line would read as "no work", which we cannot claim yet.
-                val steps = allRows.filter { it.kind == TimelineRowKind.STEP }
-                if (steps.isNotEmpty()) {
+                if (stepCount > 0) {
                     Spacer(Modifier.height(6.dp))
-                    val last = steps.last()
+                    val last = allRows.last { it.kind == TimelineRowKind.STEP }
                     Text(
-                        "${steps.size} ${if (steps.size == 1) "step" else "steps"} · ${timelineMark(last)} ${last.title}",
+                        "$stepCount ${if (stepCount == 1) "step" else "steps"} · ${timelineMark(last)} ${last.title}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                     )
                 }
             }
-            // Actions: Stop lives on every active card (TASK-04, 48 dp like the run card);
-            // Take control opens the Remote round trip (TASK-03) — on waiting cards it
-            // rides the pending owner wait next to Resume (plan §4.7), and on merely
-            // active cards it stands alone (the owner may step in mid-run).
-            if (active || wait != null) {
+            // Actions: Stop lives on every live card (TASK-04) and Take control opens the
+            // Remote round trip (TASK-03) — F-41: two EQUAL outlined buttons (no filled
+            // primary that read as the recommended action), and neither appears on a
+            // stalled card (there is nothing to stop and nothing to take over).
+            if ((active || wait != null) && !stalled) {
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Button(onClick = onTakeControl, modifier = Modifier.heightIn(min = 48.dp)) {
+                    OutlinedButton(onClick = onTakeControl, modifier = Modifier.heightIn(min = 48.dp)) {
                         Text("Take control")
                     }
                     if (wait != null) {
@@ -445,26 +482,22 @@ private fun TaskCard(
                     Spacer(Modifier.weight(1f))
                     if (active) {
                         val view = LocalView.current
-                        androidx.compose.foundation.layout.Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable {
-                                    view.hapticStopFirm()
-                                    onStop()
-                                }
-                                .semantics { contentDescription = "Stop the run" },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            androidx.compose.foundation.layout.Box(
-                                modifier = Modifier
-                                    .size(14.dp)
-                                    .clip(RoundedCornerShape(3.dp))
-                                    .background(MaterialTheme.colorScheme.error),
-                            )
-                        }
+                        OutlinedButton(
+                            onClick = {
+                                view.hapticStopFirm()
+                                onStop()
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) { Text("Stop", color = MaterialTheme.colorScheme.error) }
                     }
                 }
+            } else if (stalled) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "No steps were recorded — Buddy never got going. Open the chat to nudge it.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

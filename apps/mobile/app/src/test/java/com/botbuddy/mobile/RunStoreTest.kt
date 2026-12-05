@@ -12,6 +12,7 @@ import com.botbuddy.mobile.data.displayStatus
 import com.botbuddy.mobile.data.isFinished
 import com.botbuddy.mobile.data.newestScreenshotFile
 import com.botbuddy.mobile.data.progressLine
+import com.botbuddy.mobile.data.screenshotForRun
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -138,6 +139,46 @@ class RunStoreTest {
         assertNotNull(card)
         assertEquals("s9", card!!.sessionId)
         assertNull(store.cardFor(""))
+    }
+
+    // ---------- orphan acknowledged state (F-01): run state must be honest ----------
+
+    @Test
+    fun `run started before the POST answer leaves nothing under the empty session`() {
+        val store = steppedStore(1)
+        store.onSendRequested("") // the send went out; the host has not answered yet
+        store.onRunStarted(runStarted(session = "s9")) // SSE run.started BEAT the POST result
+        // The run's own card lives under s9; the empty-id entry must be GONE — a phantom
+        // acknowledged card there kept the New-chat screen showing a run that was never
+        // its own and the notification line reporting work forever.
+        assertFalse(store.states.value.containsKey(""))
+        assertNotNull("the real run card stays", store.cardFor("s9"))
+        assertNull(store.cardFor(""))
+    }
+
+    @Test
+    fun `adoption never replaces a running card`() {
+        val store = steppedStore(1)
+        store.currentSessionId.value = "s9"
+        store.onRunStarted(runStarted(session = "s9")) // run.started first (store not switched)
+        store.onSendRequested("") // then the send's acknowledged card, keyed by the empty id
+        store.adoptSession("", "s9") // the POST answer arrives last
+        assertEquals("the live run card survives adoption", RunCardStatus.RUNNING, store.cardFor("s9")!!.status)
+        assertNull("the stale acknowledged copy is dropped, not moved over the run", store.states.value[""])
+    }
+
+    @Test
+    fun `an acknowledged card without a run id times out`() {
+        val store = RunStore()
+        var clock = 1_000_000L
+        store.now = { clock }
+        store.onSendRequested("s1")
+        assertNotNull(store.cardFor("s1"))
+        clock += com.botbuddy.mobile.data.ACKNOWLEDGED_TIMEOUT_MS + 1
+        // Past the window nothing can still be legitimately waiting for run.started — the
+        // card finishes with a neutral status so no state can spin (or report work) forever.
+        assertNull(store.cardFor("s1"))
+        assertEquals(RunCardStatus.COMPLETED, store.states.value["s1"]!!.status)
     }
 
     // ---------- waiting / connection states (display-time derivation) ----------
@@ -268,9 +309,13 @@ class RunStoreTest {
     }
 
     @Test
-    fun `acknowledged cards show the plain phrase without reassurance math`() {
+    fun `acknowledged cards get the same reassurance while the send sits unanswered`() {
+        // F-02: the acknowledged gap is a wait like any other — the plain phrase early,
+        // "Still getting started" after 10 s of silence, "taking longer" after 60 s.
         val state = RunState("s1", RunCardStatus.ACKNOWLEDGED, startedAtMs = 0L, currentAction = ACTION_GETTING_STARTED)
-        assertEquals(ACTION_GETTING_STARTED, cardLine(state, nowMs = 120_000))
+        assertEquals(ACTION_GETTING_STARTED, cardLine(state, nowMs = 9_999))
+        assertEquals("Still getting started — 17 s", cardLine(state, nowMs = 17_000))
+        assertEquals("This is taking longer than usual ▸", cardLine(state, nowMs = 120_000))
     }
 
     @Test
@@ -356,5 +401,20 @@ class RunStoreTest {
         assertEquals("shot-2.png", newestScreenshotFile(body))
         assertEquals("", newestScreenshotFile("[]"))
         assertEquals("", newestScreenshotFile("garbage"))
+    }
+
+    @Test
+    fun `the run card shows only its own run's screenshot`() {
+        // F-44: screenshot rows are run-tagged; the card filters on ITS run id — another
+        // run's screenshot never appears, and an acknowledged card (blank id) shows none.
+        val body = JSONArray()
+            .put(JSONObject().put("kind", "screenshot").put("file", "mine.png").put("runId", "run_me"))
+            .put(JSONObject().put("kind", "screenshot").put("file", "theirs.png").put("runId", "run_other"))
+            .toString()
+        assertEquals("mine.png", screenshotForRun(body, "run_me"))
+        assertEquals("theirs.png", screenshotForRun(body, "run_other"))
+        assertEquals("", screenshotForRun(body, "run_unknown"))
+        assertEquals("", screenshotForRun(body, ""))
+        assertEquals("", screenshotForRun("garbage", "run_me"))
     }
 }

@@ -31,6 +31,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -53,18 +55,22 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -89,6 +95,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
+import com.botbuddy.mobile.data.AttachmentState
 import com.botbuddy.mobile.data.mentionedPaths
 import com.botbuddy.mobile.data.ApprovalUi
 import com.botbuddy.mobile.data.ApprovalsStore
@@ -106,9 +113,14 @@ import com.botbuddy.mobile.data.SendState
 import com.botbuddy.mobile.data.SessionUi
 import com.botbuddy.mobile.data.ToolCallUi
 import com.botbuddy.mobile.data.TranscriptItem
+import com.botbuddy.mobile.data.attachmentLimitReason
 import com.botbuddy.mobile.data.buildTranscript
+import com.botbuddy.mobile.data.chipLineLabel
+import com.botbuddy.mobile.data.duplicateTitles
 import com.botbuddy.mobile.data.filterModelOptions
 import com.botbuddy.mobile.data.filterSessions
+import com.botbuddy.mobile.data.firstChatLine
+import com.botbuddy.mobile.data.formatFileSize
 import com.botbuddy.mobile.data.formatToolDuration
 import com.botbuddy.mobile.data.groupModelOptions
 import com.botbuddy.mobile.data.groupSessionsByDate
@@ -119,8 +131,10 @@ import com.botbuddy.mobile.data.mascotMoodFor
 import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.parseModelOptions
 import com.botbuddy.mobile.data.resolveActiveBotId
+import com.botbuddy.mobile.data.sentTimeHeader
 import com.botbuddy.mobile.data.sessionRelativeTime
 import com.botbuddy.mobile.ui.theme.CoralDeep
+import com.botbuddy.mobile.ui.theme.Danger
 import com.botbuddy.mobile.ui.theme.success
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -234,7 +248,8 @@ fun ChatScreen(
     val sending = sendState is SendState.InFlight
     // R3-08 (HOST-02/COMP-07, D-08): the permission chip's state — a real elevation flag
     // sent as `elevated: true` on the NEXT POST /chat only, never a persisted checkbox.
-    var elevated by remember { mutableStateOf(false) }
+    // F-31: the choice survives a tab switch (the screen is inside the SaveableStateProvider).
+    var elevated by rememberSaveable { mutableStateOf(false) }
     var permissionOpen by remember { mutableStateOf(false) }
     // R3-07 bot switcher: every bot the laptop lists; the choice lives in ConnectionStore.
     var bots by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
@@ -318,7 +333,26 @@ fun ChatScreen(
     // they scroll up to read; resume when they return. Evaluated when a scroll settles, so a
     // delta that arrives mid-drag never flips it. The initial value is skipped: before the first
     // scroll it only reflects wherever the list happened to start.
-    var follow by remember { mutableStateOf(true) }
+    // F-31: `follow` AND the reading position survive a tab switch — rememberSaveable
+    // inside the shell's SaveableStateProvider restores both when the owner comes back.
+    var follow by rememberSaveable { mutableStateOf(true) }
+    val restoredFirstVisible = rememberSaveable { mutableIntStateOf(-1) }
+    LaunchedEffect(sessionId) {
+        // Coming back to a transcript the owner was reading: land on the same first
+        // visible item (sprint-1 "exact pixel" bar), then retire the saved position.
+        val saved = restoredFirstVisible.intValue
+        if (saved >= 0 && listState.layoutInfo.totalItemsCount > saved) {
+            listState.scrollToItem(saved)
+            restoredFirstVisible.intValue = -1
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(listState) {
+        onDispose {
+            val info = listState.layoutInfo
+            val first = info.visibleItemsInfo.firstOrNull()
+            if (first != null) restoredFirstVisible.intValue = first.index
+        }
+    }
     LaunchedEffect(listState) {
         snapshotFlow { listState.isScrollInProgress }
             .distinctUntilChanged()
@@ -364,19 +398,40 @@ fun ChatScreen(
             }
         }.getOrNull() ?: "file-${System.currentTimeMillis()}.bin"
 
+    /** The picked file's size from the provider (OpenableColumns.SIZE); 0 when unknown. */
+    fun fileSize(uri: Uri): Long = runCatching {
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val index = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
+            if (cursor.moveToFirst() && index >= 0 && !cursor.isNull(index)) cursor.getLong(index) else 0L
+        } ?: 0L
+    }.getOrDefault(0L)
+
+    /**
+     * F-24: pick → chip (UPLOADING) → stream to the laptop → READY (or FAILED). The plan's
+     * limits (8 files / 25 MB) are checked BEFORE any bytes move — over the limit is a
+     * toast, never a request.
+     */
     fun uploadAttachment(uri: Uri, fallbackName: String) {
-        uploading = true
         scope.launch {
+            var key = ""
             try {
-                // The content resolver is disk I/O — keep it off the main thread.
                 val name = withContext(Dispatchers.IO) { displayName(uri) }.ifBlank { fallbackName }
-                val bytes = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }
-                if (bytes == null) throw IllegalStateException("could not read the picked file")
-                val result = withContext(Dispatchers.IO) { api.upload(name, bytes) }
-                chat.attachments.value = attachments + listOf(result.optText("uploadId") to name)
-                onToast("Attached ${name}")
+                val size = withContext(Dispatchers.IO) { fileSize(uri) }
+                val over = attachmentLimitReason(chat.attachments.value.size, size)
+                if (over != null) {
+                    onToast(over)
+                    return@launch
+                }
+                key = chat.addUploadingAttachment(name, size, uri.toString())
+                uploading = true
+                val result = withContext(Dispatchers.IO) {
+                    api.uploadStreaming(name, size) { context.contentResolver.openInputStream(uri) }
+                }
+                chat.markAttachmentReady(key, result.optText("uploadId"))
+                onToast("Attached $name")
             } catch (throwable: Exception) {
                 onToast(throwable.message ?: "upload failed")
+                if (key.isNotEmpty()) chat.markAttachmentFailed(key)
             } finally {
                 uploading = false
             }
@@ -452,8 +507,18 @@ fun ChatScreen(
     // (the item after the last message), otherwise the last message. The second scroll pins
     // the end of that item to the bottom of the viewport, so a streaming reply shows its
     // newest line instead of freezing on its first screen.
-    LaunchedEffect(transcript.size, messages.lastOrNull()?.content?.length, sendState, runCard, follow) {
+    // F-07: the viewport end is part of the key — when the run ends the composer shrinks
+    // back to one line, the list grows, and WITHOUT this key nothing re-followed (the
+    // "✓ Done" row ended up just below the fold).
+    val viewportEnd by remember { derivedStateOf { listState.layoutInfo.viewportEndOffset } }
+    LaunchedEffect(transcript.size, messages.lastOrNull()?.content?.length, sendState, runCard, follow, viewportEnd, showWelcome) {
         if (!follow || listState.isScrollInProgress) return@LaunchedEffect
+        // F-27: the welcome opens at its TOP — the mascot and greeting are the point of
+        // the screen, and pinning an empty list's end scrolled them off the first frame.
+        if (showWelcome) {
+            listState.scrollToItem(0)
+            return@LaunchedEffect
+        }
         val pendingVisible = sendState !is SendState.Idle
         val trailing = (if (pendingVisible) 1 else 0) +
             // The run card counts, not `running`: it is also up in the acknowledged gap
@@ -473,12 +538,30 @@ fun ChatScreen(
         if (last != null && last.index == lastIndex) listState.scrollBy(last.size.toFloat())
     }
 
+    // F-07: the frame the run card turns null the list is still settling (the card's item
+    // is leaving, the composer shrinks on the next layout pass) — re-pin the end once the
+    // frames land, so the "✓ Done" row is visible without a manual scroll.
+    LaunchedEffect(runCard, follow, showWelcome) {
+        if (runCard == null && follow && transcript.isNotEmpty() && !showWelcome) {
+            withFrameNanos { }
+            withFrameNanos { }
+            if (!listState.isScrollInProgress) {
+                val total = listState.layoutInfo.totalItemsCount
+                if (total > 0) listState.scrollToItem(total - 1)
+            }
+        }
+    }
+
     // One POST for send and retry alike; the send machine holds the state either way.
-    fun postMessage(text: String, interrupt: Boolean) {
+    // F-01: `sendSession` is the session id captured AT SEND TIME — the instant card is
+    // keyed by it, and it stays the card's key for the whole POST. Reading the live
+    // `sessionId` after the await races `run.started` (which switches the open session the
+    // moment it arrives) and left orphan acknowledged cards behind a new chat.
+    fun postMessage(text: String, interrupt: Boolean, sendSession: String) {
         scope.launch {
             try {
                 val body = JSONObject().put("text", text)
-                if (sessionId.isNotEmpty()) body.put("sessionId", sessionId)
+                if (sendSession.isNotEmpty()) body.put("sessionId", sendSession)
                 if (modelRef.isNotEmpty()) body.put("model", modelRef)
                 if (interrupt) body.put("interrupt", true)
                 // HW-6: "Full access for this task" applies to THIS message's run only —
@@ -489,10 +572,12 @@ fun ChatScreen(
                 if (wasElevated) body.put("elevated", true)
                 if (attachments.isNotEmpty()) {
                     val array = JSONArray()
-                    attachments.forEach { (uploadId, name) ->
-                        array.put(JSONObject().put("uploadId", uploadId).put("name", name))
+                    // F-24: only READY uploads ride the send — a still-uploading or failed
+                    // chip is not on the laptop yet and must not block the message.
+                    attachments.filter { it.state == AttachmentState.READY }.forEach { attachment ->
+                        array.put(JSONObject().put("uploadId", attachment.uploadId).put("name", attachment.name))
                     }
-                    body.put("attachments", array)
+                    if (array.length() > 0) body.put("attachments", array)
                 }
                 val result = withContext(Dispatchers.IO) { JSONObject(api.request("/chat", "POST", body)) }
                 val queued = result.optBoolean("queued")
@@ -500,7 +585,7 @@ fun ChatScreen(
                 if (queued) {
                     // The host parked the message behind the active run — no run starts
                     // here, so the card's acknowledged placeholder must not linger.
-                    runs.onSendAbandoned(sessionId)
+                    runs.onSendAbandoned(sendSession)
                     if (wasElevated) {
                         // Honesty over silence: the chip's grant never reached a run.
                         onToast("Queued — full access wasn't applied; no run started")
@@ -510,11 +595,12 @@ fun ChatScreen(
                     elevated = false
                 } else {
                     elevated = false
-                    val previousSession = sessionId
-                    chat.selectSession(result.optText("sessionId").ifEmpty { sessionId })
-                    // The card's acknowledged state was keyed by the pre-send session; a
-                    // brand-new chat now has its real id, so the card moves with it.
-                    runs.adoptSession(previousSession, chat.sessionId.value)
+                    val newSession = result.optText("sessionId").ifEmpty { sendSession }
+                    chat.selectSession(newSession)
+                    // The card's acknowledged state was keyed by the session at send time; a
+                    // brand-new chat now has its real id, so the card moves with it. The
+                    // store itself refuses to overwrite a card `run.started` already claimed.
+                    runs.adoptSession(sendSession, chat.sessionId.value)
                     // Confirm immediately (don't wait for the run to end): the fresh
                     // /messages copy carries the user row and retires the pending bubble.
                     val sid = chat.sessionId.value
@@ -527,7 +613,7 @@ fun ChatScreen(
             } catch (throwable: Exception) {
                 // The text stays on screen as "Not sent · Tap to retry" — never auto-retry.
                 // No run will start either, so the acknowledged card goes with the failure.
-                runs.onSendAbandoned(sessionId)
+                runs.onSendAbandoned(sendSession)
                 chat.onSendFailed(throwable.message ?: "send failed")
             }
         }
@@ -586,9 +672,12 @@ fun ChatScreen(
         // R2-01: the run card appears on the same instant — before run.started arrives
         // (acceptance check 1). The store skips this itself when a run is already active
         // (a send while Buddy works is queued, never a new acknowledged card).
-        runs.onSendRequested(sessionId)
+        // F-01: capture the session id NOW — this is the key the instant card lives under
+        // for the whole POST, even if run.started switches the open chat mid-flight.
+        val sendSession = sessionId
+        runs.onSendRequested(sendSession)
         follow = true
-        postMessage(trimmed, interrupt)
+        postMessage(trimmed, interrupt, sendSession)
     }
 
     fun doSend(interrupt: Boolean) {
@@ -601,7 +690,8 @@ fun ChatScreen(
     fun retryFailedSend() {
         val text = chat.retrySend() ?: return
         follow = true
-        postMessage(text, interrupt = false)
+        // A retry rides the CURRENT session (the failed send's chat is the open one).
+        postMessage(text, interrupt = false, sendSession = chat.sessionId.value)
     }
 
     /**
@@ -650,39 +740,38 @@ fun ChatScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         // Session bar — the chevron keeps the title from reading like a user message (SESS-05).
         // One row with the plan's pill slot: Needs-you pill (R2-04) + the ⋮ overflow
-        // (R2-05 "Pause everything", the phone's kill-switch equivalent). Sprint 8 (R3-01,
-        // plan §5.4) adds Buddy in the 20 dp top-bar slot — a still frame wearing the
-        // chat's live mood; the one ANIMATED mascot stays the group avatar / run card.
+        // (R2-05 "Pause all Buddy's work", the phone's kill-switch equivalent). Sprint 8
+        // (R3-01, plan §5.4) adds Buddy in the 20 dp top-bar slot — a still frame wearing
+        // the chat's live mood; the one ANIMATED mascot stays the group avatar / run card.
+        // F-04: the title gets weight(1f) + one line with an ellipsis so a long name can
+        // never extend under the ⋮ button, and the ⋮ is a full 48 dp IconButton — a 40-
+        // character title used to bury the overflow so its taps opened the chat drawer.
+        // F-05: the session bar has NO Stop any more — the run card owns Stop (one visible
+        // control, one meaning); the ⋮ entry keeps the global pause meaning.
         val view = LocalView.current
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             BuddyMascot(mood = liveMood, size = 20.dp, animated = false)
             Spacer(Modifier.width(8.dp))
-            TextButton(onClick = { sessionsOpen = true }) {
+            TextButton(onClick = { sessionsOpen = true }, modifier = Modifier.weight(1f)) {
                 Text(
                     (sessions.firstOrNull { it.id == sessionId }?.title?.ifBlank { "This chat" } ?: "New chat") + " ⌄",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 )
             }
-            Spacer(Modifier.weight(1f))
             NeedsYouPill(pendingCards, onOpen = { decisionsOpen = true })
-            if (running) {
-                OutlinedButton(onClick = {
-                    view.hapticStopFirm()
-                    scope.launch {
-                        runCatching { withContext(Dispatchers.IO) { api.request("/runs/cancel-all", "POST") } }
-                        chat.stopLocalRun()
-                        runs.onStoppedLocally(sessionId)
-                    }
-                }) { Text("Stop", color = MaterialTheme.colorScheme.error) }
-            }
+            // F-30: unfinished runs in ANY chat — the pill's tap lands on Tasks.
+            val (runningCount, onOpenTasks) = LocalRunningRuns.current
+            RunningPill(runningCount, onOpenTasks)
             Box {
-                TextButton(
+                IconButton(
                     onClick = { pauseMenuOpen = true },
-                    modifier = Modifier.semantics { contentDescription = "More options" },
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = "More options" },
                 ) { Text("⋮") }
                 DropdownMenu(expanded = pauseMenuOpen, onDismissRequest = { pauseMenuOpen = false }) {
                     DropdownMenuItem(
-                        text = { Text("Pause everything") },
+                        text = { Text("Pause all Buddy's work") },
                         onClick = {
                             pauseMenuOpen = false
                             pauseConfirmOpen = true
@@ -729,13 +818,16 @@ fun ChatScreen(
                             // Tool chips belong to the latest reply group — ChatStore keeps the
                             // most recent run's calls until the next run starts (R1-09).
                             tools = if (live) toolCalls else emptyList(),
+                            // F-32: the run card narrates — the sentinel row stays hidden.
+                            suppressPlaceholder = live && runCard != null,
                             onWidgetSend = { text -> setComposer(text); doSend(interrupt = true) },
                             onOpenFile = { previewPath = it },
                             onToast = onToast,
                             api = api,
+                            online = conn.live,
                         )
                     }
-                    is TranscriptItem.RunSummaryRow -> RunSummaryRowView(item.durationMs)
+                    is TranscriptItem.RunSummaryRow -> RunSummaryRowView(item)
                     is TranscriptItem.FailureRow -> FailureRowView(
                         error = item.error,
                         retryText = item.retryText,
@@ -770,9 +862,20 @@ fun ChatScreen(
                         linkLive = conn.live,
                         alert = pendingCards.firstOrNull(),
                         api = api,
-                        onStop = {
+                        // F-05: THE one Stop — cancels THIS run by id; cancel-all remains only
+                        // as the fallback for a card that has no run id yet (the acknowledged
+                        // gap). A second run in another chat must keep running.
+                        onStop = { runId ->
                             scope.launch {
-                                runCatching { withContext(Dispatchers.IO) { api.request("/runs/cancel-all", "POST") } }
+                                runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        if (runId.isNotBlank()) {
+                                            api.request("/runs/$runId/cancel", "POST")
+                                        } else {
+                                            api.request("/runs/cancel-all", "POST")
+                                        }
+                                    }
+                                }
                                 chat.stopLocalRun()
                                 runs.onStoppedLocally(sessionId)
                             }
@@ -827,12 +930,13 @@ fun ChatScreen(
             Column(modifier = Modifier.padding(8.dp)) {
                 if (attachments.isNotEmpty()) {
                     // Wraps instead of overflowing: several attachments must stay visible (R0-12).
-                    // COMP-09: each chip has an × — a wrong attach is REMOVED, not sent.
+                    // F-24: each chip = type icon or image thumbnail + name + size + state, and
+                    // an × — a wrong attach is REMOVED, not sent.
                     FlowRow(
                         modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        attachments.forEach { (uploadId, name) ->
+                        attachments.forEach { attachment ->
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
@@ -840,24 +944,63 @@ fun ChatScreen(
                                     .background(MaterialTheme.colorScheme.surfaceVariant)
                                     .padding(horizontal = 8.dp, vertical = 2.dp),
                             ) {
+                                if (attachment.isImage && attachment.localUri.isNotEmpty()) {
+                                    coil.compose.AsyncImage(
+                                        model = attachment.localUri,
+                                        contentDescription = null,
+                                        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .padding(end = 0.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                } else {
+                                    Text(
+                                        attachmentGlyph(attachment.name),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        modifier = Modifier.padding(end = 4.dp),
+                                    )
+                                }
                                 Text(
-                                    "📎 $name",
+                                    attachment.name,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.secondary,
                                     maxLines = 1,
                                     modifier = Modifier.padding(end = 2.dp),
                                 )
+                                formatFileSize(attachment.sizeBytes).takeIf { it.isNotEmpty() }?.let { size ->
+                                    Text(
+                                        size,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(end = 2.dp),
+                                    )
+                                }
+                                when (attachment.state) {
+                                    AttachmentState.UPLOADING -> Text(
+                                        "⟳",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                        modifier = Modifier.padding(end = 2.dp),
+                                    )
+                                    AttachmentState.FAILED -> Text(
+                                        "✗",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.padding(end = 2.dp),
+                                    )
+                                    AttachmentState.READY -> Unit
+                                }
                                 Text(
                                     "×",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            chat.attachments.value = attachments.filterNot { it.first == uploadId }
-                                        }
+                                        .clickable { chat.removeAttachment(attachment.key) }
                                         .padding(horizontal = 4.dp, vertical = 2.dp)
-                                        .semantics { contentDescription = "Remove attachment $name" },
+                                        .semantics { contentDescription = "Remove attachment ${attachment.name}" },
                                 )
                             }
                         }
@@ -867,39 +1010,57 @@ fun ChatScreen(
                     OutlinedTextField(
                         value = composer,
                         onValueChange = { setComposer(it) },
+                        // F-25: the keyboard's primary action is SEND (one tap, one POST);
+                        // multi-line input keeps its own newline button in the row below.
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            imeAction = androidx.compose.ui.text.input.ImeAction.Send,
+                        ),
+                        keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                            onSend = { doSend(interrupt = false) },
+                        ),
                         modifier = Modifier.weight(1f),
                         // While Buddy works, typing turns the trailing button into Queue — the host
-                        // answers after the current step. With the field empty that button is Stop.
-                        placeholder = { Text(if (running) "Queue a message for Buddy…" else "Message Buddy…") },
+                        // answers after the current step (the run card owns Stop; F-05).
+                        // F-07: the placeholder stays ONE line in every state — the wrapped
+                        // two-liner grew the field from 56 px to 80 px mid-run and un-followed
+                        // the transcript end when the run finished.
+                        placeholder = {
+                            Text(
+                                if (running) "Queue a message…" else "Message Buddy…",
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            )
+                        },
                         minLines = 1,
                         maxLines = 5,
                     )
                     Spacer(Modifier.width(8.dp))
-                    if (running && composer.isBlank()) {
-                        OutlinedButton(
-                            onClick = {
-                                view.hapticStopFirm()
-                                scope.launch { runCatching { withContext(Dispatchers.IO) { api.request("/runs/cancel-all", "POST") } }; chat.stopLocalRun() }
-                            },
-                            modifier = Modifier.size(52.dp).semantics { contentDescription = "Stop the run" },
-                            contentPadding = PaddingValues(0.dp),
-                        ) {
-                            Box(modifier = Modifier.size(14.dp).clip(RoundedCornerShape(3.dp)).background(MaterialTheme.colorScheme.error))
-                        }
-                    } else {
-                        Button(
+                    // F-06: "Send now" lives IN the composer row — the horizontally scrolling
+                    // options row ends at "Auto Review" at 320 dp, leaving the steering
+                    // control off-screen mid-run.
+                    if (running) {
+                        TextButton(
                             onClick = {
                                 view.hapticSendTick()
-                                doSend(interrupt = false)
+                                doSend(interrupt = true)
                             },
                             enabled = composer.isNotBlank() && !sending,
-                            modifier = Modifier.size(52.dp).semantics {
-                                contentDescription = if (running) "Queue message" else "Send message"
-                            },
-                            contentPadding = PaddingValues(0.dp),
                         ) {
-                            Icon(Icons.Default.Send, contentDescription = null)
+                            Text("Send now", maxLines = 1, softWrap = false)
                         }
+                    }
+                    Button(
+                        onClick = {
+                            view.hapticSendTick()
+                            doSend(interrupt = false)
+                        },
+                        enabled = composer.isNotBlank() && !sending,
+                        modifier = Modifier.size(52.dp).semantics {
+                            contentDescription = if (running) "Queue message" else "Send message"
+                        },
+                        contentPadding = PaddingValues(0.dp),
+                    ) {
+                        Icon(Icons.Default.Send, contentDescription = null)
                     }
                 }
                 // Scrolls sideways as one line: a control must never be squeezed to zero width
@@ -945,19 +1106,29 @@ fun ChatScreen(
                             )
                         }
                     }
+                    // F-25: the newline affordance — the IME's action is Send, so multi-line
+                    // input gets its own button instead of losing the ability entirely.
+                    TextButton(onClick = { setComposer("$composer\n") }) {
+                        Text("↵", style = MaterialTheme.typography.titleSmall)
+                    }
                     // Model picker (R1-04): the trigger opens the grouped bottom sheet below.
                     TextButton(onClick = { modelsOpen = true }) {
                         Text(
                             models.firstOrNull { it.ref == modelRef }?.label ?: "Model: automatic",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            // F-17: single line with an ellipsis at the largest font — the
+                            // chip shrinks instead of pushing the whole row sideways forever.
                             maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                             softWrap = false,
                             // A11Y-02: state in words — which model is picked, and that the
                             // tap opens the picker, not that a model is applied right away.
-                            modifier = Modifier.semantics {
-                                contentDescription =
-                                    "Model: ${models.firstOrNull { it.ref == modelRef }?.label ?: "automatic"}. Opens the model picker"
-                            },
+                            modifier = Modifier
+                                .widthIn(max = 170.dp)
+                                .semantics {
+                                    contentDescription =
+                                        "Model: ${models.firstOrNull { it.ref == modelRef }?.label ?: "automatic"}. Opens the model picker"
+                                },
                         )
                     }
                     // R3-08 (COMP-07): the old "Do anything" checkbox never sent anything —
@@ -969,28 +1140,25 @@ fun ChatScreen(
                             if (elevated) "⚡ Full access" else "Auto Review",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (elevated) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            // F-17: one line that ellipsizes, never clipped mid-glyph.
                             maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                             softWrap = false,
                             // A11Y-02: the permission STATE matters — say which mode is
                             // active in words, not via the ⚡ glyph or the colour alone.
-                            modifier = Modifier.semantics {
-                                contentDescription = if (elevated) {
-                                    "Permission mode: full access for the next message. Tap to change"
-                                } else {
-                                    "Permission mode: Auto Review. Tap to change"
-                                }
-                            },
+                            modifier = Modifier
+                                .widthIn(max = 150.dp)
+                                .semantics {
+                                    contentDescription = if (elevated) {
+                                        "Permission mode: full access for the next message. Tap to change"
+                                    } else {
+                                        "Permission mode: Auto Review. Tap to change"
+                                    }
+                                },
                         )
                     }
-                    if (running) {
-                        // R2-02 final wording (plan §4.3): while Buddy works the arrow is
-                        // Queue and this affordance is "Send now" — it interrupts the run
-                        // with the new message (the old label "Stop & redirect" read like
-                        // it only stopped). Semantics unchanged: same interrupt POST.
-                        TextButton(onClick = { doSend(interrupt = true) }, enabled = composer.isNotBlank() && !sending) {
-                            Text("Send now", maxLines = 1, softWrap = false)
-                        }
-                    }
+                    // F-06: "Send now" moved into the composer row above — it must never
+                    // depend on the owner scrolling this row sideways to reach it.
                     }
                 }
             }
@@ -1009,6 +1177,7 @@ fun ChatScreen(
                 sessionId = sessionId,
                 bots = bots,
                 activeBotId = store.activeBotId,
+                api = api,
                 onOpen = { id ->
                     sessionsOpen = false
                     openSession(id)
@@ -1032,7 +1201,7 @@ fun ChatScreen(
         // two clearly-worded modes and an explicit warning on the strong one (plan §4.3).
         if (permissionOpen) {
             ModalBottomSheet(onDismissRequest = { permissionOpen = false }) {
-                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp).navigationBarsPadding().imePadding()) {
                     Text(
                         "Permissions for the next message",
                         style = MaterialTheme.typography.titleMedium,
@@ -1109,7 +1278,7 @@ fun ChatScreen(
         if (pauseConfirmOpen) {
             androidx.compose.material3.AlertDialog(
                 onDismissRequest = { pauseConfirmOpen = false },
-                title = { Text("Pause everything?") },
+                title = { Text("Pause all Buddy's work?") },
                 text = { Text("Stops all runs and pauses autonomy on the laptop. Nothing new starts until you resume.") },
                 confirmButton = {
                     TextButton(onClick = {
@@ -1138,9 +1307,8 @@ fun ChatScreen(
                     contentScale = androidx.compose.ui.layout.ContentScale.Fit,
                     // Same loud failure as the inline image: a blocked URL shows the red
                     // box full-screen instead of a transparent, pixel-less window.
-                    error = androidx.compose.ui.graphics.painter.ColorPainter(
-                        androidx.compose.ui.graphics.Color(0xFFFF5F6D),
-                    ),
+                    // F-39: the palette's Danger, not a raw literal.
+                    error = androidx.compose.ui.graphics.painter.ColorPainter(Danger),
                     modifier = Modifier
                         .fillMaxSize()
                         .clickable { CoilImageTransformer.fullscreen.value = null },
@@ -1171,8 +1339,14 @@ private fun WelcomeBlock(
     )
     Column(modifier = Modifier.fillMaxWidth().padding(top = 32.dp, bottom = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         // The welcome mascot is the only one on screen, so it carries the link state too —
-        // dash eyes when the laptop is unreachable, not a cheerful idle.
-        BuddyMascot(mood = if (linkLive) Mood.IDLE else Mood.OFFLINE, size = 96.dp, animated = linkLive)
+        // dash eyes when the laptop is unreachable, not a cheerful idle. F-28: a tap makes
+        // Buddy hop (a small delight; skipped when system animations are off).
+        BuddyMascot(
+            mood = if (linkLive) Mood.IDLE else Mood.OFFLINE,
+            size = 96.dp,
+            animated = linkLive,
+            onClick = if (linkLive) ({}) else null,
+        )
         Spacer(Modifier.height(12.dp))
         Text("Hey, I'm Buddy.", style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(6.dp))
@@ -1211,20 +1385,27 @@ private fun WelcomeBlock(
                 modifier = Modifier.semantics { heading() },
             )
             Spacer(Modifier.height(6.dp))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            // F-27: chips wrap in a FlowRow and each is a full 48 dp target — the old rows
+            // sat on a 26 px pitch where neighbouring tappable bounds overlapped.
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 sessions.take(3).forEach { session ->
-                    Text(
-                        session.title.ifBlank { "Chat" },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.secondary,
-                        maxLines = 1,
+                    Box(
                         modifier = Modifier
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant)
                             .clickable { onOpenSession(session.id) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .padding(horizontal = 12.dp)
                             .semantics { contentDescription = "Open chat: ${session.title.ifBlank { "Chat" }}" },
-                    )
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            session.title.ifBlank { "Chat" },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }
@@ -1285,6 +1466,15 @@ private fun UserBubble(message: ChatMessageUi, onToast: (String) -> Unit) {
                         )
                     }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        // F-22: the message's time, non-selectable, above the actions.
+                        sentTimeHeader(message.createdAtMs).takeIf { it.isNotEmpty() }?.let { stamp ->
+                            Text(
+                                stamp,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Copy text") },
                             onClick = {
@@ -1316,10 +1506,16 @@ private fun AssistantGroupRow(
     mood: Mood,
     animated: Boolean,
     tools: List<ToolCallUi>,
+    // F-32: while the run card is on screen it narrates the work — the host's "Working
+    // on it…" sentinel would be a third working indicator saying nothing new, so it is
+    // not drawn until real text streams (the blinking cursor takes over from there).
+    suppressPlaceholder: Boolean = false,
     onWidgetSend: (String) -> Unit,
     onOpenFile: (String) -> Unit,
     onToast: (String) -> Unit,
     api: ApiClient,
+    // F-23: the places widget's Save address needs the live link.
+    online: Boolean = true,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     // Selection mode (CHAT-05/A11Y-04): long-press offers "Select text"; the SelectionContainer
@@ -1331,6 +1527,13 @@ private fun AssistantGroupRow(
     // a streaming reply used to re-segment (and re-parse every segment) on every token.
     val content = group.messages.joinToString("\n\n") { it.content }
     val segments = remember(group.key, content) { splitContent(content) }
+    val visibleSegments = remember(segments, suppressPlaceholder) {
+        if (suppressPlaceholder) {
+            segments.filterNot { it.widget == null && isPlaceholder(pending = group.isLive, content = it.text) }
+        } else {
+            segments
+        }
+    }
     val plainText = remember(segments) {
         segments.filter { it.widget == null && it.text.isNotBlank() }.joinToString("\n\n") { it.text.trim() }
     }
@@ -1365,55 +1568,67 @@ private fun AssistantGroupRow(
                 )
                 Spacer(Modifier.width(AVATAR_GAP_DP.dp))
                 Column(modifier = Modifier.weight(1f, fill = false)) {
-                    Box {
-                        Box(
-                            modifier = Modifier
-                                .widthIn(max = textMax)
-                                .clip(BubbleShape(TailSide.Left))
-                                .background(
-                                    // panel gradient (plan §5.1): surfaceVariant fading into surface.
-                                    Brush.verticalGradient(listOf(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.surface)),
-                                )
+                    // F-32: a fully-suppressed group (card up, sentinel only, no widgets)
+                    // draws nothing at all — an empty gradient bubble would be worse.
+                    if (visibleSegments.isNotEmpty() || streamingCursor) {
+                        Box {
+                            Box(
+                                modifier = Modifier
+                                    .widthIn(max = textMax)
+                                    .clip(BubbleShape(TailSide.Left))
+                                    .background(
+                                        // panel gradient (plan §5.1): surfaceVariant fading into surface.
+                                        Brush.verticalGradient(listOf(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.surface)),
+                                    )
                                 // Long-press opens the copy/select menu (CHAT-05). indication is
                                 // suppressed — the bubble must not flash like a button.
-                                .combinedClickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                    onLongClick = { menuOpen = true },
-                                    onClick = {},
-                                )
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                        ) {
-                            val segmentContent: @Composable () -> Unit = {
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    for (segment in segments) {
-                                        if (segment.text.isNotBlank()) {
-                                            // CHAT-14: the pending flag decides; the literal string
-                                            // only covers rows the host saved with the sentinel inside.
-                                            if (isPlaceholder(pending = group.isLive, content = segment.text)) {
-                                                Text(
-                                                    segment.text.trim(),
-                                                    style = MaterialTheme.typography.bodyLarge,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            } else {
-                                                // Assistant text is real markdown on the desktop — render it
-                                                // the same way; while streaming, new text is announced politely.
-                                                MarkdownText(
-                                                    segment.text.trim(),
-                                                    modifier = liveModifier,
-                                                    onToast = onToast,
-                                                )
+                                    .combinedClickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onLongClick = { menuOpen = true },
+                                        onClick = {},
+                                    )
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                val segmentContent: @Composable () -> Unit = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        for (segment in visibleSegments) {
+                                            if (segment.text.isNotBlank()) {
+                                                // CHAT-14: the pending flag decides; the literal string
+                                                // only covers rows the host saved with the sentinel inside.
+                                                if (isPlaceholder(pending = group.isLive, content = segment.text)) {
+                                                    Text(
+                                                        segment.text.trim(),
+                                                        style = MaterialTheme.typography.bodyLarge,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                } else {
+                                                    // Assistant text is real markdown on the desktop — render it
+                                                    // the same way; while streaming, new text is announced politely.
+                                                    MarkdownText(
+                                                        segment.text.trim(),
+                                                        modifier = liveModifier,
+                                                        onToast = onToast,
+                                                    )
+                                                }
                                             }
+                                            segment.widget?.let { json -> WidgetCard(json, onWidgetSend, onToast, api = api, online = online) }
                                         }
-                                        segment.widget?.let { json -> WidgetCard(json, onWidgetSend, onToast) }
+                                        if (streamingCursor) StreamingCursor()
                                     }
-                                    if (streamingCursor) StreamingCursor()
                                 }
+                                if (selecting) SelectionContainer(content = segmentContent) else segmentContent()
                             }
-                            if (selecting) SelectionContainer(content = segmentContent) else segmentContent()
-                        }
-                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            // F-22: the group's time leads the menu, non-selectable.
+                            sentTimeHeader(group.messages.firstOrNull()?.createdAtMs ?: 0L).takeIf { it.isNotEmpty() }?.let { stamp ->
+                                Text(
+                                    stamp,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("Copy text") },
                                 onClick = {
@@ -1439,6 +1654,7 @@ private fun AssistantGroupRow(
                                 },
                             )
                         }
+                    }
                     }
                     // FILE-04: laptop paths Buddy produced render as ONE deliverables card
                     // (type glyphs, open/share) instead of a scatter of bare chips.
@@ -1466,15 +1682,15 @@ private fun AssistantGroupRow(
 }
 
 /**
- * The run's tool calls as one collapsed chip line under the reply group (R1-09): the newest
- * call, how many steps, ✓ when all closed / ⟳ while one is still open. Tapping expands the
- * per-call list with status and duration (use → result timestamps).
+ * The run's tool calls as one collapsed chip line under the reply group (R1-09): the run's
+ * work as words ("Browsed 8 pages", F-32), ✓ when all calls closed / ⟳ while one is still
+ * open. Tapping expands the per-call list with status and duration (use → result timestamps).
  */
 @Composable
 private fun ToolChipsRow(calls: List<ToolCallUi>) {
     var expanded by remember { mutableStateOf(false) }
     val running = calls.any { it.isOpen }
-    val label = "${humaniseToolName(calls.last().name)} · ${calls.size} ${if (calls.size == 1) "step" else "steps"}"
+    val label = chipLineLabel(calls)
     Column(modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1556,12 +1772,17 @@ private fun StreamingCursor() {
     )
 }
 
-/** "✓ Done · 2 m 41 s" — the run summary row (WORK-09), aligned under the group bubble. */
+/** "✓ Done · 45 s · 9 steps · 1 ask" — the run summary row (WORK-09, F-21: zero parts omitted). */
 @Composable
-private fun RunSummaryRowView(durationMs: Long) {
-    val duration = formatDuration(durationMs)
+private fun RunSummaryRowView(row: TranscriptItem.RunSummaryRow) {
+    val parts = buildList {
+        add("✓ Done")
+        formatDuration(row.durationMs).takeIf { it.isNotEmpty() }?.let { add(it) }
+        if (row.steps > 0) add("${row.steps} ${if (row.steps == 1) "step" else "steps"}")
+        if (row.asks > 0) add("${row.asks} ${if (row.asks == 1) "ask" else "asks"}")
+    }
     Text(
-        if (duration.isEmpty()) "✓ Done" else "✓ Done · $duration",
+        parts.joinToString(" · "),
         style = MaterialTheme.typography.labelMedium,
         color = MaterialTheme.colorScheme.success,
         modifier = Modifier.padding(start = (ASSISTANT_AVATAR_DP + AVATAR_GAP_DP).dp),
@@ -1644,6 +1865,18 @@ private fun formatDuration(ms: Long): String = when {
     ms <= 0L -> ""
     ms < 60_000L -> "${ms / 1000} s"
     else -> "${ms / 60_000} m ${(ms % 60_000) / 1000} s"
+}
+
+/** F-24: the attachment chip's type glyph (images show their thumbnail instead). */
+private fun attachmentGlyph(name: String): String = when (name.substringAfterLast('.').lowercase()) {
+    "pdf" -> "📕"
+    "docx", "doc" -> "📝"
+    "xlsx", "csv" -> "📊"
+    "pptx" -> "📽️"
+    "zip" -> "🗜️"
+    "mp4", "mov", "avi" -> "🎬"
+    "txt", "md" -> "📄"
+    else -> "📎"
 }
 
 /**
@@ -1730,6 +1963,7 @@ private fun ChatsDrawer(
     sessionId: String,
     bots: List<JSONObject>,
     activeBotId: String,
+    api: ApiClient,
     onOpen: (String) -> Unit,
     onNewChat: () -> Unit,
     onRename: (String, String) -> Unit,
@@ -1740,6 +1974,21 @@ private fun ChatsDrawer(
     var query by remember { mutableStateOf("") }
     val filtered = remember(sessions, query) { filterSessions(sessions, query) }
     val groups = remember(filtered) { groupSessionsByDate(filtered) }
+    // F-45: two chats with the same title are indistinguishable — those rows gain the
+    // chat's first line as a subtitle (fetched once per duplicated session, best effort).
+    val duplicatedTitles = remember(sessions) { duplicateTitles(sessions) }
+    var firstLines by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    val dupSessionIds = remember(sessions, duplicatedTitles) {
+        sessions.filter { it.title.trim() in duplicatedTitles }.map { it.id }
+    }
+    LaunchedEffect(dupSessionIds) {
+        for (id in dupSessionIds.take(6)) {
+            val line = runCatching {
+                withContext(Dispatchers.IO) { firstChatLine(api.request("/messages?sessionId=$id")) }
+            }.getOrNull().orEmpty()
+            if (line.isNotEmpty()) firstLines = firstLines + (id to line)
+        }
+    }
     // Per-row menu + the rename/delete dialogs (one open row at a time).
     var menuFor by remember { mutableStateOf<SessionUi?>(null) }
     var renameTarget by remember { mutableStateOf<SessionUi?>(null) }
@@ -1749,7 +1998,7 @@ private fun ChatsDrawer(
     val activeBotName =
         bots.firstOrNull { it.optText("id") == activeBotId }?.optText("name")?.ifBlank { null } ?: "Buddy"
     ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp).navigationBarsPadding().imePadding()) {
             // Bot switcher entry point (SESS-03): avatar + current bot name; tap opens the
             // bot list. With one bot it still reads as identity, not a hidden setting.
             Row(
@@ -1834,6 +2083,18 @@ private fun ChatsDrawer(
                                         maxLines = 2,
                                         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                     )
+                                    // F-45: the first chat line tells same-titled chats apart.
+                                    if (session.title.trim() in duplicatedTitles) {
+                                        firstLines[session.id]?.takeIf { it.isNotBlank() }?.let { line ->
+                                            Text(
+                                                line,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
                                 }
                                 Spacer(Modifier.width(8.dp))
                                 Text(
@@ -1932,7 +2193,7 @@ private fun ChatsDrawer(
     // and the tap switches — the drawer's sessions refetch for that bot.
     if (botPickerOpen) {
         ModalBottomSheet(onDismissRequest = { botPickerOpen = false }) {
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp).navigationBarsPadding().imePadding()) {
                 Text("Bots", style = MaterialTheme.typography.titleMedium)
                 if (bots.isEmpty()) {
                     Text(
@@ -2031,7 +2292,7 @@ private fun ModelSheet(
     val filtered = remember(models, query) { filterModelOptions(models, query) }
     val groups = remember(filtered) { groupModelOptions(filtered) }
     ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp).navigationBarsPadding().imePadding()) {
             Text(
                 "Model",
                 style = MaterialTheme.typography.titleMedium,

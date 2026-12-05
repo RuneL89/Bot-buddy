@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -28,6 +29,8 @@ object AppGraph {
         private set
     lateinit var tasks: TasksStore
         private set
+    lateinit var routines: RoutinesStore
+        private set
     lateinit var live: LiveConnection
         private set
 
@@ -39,12 +42,19 @@ object AppGraph {
     val appInForeground = MutableStateFlow(false)
 
     /**
-     * NTF-06: rises once, when the first run completes successfully after install (the
-     * persisted [ConnectionStore.firstReplySeen] makes it once). MainActivity collects
-     * this while STARTED and asks for POST_NOTIFICATIONS then — the prompt comes after
-     * the app has delivered value, not at first launch.
+     * NTF-06 + F-35: the once-per-install prompt gates, hung off the first COMPLETED run
+     * (never at pairing). Backed by [FirstReplyGates] so the JVM suite pins the timing;
+     * the persisted flags live in [ConnectionStore].
      */
-    val permissionPromptNeeded = MutableStateFlow(false)
+    val permissionPromptNeeded: StateFlow<Boolean>
+        get() = gates.notificationPromptNeeded
+    val batteryPromptNeeded: StateFlow<Boolean>
+        get() = gates.batteryPromptNeeded
+    private lateinit var gates: FirstReplyGates
+
+    /** The activity consumed the gate after showing (or declining) the prompt. */
+    fun consumeNotificationPrompt() = gates.consumeNotificationPrompt()
+    fun consumeBatteryPrompt() = gates.consumeBatteryPrompt()
 
     @Synchronized
     fun init(context: Context) {
@@ -53,19 +63,22 @@ object AppGraph {
         store = ConnectionStore(app)
         api = ApiClient(store)
         chat = ChatStore(uiPrefs = app.getSharedPreferences("botbuddy_ui", Context.MODE_PRIVATE))
-        // NTF-06 wiring: the store says "a run completed"; the persisted flag decides
-        // whether this is still the install's FIRST success and only then raises the gate.
-        chat.onFirstSuccessfulReply = {
-            if (!store.firstReplySeen) {
-                store.firstReplySeen = true
-                permissionPromptNeeded.value = true
-            }
-        }
+        // NTF-06 + F-35 wiring: the store says "a run completed"; each prompt's persisted
+        // flag decides whether THIS is still the install's first success for it, and only
+        // then raises that gate. One moment, two once-per-install asks, both after value.
+        gates = FirstReplyGates(
+            notificationSeen = { store.firstReplySeen },
+            batterySeen = { store.batteryPromptSeen },
+            markNotificationSeen = { store.firstReplySeen = true },
+            markBatterySeen = { store.batteryPromptSeen = true },
+        )
+        chat.onFirstSuccessfulReply = { gates.onFirstSuccessfulReply() }
         approvals = ApprovalsStore()
         activity = ActivityStore()
         runs = RunStore()
         tasks = TasksStore()
-        live = LiveConnection(store, chat, approvals, activity, runs, tasks)
+        routines = RoutinesStore()
+        live = LiveConnection(store, chat, approvals, activity, runs, tasks, routines)
         // Remember the last open chat (an id, not content) so a restart reopens it, and
         // keep the run card pointed at the open chat — the card is keyed per session.
         chat.onSessionChanged = {

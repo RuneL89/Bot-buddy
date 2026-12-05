@@ -132,6 +132,9 @@ class LiveService : Service() {
                         NavTargets.TAB_APPROVALS,
                         id.hashCode(),
                         highImportance = true,
+                        // F-29: the tap opens THAT card's decision sheet (approval/{id}),
+                        // not just the Approvals tab.
+                        approvalId = id,
                     )
                 }
             }
@@ -226,9 +229,12 @@ class LiveService : Service() {
     private suspend fun reflectWorkingState() {
         val manager = getSystemService(NotificationManager::class.java)
         while (true) {
+            // F-01: orphan acknowledged entries (empty session key, or one that outlived its
+            // send) must never read as Buddy working — expire them, then skip the empty key.
+            AppGraph.runs.expireOrphans()
             val states = AppGraph.runs.states.value
             val active = states[AppGraph.runs.currentSessionId.value]?.takeUnless { it.status.isFinished }
-                ?: states.values.firstOrNull { !it.status.isFinished }
+                ?: states.entries.firstOrNull { it.key.isNotEmpty() && !it.value.status.isFinished }?.value
             val text = if (active == null) {
                 "Connected to your laptop over Tailscale"
             } else {
@@ -297,6 +303,7 @@ class LiveService : Service() {
         sessionId: String? = null,
         routineId: String? = null,
         taskId: String? = null,
+        approvalId: String? = null,
         mood: Mood = Mood.IDLE,
     ) {
         val intent = Intent(this, MainActivity::class.java).apply {
@@ -305,6 +312,7 @@ class LiveService : Service() {
             sessionId?.takeIf { it.isNotEmpty() && it != "null" }?.let { putExtra(NavTargets.EXTRA_SESSION, it) }
             routineId?.takeIf { it.isNotEmpty() && it != "null" }?.let { putExtra(NavTargets.EXTRA_ROUTINE, it) }
             taskId?.takeIf { it.isNotEmpty() && it != "null" }?.let { putExtra(NavTargets.EXTRA_TASK, it) }
+            approvalId?.takeIf { it.isNotEmpty() && it != "null" }?.let { putExtra(NavTargets.EXTRA_APPROVAL, it) }
         }
         val pending = PendingIntent.getActivity(
             this,

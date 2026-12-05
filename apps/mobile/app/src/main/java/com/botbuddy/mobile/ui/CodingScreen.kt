@@ -64,6 +64,7 @@ fun CodingScreen(
     linkLive: Boolean = true,
     pendingCount: Int = 0,
     onOpenDecisions: () -> Unit = {},
+    onBack: () -> Unit = {},
 ) {
     var projectPath by remember { mutableStateOf("") }
     var prompt by remember { mutableStateOf("") }
@@ -138,7 +139,7 @@ fun CodingScreen(
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         // Shared shell header (sprint 8) — Coding is a Hub sub-screen now.
-        ShellTopBar(title = "Coding", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions)
+        ShellTopBar(title = "Coding", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions, onBack = onBack)
         Text(
             "Starts a full-auto ZCode run on the laptop in the chosen project folder.",
             style = MaterialTheme.typography.bodySmall,

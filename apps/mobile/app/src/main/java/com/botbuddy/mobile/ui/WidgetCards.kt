@@ -16,14 +16,19 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -49,8 +54,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.OrderStepUi
 import com.botbuddy.mobile.data.ProductUi
+import com.botbuddy.mobile.data.addressBodyFrom
 import com.botbuddy.mobile.data.buyConfirmQuestion
 import com.botbuddy.mobile.data.inferWidgetType
 import com.botbuddy.mobile.data.optText
@@ -60,6 +67,9 @@ import com.botbuddy.mobile.data.productUiFrom
 import com.botbuddy.mobile.data.textAt
 import com.botbuddy.mobile.ui.theme.Danger
 import com.botbuddy.mobile.ui.theme.Ok
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -73,10 +83,18 @@ import org.json.JSONObject
 
 /** Interactive chat cards from the laptop; dispatches on the ported type inference. */
 @Composable
-fun WidgetCard(json: JSONObject, onWidgetSend: (String) -> Unit, onToast: (String) -> Unit) {
+fun WidgetCard(
+    json: JSONObject,
+    onWidgetSend: (String) -> Unit,
+    onToast: (String) -> Unit,
+    // F-23: the places widget saves addresses through the laptop's API (device-allowed
+    // since sprint 8); null api or an offline link renders the read-only card.
+    api: ApiClient? = null,
+    online: Boolean = true,
+) {
     when (inferWidgetType(json)) {
         "products" -> ProductsWidget(widgetItems(json), onWidgetSend, onToast)
-        "places" -> PlacesWidget(json.optText("prompt"), placesFrom(json))
+        "places" -> PlacesWidget(json.optText("prompt"), placesFrom(json), api, online, onToast)
         "choice" -> ChoiceWidget(json.optText("prompt"), stringList(json.optJSONArray("options")), onWidgetSend)
         "chips" -> ChipsWidget(chipsFrom(json), onWidgetSend)
         "image" -> ImageWidget(json.optText("url"), json.optText("caption"))
@@ -192,7 +210,18 @@ private fun ProductDetail(item: ProductUi, onWidgetSend: (String) -> Unit, onToa
     // The Buy flow's second stage: the button turns into the inline confirm question —
     // the desktop's ProductModal confirming state, laid out for a phone column.
     var confirming by remember { mutableStateOf(false) }
-    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+    // F-15: the sheet's bottom rows (Buy now, links) must clear the system navigation bar.
+    // F-16: a long description/Details list must SCROLL — the end of the sheet (and the
+    // buy actions that sit above it) is reachable, never cut off.
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 24.dp)
+            .navigationBarsPadding()
+            .imePadding()
+            .verticalScroll(rememberScrollState()),
+    ) {
         WidgetImage(
             url = item.image,
             contentDescription = item.title,
@@ -256,12 +285,19 @@ private fun ProductDetail(item: ProductUi, onWidgetSend: (String) -> Unit, onToa
 // ---------- places ----------
 
 /**
- * Place cards (RICH-03): label, address, notes, and an Open-in-Maps link. The desktop's
- * Confirm → save-address button is intentionally absent — saving needs the HW-4 device
- * allowlist for POST /addresses (sprint 8); until then the phone renders read-only.
+ * Place cards (RICH-03): label, address, notes, an Open-in-Maps link — and, since the
+ * HW-4 device allowlist admits POST /addresses, a F-23 "Save address" button per card:
+ * it posts the place fields to the laptop (audited there), toasts the outcome, and
+ * disables offline. Saving needs an [api]; without one the card stays read-only.
  */
 @Composable
-private fun PlacesWidget(prompt: String, places: List<PlaceCardUi>) {
+private fun PlacesWidget(
+    prompt: String,
+    places: List<PlaceCardUi>,
+    api: ApiClient?,
+    online: Boolean,
+    onToast: (String) -> Unit,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
         if (prompt.isNotBlank()) WidgetPrompt(prompt)
         for (place in places) {
@@ -283,6 +319,31 @@ private fun PlacesWidget(prompt: String, places: List<PlaceCardUi>) {
                     }
                     if (place.mapsUrl.isNotBlank()) {
                         LinkPill(url = place.mapsUrl, label = "Google Maps ↗", modifier = Modifier.padding(top = 4.dp))
+                    }
+                    if (api != null && place.label.isNotBlank()) {
+                        val scope = androidx.compose.runtime.rememberCoroutineScope()
+                        var saving by remember(place.label) { mutableStateOf(false) }
+                        OutlinedButton(
+                            onClick = {
+                                if (saving) return@OutlinedButton
+                                saving = true
+                                scope.launch {
+                                    val body = addressBodyFrom(place.label, place.address, place.notes)
+                                    runCatching {
+                                        withContext(Dispatchers.IO) { api.request("/addresses", "POST", body) }
+                                    }.onSuccess {
+                                        onToast("Address saved on the laptop")
+                                    }.onFailure {
+                                        onToast(it.message ?: "couldn't save the address")
+                                    }
+                                    saving = false
+                                }
+                            },
+                            enabled = online && !saving,
+                            modifier = Modifier.padding(top = 4.dp).heightIn(min = 48.dp),
+                        ) {
+                            Text(if (saving) "Saving…" else "Save address")
+                        }
                     }
                 }
             }

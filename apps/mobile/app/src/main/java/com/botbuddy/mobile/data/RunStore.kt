@@ -83,6 +83,15 @@ const val REASSURANCE_AFTER_MS = 10_000L
 const val TAKING_LONGER_AFTER_MS = 60_000L
 
 /**
+ * F-01 guard: an ACKNOWLEDGED card has no run id (run.started has not arrived). A real
+ * send is answered within seconds; past this window the card can only be an orphan
+ * (the run.started event beat the POST answer and the entry was left under the empty
+ * session id, or the send died unreported) — [RunStore.expireOrphans] finishes it with a
+ * neutral status so no state can spin (or report phantom work) forever.
+ */
+const val ACKNOWLEDGED_TIMEOUT_MS = 120_000L
+
+/**
  * Append to the reasoning buffer keeping only the last [REASONING_CAP_CHARS] characters.
  * Pure so the cap behaviour is testable without wall-clock or store state.
  */
@@ -160,11 +169,13 @@ private fun hostPhrase(url: String, prefix: String): String {
  * to us; "Still {action} — {elapsed}" after 10 s of silence; "This is taking longer than
  * usual ▸" after 60 s. Timing is presentation, derived here so the JVM tests pin the
  * exact boundaries. Elapsed is the run's total age — the number the owner would say.
+ * F-02: an ACKNOWLEDGED card (send on the wire, run.started not yet in) gets the SAME
+ * reassurance — a card sitting silent for minutes must not keep saying "Getting started"
+ * as if nothing was wrong.
  */
 fun cardLine(state: RunState, nowMs: Long, status: RunCardStatus = state.status): String {
     // Honest above all: a dropped link says so in words (WORK-08), whatever the run state.
     if (status == RunCardStatus.CONNECTION_LOST) return "Connection lost — Buddy is still working on the laptop"
-    if (status == RunCardStatus.ACKNOWLEDGED) return state.currentAction
     val silence = (nowMs - state.lastEventAtMs).coerceAtLeast(0L)
     if (silence >= TAKING_LONGER_AFTER_MS) return "This is taking longer than usual ▸"
     if (silence >= REASSURANCE_AFTER_MS) {
@@ -214,6 +225,25 @@ fun newestScreenshotFile(activityBody: String): String {
 }
 
 /**
+ * F-44: THIS run's newest screenshot — the host tags screenshot rows with the run that
+ * took them, so the card shows its OWN work and never another run's. A card without a
+ * run id (the acknowledged gap) shows nothing: an untagged screenshot proves nothing
+ * about this run. Pure parse, JVM-tested.
+ */
+fun screenshotForRun(activityBody: String, runId: String): String {
+    if (runId.isBlank()) return ""
+    val array = runCatching { JSONArray(activityBody) }.getOrNull() ?: return ""
+    for (index in 0 until array.length()) {
+        val row = array.optJSONObject(index) ?: continue
+        if (row.optText("kind") == "screenshot" && row.optText("runId") == runId) {
+            val file = row.optText("file")
+            if (file.isNotBlank()) return file
+        }
+    }
+    return ""
+}
+
+/**
  * The run card's state, one entry per session (WORK-06: running is per chat). Fed by the
  * same SSE events the chat store consumes, plus two UI calls: [onSendRequested] the
  * instant the owner sends (the card must be up before `run.started`, acceptance check 1)
@@ -234,9 +264,37 @@ class RunStore {
     /** Kept in sync with the chat's open session (AppGraph wires it from ChatStore). */
     val currentSessionId = MutableStateFlow("")
 
-    /** The active card for a session — null when none or finished (finished cards collapse). */
-    fun cardFor(sessionId: String): RunState? =
-        _states.value[sessionId]?.takeUnless { it.status.isFinished }
+    /**
+     * The active card for a session — null when none or finished (finished cards collapse).
+     * The empty session id is never a card (F-01: it is the pre-send key, and a state left
+     * under it must not read as Buddy working); a stale acknowledged orphan never shows.
+     */
+    fun cardFor(sessionId: String): RunState? {
+        if (sessionId.isEmpty()) return null
+        expireOrphans()
+        return _states.value[sessionId]?.takeUnless { it.status.isFinished }
+    }
+
+    /**
+     * F-01 guard: finish every ACKNOWLEDGED state that has sat past [ACKNOWLEDGED_TIMEOUT_MS]
+     * with a neutral status. Such a card carries no run id, so it is not a run the host
+     * knows about — leaving it active makes the notification line report work that ended
+     * (or never started) forever.
+     */
+    fun expireOrphans() {
+        val nowMs = now()
+        val stale = _states.value.filterValues { state ->
+            state.status == RunCardStatus.ACKNOWLEDGED && nowMs - state.startedAtMs > ACKNOWLEDGED_TIMEOUT_MS
+        }
+        if (stale.isEmpty()) return
+        _states.value = _states.value.mapValues { (sid, state) ->
+            if (stale.containsKey(sid)) {
+                state.copy(status = RunCardStatus.COMPLETED, lastEventAtMs = nowMs)
+            } else {
+                state
+            }
+        }
+    }
 
     /**
      * The owner sent a message: the card appears now, before any network result — never
@@ -270,6 +328,14 @@ class RunStore {
         if (from == to || to.isEmpty()) return
         val current = _states.value
         val state = current[from] ?: return
+        val existing = current[to]
+        if (existing != null && existing.status != RunCardStatus.ACKNOWLEDGED) {
+            // F-01: run.started beat the POST answer, so the new session already holds the
+            // live card. Drop the stale acknowledged copy keyed by the send-time session —
+            // adoption must never replace a running card with it (35 s of "Getting started").
+            if (state.status == RunCardStatus.ACKNOWLEDGED) _states.value = current - from
+            return
+        }
         _states.value = current - from + Pair(to, state.copy(sessionId = to))
     }
 
@@ -278,7 +344,13 @@ class RunStore {
         if (session.isEmpty()) return
         // Same adoption rule as ChatStore: a run started in a chat nobody opened yet (a
         // fresh send) points the card at that chat for the tool events that follow.
-        if (currentSessionId.value.isEmpty()) currentSessionId.value = session
+        if (currentSessionId.value.isEmpty()) {
+            currentSessionId.value = session
+            // F-01: the fresh send's acknowledged card was keyed by the EMPTY session id
+            // (the POST had not answered yet). The run's own state now owns this session —
+            // the orphan entry must go, or it stays acknowledged forever and reads as work.
+            _states.value = _states.value - ""
+        }
         val nowMs = now()
         _states.value = _states.value + Pair(
             session,

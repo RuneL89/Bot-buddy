@@ -28,6 +28,39 @@ data class ChatMessageUi(
 
 data class ToolActivity(val name: String, val since: Long)
 
+/** F-24: one attachment chip's lifecycle — picked → uploading → ready (or failed). */
+enum class AttachmentState { UPLOADING, READY, FAILED }
+
+/** F-24: one attachment with its identity, size and per-chip state (never "emoji + name"). */
+data class AttachmentUi(
+    /** Local pick key (removed by × before the send); replaced by the uploadId when ready. */
+    val key: String,
+    val name: String,
+    val sizeBytes: Long,
+    val state: AttachmentState,
+    /** Host upload id once READY — what POST /chat receives. */
+    val uploadId: String = "",
+    /** Local content Uri for image thumbnails; blank for documents. */
+    val localUri: String = "",
+) {
+    val isImage: Boolean
+        get() = listOf(".png", ".jpg", ".jpeg", ".gif", ".webp").any { name.lowercase().endsWith(it) }
+}
+
+/** F-24: the plan's attachment limits — 8 files, 25 MB each. */
+const val ATTACHMENT_MAX_FILES = 8
+const val ATTACHMENT_MAX_BYTES = 25_000_000L
+
+/**
+ * F-24: the pre-upload gate — null to proceed, else the reason as a toast line. Pure so
+ * the JVM suite pins the boundary; the caller checks BEFORE any bytes move.
+ */
+fun attachmentLimitReason(currentCount: Int, nextSizeBytes: Long): String? = when {
+    currentCount >= ATTACHMENT_MAX_FILES -> "Up to $ATTACHMENT_MAX_FILES files per message"
+    nextSizeBytes > ATTACHMENT_MAX_BYTES -> "Files up to 25 MB — this one is too big"
+    else -> null
+}
+
 /**
  * One "Buddy says: …" line (CHAT-13, R1-07) from an SSE `notify` event. In-memory only
  * — the laptop owns the transcript; a reload or chat switch drops them, like deltas.
@@ -59,11 +92,29 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
      */
     val outcome = MutableStateFlow<RunOutcome?>(null)
 
-    /** Composer text, persisted on every change (apply() is async/cheap). */
-    val draft = MutableStateFlow(uiPrefs?.getString(KEY_DRAFT, "").orEmpty())
+    /** F-47: the per-session drafts, loaded once (legacy single draft migrates to ""). */
+    private val draftsMap: HashMap<String, String> = HashMap<String, String>().also { map ->
+        val legacy = uiPrefs?.getString(KEY_DRAFT, null)
+        val stored = uiPrefs?.getString(KEY_DRAFTS, null)
+        if (stored != null) {
+            runCatching {
+                val json = JSONObject(stored)
+                json.keys().forEach { key -> map[key] = json.optText(key) }
+            }
+        } else if (!legacy.isNullOrEmpty()) {
+            map[""] = legacy
+        }
+    }
 
-    /** Attachments uploaded but not yet sent (uploadId → display name). */
-    val attachments = MutableStateFlow<List<Pair<String, String>>>(emptyList())
+    /**
+     * Composer text of the OPEN chat, persisted per session (F-47 — one global draft used
+     * to leak chat A's typing into chat B and vanish on New chat). The whole map lives as
+     * JSON in plain prefs; [draft] is the open session's slice.
+     */
+    val draft = MutableStateFlow(draftsMap[sessionId.value].orEmpty())
+
+    /** Attachments picked but not yet sent (F-24: per-chip state, size, thumbnail). */
+    val attachments = MutableStateFlow<List<AttachmentUi>>(emptyList())
 
     /** Model inventory (R1-04) and the owner's pick; survives tab switches. */
     val models = MutableStateFlow<List<ModelOption>>(emptyList())
@@ -103,6 +154,13 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     private val runsBySession = HashMap<String, RunInfo>()
     private val buffers = HashMap<String, StringBuilder>()
 
+    /**
+     * F-21: decisions answered while the current run works — the run summary row's
+     * "· 1 ask". Counted per active run: [onApprovalDecided] bumps it, [onRunStarted]
+     * resets it, [onRunFinished] carries it into the outcome (with the step count).
+     */
+    private var runAsks = 0
+
     /** Last publish time per message id — drives the delta throttle (CHAT-06, [shouldEmit]). */
     private val lastEmitAt = HashMap<String, Long>()
 
@@ -130,13 +188,22 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
             notices.value = emptyList()
         }
         sessionId.value = id
+        // F-47: the composer swaps to THIS chat's own draft (or empties).
+        draft.value = draftsMap[id].orEmpty()
         onSessionChanged?.invoke(id)
         recomputeRunning()
     }
 
     fun setDraft(value: String) {
         draft.value = value
-        uiPrefs?.edit()?.putString(KEY_DRAFT, value)?.apply()
+        setDraftFor(sessionId.value, value)
+    }
+
+    /** F-47: write one chat's slice of the drafts map (apply() is async/cheap). */
+    private fun setDraftFor(session: String, value: String) {
+        if (draftsMap[session] == value) return
+        if (value.isEmpty()) draftsMap.remove(session) else draftsMap[session] = value
+        uiPrefs?.edit()?.putString(KEY_DRAFTS, JSONObject(draftsMap as Map<String, String>).toString())?.apply()
     }
 
     fun onSendRequested(text: String) {
@@ -185,6 +252,9 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         buffers.clear()
         lastEmitAt.clear()
         notices.value = emptyList() // the laptop owns the transcript; Buddy lines are memory-only
+        // F-32: the reload is the laptop's word that the run's calls are settled — a chip
+        // left open by a missed `tool.result` must not keep spinning under the reply group.
+        closeAllOpenToolCalls()
         val array = JSONArray(body)
         val rows = (0 until array.length()).map { index ->
             val row = array.getJSONObject(index)
@@ -210,6 +280,37 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         if (confirmed) attachments.value = emptyList() // the laptop holds them now
     }
 
+    // ---- F-24: the attachment chips' state machine ----
+
+    /** The owner picked a file: the chip appears UPLOADING immediately. */
+    fun addUploadingAttachment(name: String, sizeBytes: Long, localUri: String): String {
+        val key = "att-${System.nanoTime()}"
+        attachments.value = attachments.value + AttachmentUi(
+            key = key,
+            name = name,
+            sizeBytes = sizeBytes,
+            state = AttachmentState.UPLOADING,
+            localUri = localUri,
+        )
+        return key
+    }
+
+    fun markAttachmentReady(key: String, uploadId: String) {
+        attachments.value = attachments.value.map {
+            if (it.key == key) it.copy(state = AttachmentState.READY, uploadId = uploadId) else it
+        }
+    }
+
+    fun markAttachmentFailed(key: String) {
+        attachments.value = attachments.value.map {
+            if (it.key == key) it.copy(state = AttachmentState.FAILED) else it
+        }
+    }
+
+    fun removeAttachment(key: String) {
+        attachments.value = attachments.value.filterNot { it.key == key }
+    }
+
     fun loadSessions(body: String) {
         val array = JSONArray(body)
         sessions.value = (0 until array.length()).map { index ->
@@ -223,12 +324,15 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     }
 
     fun newChat() {
+        // F-47: New chat clears only ITS OWN (the empty session's) draft — chat A's
+        // typing stays in chat A and comes back when the owner reopens it.
+        setDraftFor("", "")
         selectSession("")
         messages.value = emptyList()
         buffers.clear()
         lastEmitAt.clear()
         notices.value = emptyList()
-        setDraft("")
+        draft.value = ""
     }
 
     /** Live tool activity for the "Buddy is working" line (mirrors the desktop activity peek). */
@@ -288,6 +392,18 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         }
     }
 
+    /**
+     * F-32: close every open call with a neutral timestamp — used when a run ends and when
+     * a transcript reload lands. A chip that keeps ⟳ after its run is over is a lie; the
+     * laptop's own reload is the proof the run's calls are done.
+     */
+    private fun closeAllOpenToolCalls() {
+        val now = System.currentTimeMillis()
+        toolCalls.value = toolCalls.value.map { call ->
+            if (call.isOpen) call.copy(endedAtMs = now) else call
+        }
+    }
+
     fun onRunStarted(payload: JSONObject) {
         val session = payload.optText("sessionId").ifEmpty { sessionId.value }
         if (session.isNotEmpty()) {
@@ -298,6 +414,7 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
             // resets the chip line — the new run's calls replace the old run's.
             outcome.value = null
             toolCalls.value = emptyList()
+            runAsks = 0
         }
         if (sessionId.value.isEmpty() && session.isNotEmpty()) selectSession(session)
         recomputeRunning()
@@ -344,6 +461,20 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         return updated
     }
 
+    /**
+     * F-21: an `approval.decided` event while this chat's run is active — the owner was
+     * ASKED and answered once. Only decisions with a matching run count (unattributed
+     * decisions — desktop-origin, blank run id — count too while a run is live here,
+     * because the compact card the owner just answered belongs to it).
+     */
+    fun onApprovalDecided(payload: JSONObject) {
+        if (runsBySession.isEmpty()) return
+        val decisionRun = payload.optText("run_id").ifBlank { payload.optText("runId") }
+        val activeRunId = runsBySession[sessionId.value]?.runId.orEmpty()
+        if (decisionRun.isNotBlank() && activeRunId.isNotBlank() && decisionRun != activeRunId) return
+        runAsks += 1
+    }
+
     fun onRunFinished(payload: JSONObject) {
         val session = payload.optText("sessionId")
         // NTF-06: the first completed run is the moment notifications have proven their
@@ -357,7 +488,8 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         if (session.isEmpty() || session == sessionId.value) {
             // WORK-09: remember how this chat's run ended — the transcript shows a done/
             // failure/stopped row and the mascot reads its mood from it. `finishedAtMs` is
-            // the receipt time; the payload itself carries no timestamp.
+            // the receipt time; the payload itself carries no timestamp. F-21: the run's
+            // step and ask counts ride along — the summary row says "· 9 steps · 1 ask".
             outcome.value = RunOutcome(
                 sessionId = session.ifEmpty { sessionId.value },
                 status = when (payload.optText("status")) {
@@ -368,7 +500,10 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
                 finishedAtMs = System.currentTimeMillis(),
                 error = payload.optText("error"),
                 startedAtMs = startedAtMs,
+                steps = toolCalls.value.size,
+                asks = runAsks,
             )
+            runAsks = 0
             // The laptop owns the truth (final text, splits, errors) — refetch on next poll.
             // Another session finishing must not touch this chat's buffers or working row.
             // The final flush publishes whatever the throttle still held (regardless of the
@@ -377,6 +512,9 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
             buffers.clear()
             lastEmitAt.clear()
             _thinking.value = null
+            // F-32: the run is over — any call the host never answered closes now, so the
+            // chip line shows ✓ instead of spinning forever under the finished reply group.
+            closeAllOpenToolCalls()
         }
         recomputeRunning()
     }
@@ -439,5 +577,6 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
 
     private companion object {
         const val KEY_DRAFT = "composer_draft"
+        const val KEY_DRAFTS = "composer_drafts_by_session"
     }
 }

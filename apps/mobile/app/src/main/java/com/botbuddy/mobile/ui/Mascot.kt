@@ -9,14 +9,18 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -63,7 +67,15 @@ import kotlin.math.sqrt
  * stated in words by the composable beside it.
  */
 @Composable
-fun BuddyMascot(mood: Mood, size: Dp, animated: Boolean, modifier: Modifier = Modifier) {
+fun BuddyMascot(
+    mood: Mood,
+    size: Dp,
+    animated: Boolean,
+    modifier: Modifier = Modifier,
+    // F-28: the welcome mascot is tappable — a tap plays a spring hop. Null = not
+    // interactive (avatars beside replies stay inert). Respects remove-animations.
+    onClick: (() -> Unit)? = null,
+) {
     val context = LocalContext.current
     val systemAnimations = remember {
         runCatching {
@@ -142,13 +154,33 @@ fun BuddyMascot(mood: Mood, size: Dp, animated: Boolean, modifier: Modifier = Mo
         }
     }
 
-    Canvas(modifier = modifier.size(size)) {
+    // F-28: the welcome hop — one spring bounce per tap (monotonically rising trigger so
+    // repeated taps replay), skipped entirely when the system animations are off.
+    val hop = remember { Animatable(0f) }
+    var hopTrigger by remember { mutableStateOf(0) }
+    LaunchedEffect(hopTrigger, anim) {
+        if (hopTrigger > 0 && anim) {
+            hop.snapTo(0f)
+            hop.animateTo(1f, spring(dampingRatio = 0.45f, stiffness = 380f))
+            hop.snapTo(0f)
+        }
+    }
+
+    val drawModifier = if (onClick != null) {
+        modifier
+            .size(size)
+            .clickable { hopTrigger = hopTrigger + 1; onClick() }
+    } else {
+        modifier.size(size)
+    }
+    Canvas(modifier = drawModifier) {
         // Animated values are read only inside this draw lambda, so an animated mascot
         // invalidates drawing — never composition.
         val u = this.size.minDimension / 100f
         val bobPx = (bob?.value ?: 0f) * u * 2f // plan §5.4: bob amplitude ±2 % of the box
         val bouncePx = bounce.value * u
-        translate(top = bobPx + bouncePx) {
+        val hopPx = -hop.value * u * 12f // the hop lifts Buddy ~12 % of his box
+        translate(top = bobPx + bouncePx + hopPx) {
             drawBuddy(mood, u, blinkValue = blink?.value ?: 1f, pulseValue = pulse?.value ?: 0f, mouthValue = 1f - (mouth?.value ?: 0f))
         }
     }

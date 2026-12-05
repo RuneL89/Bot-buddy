@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -61,10 +63,12 @@ import com.botbuddy.mobile.data.DecisionUi
 import com.botbuddy.mobile.data.HoldConfirm
 import com.botbuddy.mobile.data.approvalStatusLine
 import com.botbuddy.mobile.data.classInWords
+import com.botbuddy.mobile.data.decisionTitle
 import com.botbuddy.mobile.data.expiryLine
 import com.botbuddy.mobile.data.expiryUrgent
 import com.botbuddy.mobile.data.factsFor
 import com.botbuddy.mobile.data.isHighStakes
+import com.botbuddy.mobile.data.sessionRelativeTime
 import com.botbuddy.mobile.ui.theme.success
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.withFrameMillis
@@ -342,13 +346,16 @@ internal fun prettyJson(argsJson: String): String = runCatching {
 /** One decided card collapsed to a single trail line (APPR-06): "✓ You approved · 14:32". */
 @Composable
 fun DecisionTrailRow(decision: DecisionUi) {
+    // F-19: verb-phrase headline + class words — a raw `mcp__…` identifier never shows;
+    // the time is relative-or-today (the drawer's vocabulary: 14:32 / Yesterday / Mon).
+    val when_ = sessionRelativeTime(decision.decidedAt).ifBlank { formatDecisionTime(decision.decidedAt) }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp)
             .semantics {
-                contentDescription = "${decision.verb} ${decision.toolName} at ${formatDecisionTime(decision.decidedAt)}"
+                contentDescription = "${decision.verb} ${decision.displayTitle} at $when_"
             },
     ) {
         Text(
@@ -367,11 +374,11 @@ fun DecisionTrailRow(decision: DecisionUi) {
         Spacer(Modifier.width(8.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                "${decision.verb} · ${formatDecisionTime(decision.decidedAt)}",
+                "${decision.verb} · ${decision.displayTitle}${if (when_.isNotBlank()) " · $when_" else ""}",
                 style = MaterialTheme.typography.bodySmall,
             )
             Text(
-                decision.toolName.ifBlank { "approval" },
+                classInWords(decision.actionClass),
                 style = MaterialTheme.typography.labelSmall,
                 color = classTone(decision.actionClass),
                 maxLines = 1,
@@ -438,7 +445,14 @@ fun DecisionSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp),
+                .padding(bottom = 24.dp)
+                // F-15: the sheet's last buttons must clear the system navigation bar, and
+                // the sheet must climb above the keyboard when it opens.
+                .navigationBarsPadding()
+                .imePadding()
+                // F-16: several pending cards exceed the sheet's height — the last card's
+                // buttons must be REACHABLE, so the content scrolls.
+                .verticalScroll(rememberScrollState()),
         ) {
             Text(
                 if (pending.size == 1) "1 decision needs you" else "${pending.size} decisions need you",
@@ -474,7 +488,9 @@ fun AlwaysAllowDialogV2(approval: ApprovalUi, onHoldConfirmed: () -> Unit, onDis
         text = {
             Column {
                 Text(
-                    "Buddy will do this without asking again. You can undo it in Desktop ▸ Settings ▸ Rules.",
+                    // F-20: truthful copy — the phone has no rules surface yet, so the
+                    // dialog must not promise an undo path that does not exist.
+                    "Buddy will do this without asking again. This creates a standing rule. It cannot be removed yet.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

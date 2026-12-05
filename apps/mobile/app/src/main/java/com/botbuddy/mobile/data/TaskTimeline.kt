@@ -74,7 +74,13 @@ fun timelineRows(
             id = "run-$id-$index",
             kind = TimelineRowKind.RUN,
             status = run.optText("status").ifEmpty { "unknown" },
-            title = if (run.optText("mode").isEmpty()) "Run" else "Run · ${run.optText("mode")}",
+            // F-40: the model joins the mode when the run was started with a named one
+            // ("Run · guarded · deepseek/deepseek-chat") — TASK-03's parity note.
+            title = buildString {
+                append("Run")
+                if (run.optText("mode").isNotEmpty()) append(" · ${run.optText("mode")}")
+                if (run.optText("model").isNotEmpty()) append(" · ${run.optText("model")}")
+            },
             detail = run.optText("error_text"),
             startedAtMs = started,
             endedAtMs = ended,

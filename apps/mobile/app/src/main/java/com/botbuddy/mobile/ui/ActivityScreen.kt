@@ -32,6 +32,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -47,6 +48,7 @@ import com.botbuddy.mobile.data.formatToolDuration
 import com.botbuddy.mobile.data.groupActivityByRun
 import com.botbuddy.mobile.ui.theme.success
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * Activity log v2 (R3-03, TASK-01/05/07): the feed the laptop persists, read as a record
@@ -56,6 +58,7 @@ import kotlinx.coroutines.Dispatchers
  */
 
 /** What Buddy is doing: tool calls, results, approvals, tasks, screenshots — all laptop-side. */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun ActivityScreen(
     store: ConnectionStore,
@@ -64,6 +67,7 @@ fun ActivityScreen(
     linkLive: Boolean = true,
     pendingCount: Int = 0,
     onOpenDecisions: () -> Unit = {},
+    onBack: () -> Unit = {},
 ) {
     val items by activity.items.collectAsState()
     // taskIds: "details" toggles per entry — a set so several can be open at once.
@@ -76,35 +80,77 @@ fun ActivityScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        kotlinx.coroutines.withContext(Dispatchers.IO) {
-            runCatching { activity.load(api.request("/activity?limit=120")) }
+    // F-11: the load failure is a state (never a blank screen), the link's return
+    // re-fetches without leaving the screen, and a pull reloads.
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var refreshing by remember { mutableStateOf(false) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    suspend fun refresh() = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        try {
+            activity.load(api.request("/activity?limit=120"))
+            loadError = null
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (throwable: Exception) {
+            loadError = throwable.message ?: "couldn't reach the laptop"
         }
     }
+
+    LaunchedEffect(Unit) { refresh() }
+    LaunchedEffect(linkLive) { if (linkLive) refresh() }
 
     // Grouping is pure (JVM-tested): run cards newest-first, standalone rows merged in.
     val groups = remember(items) { groupActivityByRun(items) }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         // Shared shell header (sprint 8) — Activity is a Hub sub-screen now, still full-screen.
-        ShellTopBar(title = "Activity", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions)
+        ShellTopBar(title = "Activity", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions, onBack = onBack)
         Text(
             "What Buddy did on the laptop",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(10.dp))
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
-            items(groups, key = { it.key }) { group ->
-                ActivityGroupCard(
-                    group = group,
-                    api = api,
-                    nowMs = nowMs,
-                    expandedKeys = expandedKeys,
-                    onToggle = { key ->
-                        expandedKeys = if (key in expandedKeys) expandedKeys - key else expandedKeys + key
-                    },
+        when {
+            loadError != null -> {
+                Text(
+                    "Couldn't load the activity feed — $loadError",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
                 )
+                Spacer(Modifier.height(6.dp))
+                androidx.compose.material3.OutlinedButton(onClick = { scope.launch { refresh() } }) { Text("Retry") }
+            }
+            items.isEmpty() -> Text(
+                "Nothing done yet — Buddy's work will land here as it happens.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            else -> Unit
+        }
+        androidx.compose.material3.pulltorefresh.PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = {
+                scope.launch {
+                    refreshing = true
+                    refresh()
+                    refreshing = false
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+                items(groups, key = { it.key }) { group ->
+                    ActivityGroupCard(
+                        group = group,
+                        api = api,
+                        nowMs = nowMs,
+                        expandedKeys = expandedKeys,
+                        onToggle = { key ->
+                            expandedKeys = if (key in expandedKeys) expandedKeys - key else expandedKeys + key
+                        },
+                    )
+                }
             }
         }
     }
@@ -157,6 +203,8 @@ private fun ActivityRow(entry: ActivityEntry, api: ApiClient, nowMs: Long, expan
             .padding(vertical = 2.dp)
             .semantics {
                 contentDescription = "${entry.phrase}. ${activityRelativeTime(entry.item.ts, nowMs)}"
+                // F-38: the expand/collapse state is announced, not only visible.
+                stateDescription = if (expanded) "expanded" else "collapsed"
             },
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -208,14 +256,39 @@ private fun ScreenshotImage(file: String, api: ApiClient) {
     val loader = remember(api) {
         coil.ImageLoader.Builder(context).okHttpClient(api.imageClient).build()
     }
+    // F-37: a tap opens the screenshot FULL SCREEN (same viewer pattern the run card's
+    // thumbnail uses — authenticated, tap or Back closes).
+    var fullscreen by remember(file) { mutableStateOf(false) }
     AsyncImage(
         model = ImageRequest.Builder(context)
             .data(api.screenshotUrl(file))
             .crossfade(true)
             .build(),
         imageLoader = loader,
-        contentDescription = "Screenshot",
+        contentDescription = "Screenshot — tap to view full screen",
         contentScale = ContentScale.FillWidth,
-        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { fullscreen = true },
     )
+    if (fullscreen) {
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { fullscreen = false },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(api.screenshotUrl(file))
+                    .crossfade(true)
+                    .build(),
+                imageLoader = loader,
+                contentDescription = "Screenshot, full screen",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable { fullscreen = false },
+            )
+        }
+    }
 }

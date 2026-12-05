@@ -77,6 +77,37 @@ fun filterSessions(sessions: List<SessionUi>, query: String): List<SessionUi> {
 }
 
 /**
+ * F-45: titles that 2+ sessions share — exactly the rows that are indistinguishable in
+ * the drawer and get a first-line subtitle. Blank titles don't count (they already show
+ * as "Untitled chat" + their time).
+ */
+fun duplicateTitles(sessions: List<SessionUi>): Set<String> {
+    val seen = HashMap<String, Int>()
+    for (session in sessions) {
+        val title = session.title.trim()
+        if (title.isEmpty()) continue
+        seen[title] = (seen[title] ?: 0) + 1
+    }
+    return seen.filterValues { it > 1 }.keys
+}
+
+/**
+ * F-45: the chat's first real line — any role, placeholder sentinels skipped — as the
+ * drawer's disambiguating subtitle under a duplicated title. "" when nothing reads.
+ */
+fun firstChatLine(messagesBody: String): String {
+    val array = runCatching { JSONArray(messagesBody) }.getOrNull() ?: return ""
+    for (index in 0 until array.length()) {
+        val row = array.optJSONObject(index) ?: continue
+        if (row.optBoolean("pending")) continue
+        val content = row.optText("content").trim()
+        if (content.isEmpty() || content == PLACEHOLDER_TEXT) continue
+        return content.lines().firstOrNull { it.isNotBlank() }?.take(60) ?: ""
+    }
+    return ""
+}
+
+/**
  * R3-07 bot switcher: which bot id drives this phone. The stored choice wins while that
  * bot still exists; anything else (fresh pairing, bot removed, first launch) resolves to
  * the laptop's first bot, and an empty laptop list resolves to "" (nothing to drive yet).

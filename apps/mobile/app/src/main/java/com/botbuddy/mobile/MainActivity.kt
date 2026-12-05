@@ -7,7 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -57,6 +57,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.botbuddy.mobile.data.AppGraph
 import com.botbuddy.mobile.data.ApprovalUi
+import com.botbuddy.mobile.data.isFinished
 import com.botbuddy.mobile.ui.AboutScreen
 import com.botbuddy.mobile.ui.ActivityScreen
 import com.botbuddy.mobile.ui.AlwaysAllowDialogV2
@@ -66,6 +67,7 @@ import com.botbuddy.mobile.ui.CodingScreen
 import com.botbuddy.mobile.ui.DecisionSheet
 import com.botbuddy.mobile.ui.HubScreen
 import com.botbuddy.mobile.ui.HubSettingsScreen
+import com.botbuddy.mobile.ui.hapticAlert
 import com.botbuddy.mobile.ui.LaptopScreen
 import com.botbuddy.mobile.ui.PairScreen
 import com.botbuddy.mobile.ui.RemoteScreen
@@ -74,6 +76,7 @@ import com.botbuddy.mobile.ui.StatusScreen
 import com.botbuddy.mobile.ui.TasksScreen
 import com.botbuddy.mobile.ui.theme.BotBuddyTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -101,7 +104,13 @@ class MainActivity : ComponentActivity() {
         // cold start one continuous navy surface. Static by design; no exit animation.
         installSplashScreen()
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        // F-14: the app has NO light theme — dark transparent system bars on every device,
+        // instead of the default auto style that followed the SYSTEM theme and put a light
+        // #DDDDDF navigation bar under the dark app on light-theme phones.
+        enableEdgeToEdge(
+            statusBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         AppGraph.init(this)
         // NTF-06 (see maybeAskForNotifications): the prompt fires the moment the first
         // successful reply lands while the app is on screen. If it lands in the
@@ -111,8 +120,16 @@ class MainActivity : ComponentActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 AppGraph.permissionPromptNeeded.collect { needed ->
                     if (needed) {
-                        AppGraph.permissionPromptNeeded.value = false
+                        AppGraph.consumeNotificationPrompt()
                         maybeAskForNotifications()
+                    }
+                }
+                // F-35: the battery-optimisation ask fires on ITS gate now — the first
+                // completed run — not at pairing.
+                AppGraph.batteryPromptNeeded.collect { needed ->
+                    if (needed) {
+                        AppGraph.consumeBatteryPrompt()
+                        askForBatteryExemption()
                     }
                 }
             }
@@ -135,10 +152,12 @@ class MainActivity : ComponentActivity() {
         val requested = navTarget(intent)
         // Consume it: a later recreation (rotation, process restore) must not replay the jump.
         intent?.action = null
+        intent?.data = null
         intent?.removeExtra(NavTargets.EXTRA_TAB)
         intent?.removeExtra(NavTargets.EXTRA_SESSION)
         intent?.removeExtra(NavTargets.EXTRA_TASK)
         intent?.removeExtra(NavTargets.EXTRA_ROUTINE)
+        intent?.removeExtra(NavTargets.EXTRA_APPROVAL)
         // "New chat" from a shortcut outranks reopening the last conversation.
         if (requested == NavTargets.ACTION_NEW_CHAT) AppGraph.store.lastSessionId = ""
         navRequest.value = navSeq.incrementAndGet() to requested
@@ -169,35 +188,42 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * A notification names a specific item first (conversation, task, routine), then a tab;
-     * a shortcut names an action. The whole matrix lives in NavTargets so every entry point
+     * A notification names a specific item first (conversation, decision, task, routine),
+     * then a tab; a shortcut names an action; a botbuddy:// link (F-29) parses like the
+     * notification it mirrors. The whole matrix lives in NavTargets so every entry point
      * parses identically.
      */
-    private fun navTarget(intent: Intent?): String? = NavTargets.parseNavTarget(
-        action = intent?.action,
-        session = intent?.getStringExtra(NavTargets.EXTRA_SESSION),
-        tab = intent?.getStringExtra(NavTargets.EXTRA_TAB),
-        task = intent?.getStringExtra(NavTargets.EXTRA_TASK),
-        routine = intent?.getStringExtra(NavTargets.EXTRA_ROUTINE),
-    )
+    private fun navTarget(intent: Intent?): String? {
+        // F-29: the botbuddy://approval/<id> VIEW link — same target as its notification.
+        NavTargets.parseDeepLink(intent?.dataString)?.let { return it }
+        return NavTargets.parseNavTarget(
+            action = intent?.action,
+            session = intent?.getStringExtra(NavTargets.EXTRA_SESSION),
+            tab = intent?.getStringExtra(NavTargets.EXTRA_TAB),
+            task = intent?.getStringExtra(NavTargets.EXTRA_TASK),
+            routine = intent?.getStringExtra(NavTargets.EXTRA_ROUTINE),
+            approval = intent?.getStringExtra(NavTargets.EXTRA_APPROVAL),
+        )
+    }
 
     /**
-     * Start the link service, offer battery exemption once, and catch up on the
-     * notification prompt if a first success was delivered while this activity was
-     * closed (NTF-06 — the gate was raised in a process that is now gone).
+     * Start the link service and catch up on the notification prompt if a first success
+     * was delivered while this activity was closed (NTF-06 — the gate was raised in a
+     * process that is now gone). F-35: NO battery dialog at pairing — that ask moved to
+     * the first-completed-run gate (see the STARTED collector in onCreate).
      */
     private fun onPaired() {
         ContextCompat.startForegroundService(this, Intent(this, LiveService::class.java))
         maybeAskForNotifications()
-        val prefs = getSharedPreferences("botbuddy_flags", MODE_PRIVATE)
-        if (!prefs.getBoolean("battery_asked", false)) {
-            prefs.edit().putBoolean("battery_asked", true).apply()
-            runCatching {
-                startActivity(
-                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
-                        .setData(Uri.parse("package:$packageName")),
-                )
-            }
+    }
+
+    /** F-35: the system battery-exemption screen, launched from its own gate. */
+    private fun askForBatteryExemption() {
+        runCatching {
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    .setData(Uri.parse("package:$packageName")),
+            )
         }
     }
 
@@ -245,6 +271,23 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
     // R0-03: the id a deep link wants emphasized in Tasks/Routines (not a detail view).
     var focusId by remember { mutableStateOf<String?>(null) }
     val conn by AppGraph.live.conn.collectAsState()
+    // F-13: a cold start and every link drop get a 4 s connecting grace — no offline
+    // banner and a neutral mascot while the reconnect loop has a fair chance (its first
+    // attempt lands within ~1.5 s); past the grace the honest offline state returns, and
+    // the raw address stays where it belongs (Hub ▸ Laptop ▸ Connection details).
+    var connecting by remember { mutableStateOf(true) }
+    androidx.compose.runtime.LaunchedEffect(conn) {
+        if (conn.live) {
+            connecting = false
+        } else {
+            connecting = true
+            kotlinx.coroutines.delay(CONNECTING_GRACE_MS)
+            connecting = false
+        }
+    }
+    // What the screens present: during the grace the link is not yet "down" — mascots and
+    // run cards stay neutral instead of flashing the dash-eyed offline face on every launch.
+    val uiConn = if (connecting) conn.copy(live = true) else conn
     val pending by AppGraph.approvals.pending.collectAsState()
     // R2-05 (STAT-02): the laptop-wide autonomy pause, banner on every tab.
     val autonomyPaused by AppGraph.chat.autonomyPaused.collectAsState()
@@ -263,8 +306,12 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
     }
 
     // Back never exits the app (NAV-02): from a Hub sub-screen it returns to the Hub; from
-    // a bottom tab the event is consumed and nothing happens.
-    BackHandler {
+    // a bottom tab the event is consumed and nothing happens. F-26: the predictive handler
+    // plays the system's back animation on API 34+ (manifest enableOnBackInvokedCallback)
+    // and commits the in-app navigation on gesture completion; a cancelled gesture sends
+    // nothing (the flow throws CancellationException and the tab stays).
+    PredictiveBackHandler { flow ->
+        flow.collect { }
         tab = Destinations.backTarget(tab)
     }
 
@@ -338,6 +385,24 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                 focusId = target.removePrefix(NavTargets.ROUTINE_PREFIX)
                 Destinations.ROUTINES
             }
+            // F-29: an approval notification/deep link opens THAT card's decision sheet —
+            // the pending list first (one refresh so a cold start is right); a card that
+            // is gone (decided/expired) lands on the Approvals screen instead.
+            target.startsWith(NavTargets.APPROVAL_PREFIX) -> {
+                val id = target.removePrefix(NavTargets.APPROVAL_PREFIX)
+                focusId = id
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        AppGraph.approvals.load(AppGraph.api.request("/approvals"))
+                    }
+                }
+                if (AppGraph.approvals.pending.value.any { it.id == id }) {
+                    decisionsOpen = true
+                    tab // the sheet opens over wherever the owner is
+                } else {
+                    Destinations.APPROVALS
+                }
+            }
             // Bare tab names ("approvals", "activity", …) resolve through the pure map —
             // the deep-link strings keep working across the IA change (R3-01).
             else -> Destinations.resolveTarget(target)
@@ -357,6 +422,15 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
     // bottom bar steps aside while typing. Without this, Android 15's enforced edge-to-edge lets
     // the IME draw over the attach/model row and the navigation.
     val imeVisible = WindowInsets.isImeVisible
+    // F-30: the running pill's source — unfinished runs across ALL sessions (empty-keyed
+    // orphans excluded), and the jump every pill shares. Provided once for the shell.
+    val runStates by AppGraph.runs.states.collectAsState()
+    val runningCount = remember(runStates) {
+        runStates.values.count { !it.status.isFinished && it.sessionId.isNotEmpty() }
+    }
+    androidx.compose.runtime.CompositionLocalProvider(
+        com.botbuddy.mobile.ui.LocalRunningRuns provides (runningCount to { tab = Destinations.TASKS }),
+    ) {
     Scaffold(
         modifier = Modifier.imePadding(),
         containerColor = MaterialTheme.colorScheme.background,
@@ -390,7 +464,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
             // state, so no screen can forget it. It persists until the link is live again;
             // there is no fake dismiss (reconnection is automatic, the Hub's Laptop section
             // has the controls).
-            if (!conn.live) OfflineBanner(detail = conn.detail)
+            if (!conn.live && !connecting) OfflineBanner(onRetry = { AppGraph.live.reconnectNow() })
             // R2-05 (STAT-02, plan §3.3): autonomy paused is a red banner on every screen,
             // with the one action that fixes it.
             if (autonomyPaused) AutonomyBanner(onResume = { AppGraph.setAutonomyPaused(false) })
@@ -406,7 +480,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             chat = AppGraph.chat,
                             runs = AppGraph.runs,
                             store = AppGraph.store,
-                            conn = conn,
+                            conn = uiConn,
                             approvals = AppGraph.approvals,
                             onToast = { toast = it },
                             // The alert mascot's line opens Approvals (plan §4.1) — a Hub
@@ -418,14 +492,15 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             tasksStore = AppGraph.tasks,
                             onToast = { toast = it },
                             focusId = focusId,
-                            linkLive = conn.live,
+                            linkLive = uiConn.live,
                             pendingCount = pending.size,
                             onOpenDecisions = { decisionsOpen = true },
                             // TASK-03: Take control navigates here — the round trip's far side.
                             onOpenRemote = { tab = Destinations.REMOTE },
                         )
                         Destinations.HUB -> HubScreen(
-                            linkLive = conn.live,
+                            api = AppGraph.api,
+                            linkLive = uiConn.live,
                             pending = pending,
                             activityCount = activityItems.size,
                             onOpenDecisions = { decisionsOpen = true },
@@ -436,40 +511,47 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             approvals = AppGraph.approvals,
                             activity = AppGraph.activity,
                             onToast = { toast = it },
-                            linkLive = conn.live,
+                            linkLive = uiConn.live,
                             onOpenDecisions = { decisionsOpen = true },
+                            onBack = { tab = Destinations.HUB },
                         )
                         Destinations.ACTIVITY -> ActivityScreen(
                             store = AppGraph.store,
                             api = AppGraph.api,
                             activity = AppGraph.activity,
-                            linkLive = conn.live,
+                            linkLive = uiConn.live,
                             pendingCount = pending.size,
                             onOpenDecisions = { decisionsOpen = true },
+                            onBack = { tab = Destinations.HUB },
                         )
                         Destinations.LAPTOP -> LaptopScreen(
                             store = AppGraph.store,
                             api = AppGraph.api,
-                            conn = conn,
+                            conn = uiConn,
                             approvals = AppGraph.approvals,
-                            linkLive = conn.live,
+                            linkLive = uiConn.live,
                             pending = pending,
                             onOpenDecisions = { decisionsOpen = true },
                             onUnpair = onUnpair,
+                            onBack = { tab = Destinations.HUB },
                         )
                         Destinations.SETTINGS -> HubSettingsScreen(
                             api = AppGraph.api,
-                            linkLive = conn.live,
+                            linkLive = uiConn.live,
                             pendingCount = pending.size,
                             onOpenDecisions = { decisionsOpen = true },
+                            onBack = { tab = Destinations.HUB },
                         )
                         Destinations.ROUTINES -> RoutinesScreen(
                             api = AppGraph.api,
                             onToast = { toast = it },
                             focusId = focusId,
-                            linkLive = conn.live,
+                            linkLive = uiConn.live,
                             pendingCount = pending.size,
                             onOpenDecisions = { decisionsOpen = true },
+                            onBack = { tab = Destinations.HUB },
+                            // F-34: routine.started/paused/finished mutate the store's list live.
+                            routinesStore = AppGraph.routines,
                         )
                         Destinations.CODING -> CodingScreen(
                             api = AppGraph.api,
@@ -480,24 +562,27 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                                 focusId = taskId
                                 tab = Destinations.TASKS
                             },
-                            linkLive = conn.live,
+                            linkLive = uiConn.live,
                             pendingCount = pending.size,
                             onOpenDecisions = { decisionsOpen = true },
+                            onBack = { tab = Destinations.HUB },
                         )
                         Destinations.REMOTE -> RemoteScreen(
                             api = AppGraph.api,
                             tasks = AppGraph.tasks,
                             onToast = { toast = it },
-                            linkLive = conn.live,
+                            linkLive = uiConn.live,
                             pendingCount = pending.size,
                             onOpenDecisions = { decisionsOpen = true },
+                            onBack = { tab = Destinations.HUB },
                         )
                         Destinations.ABOUT -> AboutScreen(
                             store = AppGraph.store,
                             api = AppGraph.api,
-                            linkLive = conn.live,
+                            linkLive = uiConn.live,
                             pendingCount = pending.size,
                             onOpenDecisions = { decisionsOpen = true },
+                            onBack = { tab = Destinations.HUB },
                         )
                     }
                 }
@@ -515,6 +600,16 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                 }
             }
         }
+    }
+    }
+
+    // F-28: a decision APPEARED while the owner is in the app (pending 0 → n) — the wrist
+    // tap replaces the suppressed heads-up notification. Fires only on the 0→n edge.
+    val view = androidx.compose.ui.platform.LocalView.current
+    var lastPendingCount by remember { mutableStateOf(0) }
+    androidx.compose.runtime.LaunchedEffect(pending.size) {
+        if (pending.size > 0 && lastPendingCount == 0) view.hapticAlert()
+        lastPendingCount = pending.size
     }
 
     // The shell's decision sheet: every pending card with full actions (identical cards,
@@ -544,20 +639,21 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
 }
 
 /**
- * STAT-01: the shell-level offline banner — slim, muted surface, Warn dot. It shows
- * whenever the SSE link is not live (connecting or down) with the connection's own detail
- * string, and disappears on its own when the link comes back. Not dismissible on purpose:
- * nothing the owner can do here works better than the automatic reconnect, and hiding the
- * state would be STAT-01 again. TalkBack reads it as "Offline" plus the message.
+ * STAT-01 / F-13: the shell-level offline banner — slim, muted surface, Warn dot. It
+ * shows only after the connecting grace has passed (the banner no longer flashes on
+ * every cold start) and says what is wrong in words: "Can't reach your laptop". The raw
+ * connection detail (a socket address) belongs in Hub ▸ Laptop ▸ Connection details, not
+ * in a top-of-screen banner. Retry forces a reconnect now instead of waiting out the
+ * backoff. TalkBack reads it as "Offline" plus the message and the button.
  */
 @Composable
-private fun OfflineBanner(detail: String) {
+private fun OfflineBanner(onRetry: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .semantics { contentDescription = "Offline" }
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 16.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -568,12 +664,16 @@ private fun OfflineBanner(detail: String) {
                 .background(MaterialTheme.colorScheme.tertiary),
         )
         Text(
-            "Offline — Buddy may still be working on the laptop · $detail",
+            "Can't reach your laptop — Buddy may still be working there",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
+        androidx.compose.material3.TextButton(onClick = onRetry) {
+            Text("Retry")
+        }
     }
 }
 
@@ -607,3 +707,6 @@ private fun AutonomyBanner(onResume: () -> Unit) {
         }
     }
 }
+
+/** F-13: how long the shell waits after launch or a link drop before calling it offline. */
+private const val CONNECTING_GRACE_MS = 4_000L

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,6 +23,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,11 +58,12 @@ import com.botbuddy.mobile.data.displayStatus
 import com.botbuddy.mobile.data.formatToolDuration
 import com.botbuddy.mobile.data.humaniseToolName
 import com.botbuddy.mobile.data.isFinished
-import com.botbuddy.mobile.data.newestScreenshotFile
 import com.botbuddy.mobile.data.progressLine
+import com.botbuddy.mobile.data.screenshotForRun
 import com.botbuddy.mobile.ui.theme.success
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
 /**
@@ -81,7 +84,8 @@ fun RunCardView(
     linkLive: Boolean,
     alert: ApprovalUi?,
     api: ApiClient,
-    onStop: () -> Unit,
+    /** Receives the card's run id — the one Stop cancels THAT run (F-05), never all. */
+    onStop: (runId: String) -> Unit,
     onAskProgress: () -> Unit,
     onOpenAlert: () -> Unit,
 ) {
@@ -96,15 +100,17 @@ fun RunCardView(
             nowMs = System.currentTimeMillis()
         }
     }
-    // Latest screenshot the laptop saved while this run works (R2-01). The host does not
-    // attach screenshots to run events; /activity is the only phone-visible signal, so a
-    // light poll keeps the thumbnail current without a second SSE channel.
+    // Latest screenshot THIS run took (R2-01, F-44): /activity rows are run-tagged now, so
+    // the card filters on its own run id — a screenshot from another run never appears.
+    // The poll runs only while the run is RUNNING (a finished run's thumbnail stops
+    // refreshing and the requests stop entirely).
     var screenshotFile by remember(state.runId) { mutableStateOf("") }
-    LaunchedEffect(state.runId) {
-        while (true) {
+    LaunchedEffect(state.runId, state.status.isFinished) {
+        if (state.status.isFinished) return@LaunchedEffect
+        while (isActive) {
             runCatching {
-                withContext(Dispatchers.IO) { api.request("/activity?limit=60") }
-            }.onSuccess { body -> screenshotFile = newestScreenshotFile(body) }
+                withContext(Dispatchers.IO) { api.request("/activity?limit=120") }
+            }.onSuccess { body -> screenshotFile = screenshotForRun(body, state.runId) }
             delay(15_000)
         }
     }
@@ -241,8 +247,9 @@ fun RunCardView(
                 )
             }
         }
-        // Stop lives on the card, always reachable at 48 dp (plan §4.2) — the session
-        // bar's Stop keeps working for the card-less cases.
+        // Stop lives on the card, always reachable (plan §4.2). F-05: this is THE one Stop —
+        // a labelled pill, 48 dp high, that stops THIS run ("Stop" said what; the unlabelled
+        // 14 dp red square said nothing). The session bar and the composer have no Stop.
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -250,23 +257,16 @@ fun RunCardView(
             Spacer(Modifier.width(42.dp))
             Spacer(Modifier.weight(1f))
             val stopView = androidx.compose.ui.platform.LocalView.current
-            Box(
+            OutlinedButton(
+                onClick = {
+                    stopView.hapticStopFirm()
+                    onStop(state.runId)
+                },
                 modifier = Modifier
-                    .size(48.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable {
-                        stopView.hapticStopFirm()
-                        onStop()
-                    }
+                    .heightIn(min = 48.dp)
                     .semantics { contentDescription = "Stop the run" },
-                contentAlignment = Alignment.Center,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(14.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(MaterialTheme.colorScheme.error),
-                )
+                Text("Stop", color = MaterialTheme.colorScheme.error)
             }
         }
     }

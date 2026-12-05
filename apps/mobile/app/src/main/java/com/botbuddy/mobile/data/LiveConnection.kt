@@ -26,6 +26,7 @@ class LiveConnection(
     private val activity: ActivityStore,
     private val runs: RunStore,
     private val tasks: TasksStore,
+    private val routines: RoutinesStore? = null,
 ) {
 
     val client = OkHttpClient.Builder()
@@ -72,6 +73,16 @@ class LiveConnection(
         call?.cancel()
         thread?.interrupt()
         thread = null
+    }
+
+    /**
+     * F-13: the owner tapped Retry on the offline banner — drop the current attempt and
+     * start a fresh loop with a clean backoff instead of waiting out the next scheduled one.
+     */
+    fun reconnectNow() {
+        val wasRunning = running
+        stop()
+        if (wasRunning) start()
     }
 
     private fun loop() {
@@ -153,7 +164,10 @@ class LiveConnection(
                 "notify" -> chat.onNotify(payload) // CHAT-13: Buddy's own line in the chat
                 "autonomy.changed" -> chat.onAutonomyChanged(payload) // laptop-wide pause flag
                 "approval.created" -> approvals.onCreated(payload)
-                "approval.decided" -> approvals.onDecided(payload)
+                "approval.decided" -> {
+                    approvals.onDecided(payload)
+                    chat.onApprovalDecided(payload) // F-21: the run summary's "· 1 ask" count
+                }
                 "run.event" -> {
                     activity.onRunEvent(payload)
                     chat.onToolEvent(payload) // run errors land here as outcome FAILED (CHAT-12)
@@ -164,9 +178,11 @@ class LiveConnection(
                 // listed explicitly so a renamed event or new payload shows up here, never
                 // as a silent drop (HOST-01).
                 "task.updated" -> tasks.onTaskUpdated(payload) // TASK-08: live, in place
-                "routine.started",
-                "routine.paused",
-                "routine.finished",
+                // F-34: the routine lifecycle lands in the routines store (running marks,
+                // the paused switch) instead of waiting for the screen's next refresh.
+                "routine.started" -> routines?.onRoutineStarted(payload)
+                "routine.paused" -> routines?.onRoutinePaused(payload)
+                "routine.finished" -> routines?.onRoutineFinished(payload)
                 "gmail.newMessage",
                 "event.emitted",
                 -> Unit

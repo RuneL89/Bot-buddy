@@ -55,6 +55,15 @@ class ConnectionStore(context: Context) {
         get() = prefs.getBoolean(KEY_FIRST_REPLY, false)
         set(value) = prefs.edit().putBoolean(KEY_FIRST_REPLY, value).apply()
 
+    /**
+     * F-35: the battery-exemption ask now waits for the first completed run (like the
+     * notification prompt), with its OWN once-per-install flag — pairing itself never
+     * throws a system dialog at the owner.
+     */
+    var batteryPromptSeen: Boolean
+        get() = prefs.getBoolean(KEY_BATTERY_PROMPT, false)
+        set(value) = prefs.edit().putBoolean(KEY_BATTERY_PROMPT, value).apply()
+
     val isPaired: Boolean
         get() = baseUrl.isNotEmpty() && token.isNotEmpty() && deviceId.isNotEmpty()
 
@@ -71,6 +80,7 @@ class ConnectionStore(context: Context) {
         private const val KEY_LAST_SESSION = "last_session_id"
         private const val KEY_ACTIVE_BOT = "active_bot_id"
         private const val KEY_FIRST_REPLY = "first_reply_seen"
+        private const val KEY_BATTERY_PROMPT = "battery_prompt_seen"
         private const val FILE = "botbuddy_connection"
 
         private fun createPrefs(context: Context): SharedPreferences {

@@ -19,7 +19,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -60,6 +64,7 @@ import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.OfficeKind
 import com.botbuddy.mobile.data.docxPlainText
 import com.botbuddy.mobile.data.officeKind
+import com.botbuddy.mobile.data.optText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -156,23 +161,36 @@ fun FilePreviewDialog(path: String, api: ApiClient, onDismiss: () -> Unit) {
                             }
                         }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
-                        Button(onClick = {
-                            // MediaStore insert + write are disk I/O — keep them off the main thread.
-                            scope.launch {
-                                val uri = withContext(Dispatchers.IO) {
-                                    saveToDownloads(context, path.substringAfterLast('\\'), data, mimeFor(path))
+                    // F-15: the action row clears the system navigation bar (the 36 px
+                    // buttons used to sit under it) and both buttons are 48 dp targets.
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .padding(top = 10.dp)
+                            .windowInsetsPadding(WindowInsets.navigationBars),
+                    ) {
+                        Button(
+                            onClick = {
+                                // MediaStore insert + write are disk I/O — keep them off the main thread.
+                                scope.launch {
+                                    val uri = withContext(Dispatchers.IO) {
+                                        saveToDownloads(context, path.substringAfterLast('\\'), data, mimeFor(path))
+                                    }
+                                    savedTo = if (uri != null) "Saved to Downloads" else "Save failed"
                                 }
-                                savedTo = if (uri != null) "Saved to Downloads" else "Save failed"
-                            }
-                        }) { Text(if (savedTo.isEmpty()) "Download" else savedTo) }
-                        OutlinedButton(onClick = {
-                            scope.launch {
-                                val file = File(context.cacheDir, path.substringAfterLast('\\'))
-                                withContext(Dispatchers.IO) { file.writeBytes(data) }
-                                shareFile(context, file, mimeFor(path))
-                            }
-                        }) { Text("Share") }
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) { Text(if (savedTo.isEmpty()) "Download" else savedTo) }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val file = File(context.cacheDir, path.substringAfterLast('\\'))
+                                    withContext(Dispatchers.IO) { file.writeBytes(data) }
+                                    shareFile(context, file, mimeFor(path))
+                                }
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) { Text("Share") }
                     }
                 }
             }
@@ -385,6 +403,26 @@ fun DeliverablesCard(paths: List<String>, api: ApiClient, onOpen: (String) -> Un
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var sharing by remember { mutableStateOf<String?>(null) }
+    // F-09: one POST /files/sizes for the whole card — a row reads "12 KB" next to its
+    // name. Sizes are presentation: a failed/unknown lookup just omits the size.
+    var sizes by remember(paths) { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    LaunchedEffect(paths) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val body = org.json.JSONObject()
+                    .put("paths", org.json.JSONArray(paths.take(20)))
+                val response = org.json.JSONObject(api.request("/files/sizes", "POST", body))
+                val array = response.optJSONArray("sizes") ?: return@runCatching
+                val parsed = mutableMapOf<String, Long>()
+                for (index in 0 until array.length()) {
+                    val row = array.optJSONObject(index) ?: continue
+                    val size = row.optLong("size", 0L)
+                    if (size > 0) parsed[row.optText("path")] = size
+                }
+                sizes = parsed
+            }
+        }
+    }
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
         modifier = Modifier
@@ -413,13 +451,25 @@ fun DeliverablesCard(paths: List<String>, api: ApiClient, onOpen: (String) -> Un
                     Text(fileGlyph(path), style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(end = 8.dp))
                     Column(Modifier.weight(1f)) {
                         Text(name, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(
-                            path.substringBeforeLast(name).ifBlank { path },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            // F-09: the file's size beside the name ("12 KB") when the laptop
+                            // reported one.
+                            com.botbuddy.mobile.data.formatFileSize(sizes[path] ?: 0L).takeIf { it.isNotEmpty() }?.let { size ->
+                                Text(
+                                    size,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(end = 6.dp),
+                                )
+                            }
+                            Text(
+                                path.substringBeforeLast(name).ifBlank { path },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     TextButton(onClick = { onOpen(path) }, enabled = sharing == null) { Text("Open") }
                     TextButton(

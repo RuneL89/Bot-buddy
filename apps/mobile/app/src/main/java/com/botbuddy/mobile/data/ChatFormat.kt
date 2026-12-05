@@ -75,11 +75,92 @@ fun formatToolDuration(ms: Long): String = when {
 }
 
 /**
+ * F-22: the long-press menu's non-selectable time line — "Sent today 14:32", or
+ * "Sent 3 Dec 14:32" once the day is gone; "" when the stamp is unreadable.
+ */
+fun sentTimeHeader(
+    createdAtMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+    zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+    locale: java.util.Locale = java.util.Locale.getDefault(),
+): String {
+    if (createdAtMs <= 0L) return ""
+    val local = java.time.LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(createdAtMs), zone)
+    val today = java.time.LocalDate.ofInstant(java.time.Instant.ofEpochMilli(nowMs), zone)
+    val pattern = if (local.toLocalDate() == today) "'Sent today' HH:mm" else "'Sent' d MMM HH:mm"
+    return java.time.format.DateTimeFormatter.ofPattern(pattern, locale).format(local)
+}
+
+/**
+ * F-09/F-24: a byte count as the owner reads it — "12 KB", "1.2 MB"; whole numbers lose
+ * the decimal, anything under a kilobyte says "bytes".
+ */
+fun formatFileSize(bytes: Long): String = when {
+    bytes <= 0L -> ""
+    bytes < 1_000L -> "$bytes bytes"
+    bytes < 1_000_000L -> {
+        val kb = bytes / 1_000.0
+        if (kb >= 100) "${kb.toInt()} KB" else "%.1f KB".format(kb)
+    }
+    else -> {
+        val mb = bytes / 1_000_000.0
+        if (mb >= 100) "${mb.toInt()} MB" else "%.1f MB".format(mb)
+    }
+}
+
+/** The tool's verb base: MCP prefix stripped, last dot segment, lowercase (see actionPhrase). */
+internal fun toolBaseName(name: String): String {
+    var cleaned = name.trim()
+    if (cleaned.startsWith("mcp__")) {
+        cleaned = cleaned.removePrefix("mcp__")
+        val split = cleaned.lastIndexOf("__")
+        if (split >= 0) cleaned = cleaned.substring(split + 2)
+    }
+    return cleaned.substringAfterLast('.').lowercase()
+}
+
+/**
+ * The chip line's collapsed label (F-32): the run's work as words ("Browsed 8 pages"),
+ * not a tool identifier + "N steps". When every call was the same action the count is
+ * that action's noun; a mixed run says honestly what it did — steps worked through.
+ * The count is the number of tool calls, the same number the old label showed.
+ */
+fun chipLineLabel(calls: List<ToolCallUi>): String {
+    if (calls.isEmpty()) return ""
+    val n = calls.size
+    fun count(singular: String, plural: String) = "$n ${if (n == 1) singular else plural}"
+    val bases = calls.map { toolBaseName(it.name) }.toSet()
+    if (bases.size != 1) return "Worked through ${count("step", "steps")}"
+    return when (bases.first()) {
+        "open", "navigate" -> "Browsed ${count("page", "pages")}"
+        "read_page", "snapshot" -> "Read ${count("page", "pages")}"
+        "search" -> "Ran ${count("search", "searches")}"
+        "bash", "shell", "run_command", "terminal" -> "Ran ${count("command", "commands")}"
+        "click" -> "Clicked the page ${count("time", "times")}"
+        "type" -> "Typed into the page ${count("time", "times")}"
+        "press" -> "Pressed ${count("key", "keys")}"
+        "screenshot" -> "Took ${count("screenshot", "screenshots")}"
+        "download" -> "Downloaded ${count("file", "files")}"
+        "upload_file" -> "Uploaded ${count("file", "files")}"
+        "tabs", "tab_new", "tab_select", "tab_close" -> "Switched ${count("tab", "tabs")}"
+        "send", "create_draft", "draft" -> "Wrote ${count("email", "emails")}"
+        "read_thread" -> "Read ${count("thread", "threads")}"
+        "archive", "mark_read", "trash" -> "Tidied ${count("message", "messages")}"
+        "list_calendars", "list_events", "create_event", "update_event" -> "Worked on the calendar · ${count("step", "steps")}"
+        "wait_for", "watch_page" -> "Watched the page · ${count("step", "steps")}"
+        else -> "Worked through ${count("step", "steps")}"
+    }
+}
+
+/**
  * Laptop paths the bot mentions become tappable download chips on the phone. The host
  * writes drive paths with FORWARD slashes in its own replies (C:/Users/...) while other
  * text uses backslashes — both must match (sprint-11 verifier ISSUE-1).
+ * F-08: a NON-LETTER/ DIGIT must sit before the drive letter — every https:// link
+ * carries an "s:/" inside, and without the lookbehind the scheme matched and plain links
+ * became "Files Buddy produced" cards that opened nothing.
  */
-val WIN_PATH_RE = Regex("[A-Za-z]:[\\\\/][A-Za-z0-9 ._()\\\\/-]{3,160}")
+val WIN_PATH_RE = Regex("(?<![A-Za-z0-9])[A-Za-z]:[\\\\/][A-Za-z0-9 ._()\\\\/-]{3,160}")
 val REL_PATH_RE = Regex("(?<![A-Za-z0-9:])(?:files|downloads|office|artifacts)[\\\\/][A-Za-z0-9 ._()\\\\/-]{3,160}")
 
 /**

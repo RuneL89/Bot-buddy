@@ -2,6 +2,8 @@ package com.botbuddy.mobile
 
 import com.botbuddy.mobile.data.DELTA_EMIT_THRESHOLD_MS
 import com.botbuddy.mobile.data.PLACEHOLDER_TEXT
+import com.botbuddy.mobile.data.ToolCallUi
+import com.botbuddy.mobile.data.chipLineLabel
 import com.botbuddy.mobile.data.formatToolDuration
 import com.botbuddy.mobile.data.humaniseToolName
 import com.botbuddy.mobile.data.isPlaceholder
@@ -156,6 +158,36 @@ class ChatFormatTest {
     fun `minutes render with remainder`() {
         assertEquals("1 m 4 s", formatToolDuration(64_000L))
     }
+
+    // --- chipLineLabel (F-32): the collapsed chip line reads as words, not identifiers.
+
+    @Test
+    fun `chip label says what was browsed`() {
+        val calls = (1..8).map { ToolCallUi("c$it", "mcp__botbuddy-browser__read_page", startedAtMs = it.toLong()) }
+        assertEquals("Read 8 pages", chipLineLabel(calls))
+    }
+
+    @Test
+    fun `chip label singularises one step`() {
+        assertEquals("Ran 1 command", chipLineLabel(listOf(ToolCallUi("c1", "Bash", startedAtMs = 1))))
+    }
+
+    @Test
+    fun `chip label is honest about a mixed run`() {
+        val calls = listOf(
+            ToolCallUi("c1", "mcp__botbuddy-browser__open", startedAtMs = 1),
+            ToolCallUi("c2", "Bash", startedAtMs = 2),
+        )
+        assertEquals("Worked through 2 steps", chipLineLabel(calls))
+    }
+
+    @Test
+    fun `unknown tools still read as words`() {
+        assertEquals(
+            "Worked through 3 steps",
+            chipLineLabel((1..3).map { ToolCallUi("c$it", "mcp__artcraft-wordcraft__whatever", startedAtMs = it.toLong()) }),
+        )
+    }
 }
 
 class Sprint11PathTest {
@@ -184,5 +216,25 @@ class Sprint11PathTest {
     @Test
     fun `mentionedPaths ignores non-paths`() {
         assertEquals(emptyList<String>(), mentionedPaths("Just text, no paths here. C: drive mention alone."))
+    }
+
+    // ISSUE regression (F-08): sprint 11's both-slashes fix made the drive-letter pattern
+    // match the "s:/" inside EVERY https:// link — plain links turned into "Files Buddy
+    // produced" cards that opened nothing. The guard must keep links out.
+
+    @Test
+    fun `https links are never files`() {
+        val reply = "Here are options: https://www.booztlet.com/sale and https://example.com/s:page"
+        assertEquals(emptyList<String>(), mentionedPaths(reply))
+    }
+
+    @Test
+    fun `a drive-letter path still is`() {
+        // The sprint-11 ISSUE-1 fix must not regress: forward-slash drive paths match,
+        // including one right after an https link in the same reply.
+        assertEquals(
+            listOf("C:/Users/rune/files/report.docx"),
+            mentionedPaths("See https://example.com/x then open C:/Users/rune/files/report.docx"),
+        )
     }
 }

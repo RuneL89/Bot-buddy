@@ -17,6 +17,12 @@ data class ActivityUi(
     val tool: String = "",
     /** The full args JSON behind the details toggle (TASK-05); blank when none. */
     val args: String = "",
+    /**
+     * F-18: the host's one-line human summary for the row ("Read the page · www2.hm.com").
+     * Blank for live SSE rows and older hosts — [activityPhrase] then derives words from
+     * the tool and its arguments, never raw JSON.
+     */
+    val summary: String = "",
 )
 
 /**
@@ -42,6 +48,8 @@ class ActivityStore {
                 runId = row.optText("runId"),
                 tool = row.optText("tool"),
                 args = row.optText("args"),
+                // F-18: the laptop speaks first — a one-line summary per stored row.
+                summary = row.optText("summary"),
             )
         }
     }
@@ -62,16 +70,21 @@ class ActivityStore {
                 tool = tool,
                 args = payload.optJSONObject("input")?.toString() ?: "",
             )
-            "tool.result" -> ActivityUi(
-                now,
-                if (payload.optBoolean("ok", true)) "result" else "error",
-                "Result: $tool",
-                payload.optText("summary").take(240),
-                payload.optBoolean("ok", true),
-                "",
-                runId = payload.optText("runId"),
-                tool = tool,
-            )
+            "tool.result" -> {
+                val rawSummary = payload.optText("summary").take(240)
+                ActivityUi(
+                    now,
+                    if (payload.optBoolean("ok", true)) "result" else "error",
+                    "Result: $tool",
+                    rawSummary,
+                    payload.optBoolean("ok", true),
+                    "",
+                    runId = payload.optText("runId"),
+                    tool = tool,
+                    // Live rows carry the same guard as REST rows: a JSON blob is not words.
+                    summary = if (isJsonLooking(rawSummary)) "" else rawSummary,
+                )
+            }
             "error" -> ActivityUi(now, "error", "Run error", payload.optText("message").take(240), false, "", runId = payload.optText("runId"))
             else -> return
         }

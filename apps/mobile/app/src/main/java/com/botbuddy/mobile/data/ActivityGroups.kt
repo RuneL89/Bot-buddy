@@ -60,19 +60,32 @@ fun activityRelativeTimeMs(
 
 /**
  * The sentence for one row (TASK-01): tool calls speak the run-card's [actionPhrase]
- * vocabulary; results/errors show their summary; everything else keeps its host title.
- * A blank summary never renders as "null" or "Result: tool" — the humanised tool name
- * stands in.
+ * vocabulary; results/errors speak the host's one-line [ActivityUi.summary] (F-18) and
+ * fall back to the same vocabulary from the tool name when no words exist — a raw JSON
+ * blob or "null" never renders as a sentence.
  */
 fun activityPhrase(item: ActivityUi): String = when (item.kind) {
     "tool" -> {
         val tool = item.tool.ifBlank { item.title.removePrefix("Tool: ") }
-        actionPhrase(tool, item.args.ifBlank { item.detail })
+        item.summary.ifBlank { actionPhrase(tool, item.args.ifBlank { item.detail }) }
     }
-    "result", "error" -> item.detail.ifBlank {
-        humaniseToolName(item.tool.ifBlank { item.title.removePrefix("Result: ").removePrefix("Run error") })
+    "result", "error" -> {
+        val humanised = humaniseToolName(
+            item.tool.ifBlank {
+                item.title.removePrefix("Result: ").removePrefix("Run error").ifBlank { "result" }
+            },
+        )
+        sequenceOf(item.summary, item.detail.takeUnless(::isJsonLooking))
+            .firstOrNull { !it.isNullOrBlank() }
+            ?: humanised
     }
     else -> item.title
+}
+
+/** True when the text would render as a JSON wall, not words (F-18's "rows are JSON"). */
+internal fun isJsonLooking(text: String?): Boolean {
+    val trimmed = text?.trim().orEmpty()
+    return trimmed.startsWith("{") || trimmed.startsWith("[")
 }
 
 /** The raw text behind the details toggle: full args JSON for tools, detail otherwise. */
@@ -89,13 +102,26 @@ private fun statusOf(item: ActivityUi): ActivityStatus = when {
 }
 
 /**
+ * F-18: how long an unpaired tool call may keep spinning before the feed treats its run
+ * as settled (a live run produces results continuously; a call open longer than this is
+ * a run that ended without closing it — never shown as ⟳ forever).
+ */
+const val ACTIVITY_OPEN_STALE_MS = 10 * 60_000L
+
+/**
  * Group the feed by run (TASK-07) and pair each tool call with its result so a closed
  * call renders ✓ with its duration instead of a forever-⟳. Input is newest-first (the
  * host and the live SSE both prepend); output groups are newest-first by their newest
  * member, entries within a group newest-first too. Rows without a run id (approvals,
  * tasks, routines, screenshots, system errors) stay one-row groups in the same merge.
+ * F-18: a result closes the newest open call even when the tool names differ (the host's
+ * generic "Result: tool" rows), and an unpaired call older than [ACTIVITY_OPEN_STALE_MS]
+ * settles instead of spinning — ⟳ is only for rows still plausibly open.
  */
-fun groupActivityByRun(items: List<ActivityUi>): List<ActivityGroup> {
+fun groupActivityByRun(
+    items: List<ActivityUi>,
+    nowMs: Long = System.currentTimeMillis(),
+): List<ActivityGroup> {
     data class Built(val key: String, val isRun: Boolean, val newestTs: Long, val entries: List<ActivityEntry>, val label: String)
 
     val built = LinkedHashMap<String, Built>()
@@ -130,7 +156,8 @@ fun groupActivityByRun(items: List<ActivityUi>): List<ActivityGroup> {
         if (!group.isRun) {
             ActivityGroup(group.key, group.label, false, group.entries)
         } else {
-            // Oldest→newest for pairing; rendered newest-first afterwards.
+            // Oldest→newest for pairing; rendered newest-first afterwards. Mutable: the
+            // F-18 settle passes below rewrite still-spinning rows in place.
             val chronological = group.entries.sortedBy { parseIsoMs(it.item.ts) }
             val rendered = chronological.mapIndexed { index, entry ->
                 if (entry.item.kind != "tool") return@mapIndexed entry
@@ -144,6 +171,34 @@ fun groupActivityByRun(items: List<ActivityUi>): List<ActivityGroup> {
                     durationMs = (parseIsoMs(result.item.ts) - parseIsoMs(entry.item.ts)).coerceAtLeast(0L),
                     rawJson = entry.rawJson,
                 )
+            }.toMutableList()
+            // F-18 second pass: a generic result (different/blank tool name) closes the
+            // NEWEST still-open call — the TaskTimeline mapper's rule, applied to the feed.
+            val openAfterPairing = rendered.withIndex().filter { it.value.status == ActivityStatus.RUNNING }
+            val consumed = mutableSetOf<Int>()
+            for (index in chronological.indices) {
+                val row = chronological[index]
+                if (row.item.kind != "result" && row.item.kind != "error") continue
+                val target = openAfterPairing.lastOrNull { (entryIndex, entry) ->
+                    entryIndex !in consumed &&
+                        entryIndex < index &&
+                        parseIsoMs(entry.item.ts) <= parseIsoMs(row.item.ts) &&
+                        rendered[entryIndex].status == ActivityStatus.RUNNING
+                } ?: continue
+                consumed += target.index
+                rendered[target.index] = target.value.copy(
+                    status = if (row.status == ActivityStatus.FAILED) ActivityStatus.FAILED else ActivityStatus.OK,
+                )
+            }
+            // F-18 final pass: any call STILL open and older than the stale window settles
+            // (✓ without a duration) — a row of an ended run never keeps its spinner.
+            for (index in rendered.indices) {
+                val entry = rendered[index]
+                if (entry.status == ActivityStatus.RUNNING &&
+                    nowMs - parseIsoMs(entry.item.ts) > ACTIVITY_OPEN_STALE_MS
+                ) {
+                    rendered[index] = entry.copy(status = ActivityStatus.OK)
+                }
             }
             val failed = rendered.count { it.status == ActivityStatus.FAILED }
             val open = rendered.count { it.status == ActivityStatus.RUNNING }

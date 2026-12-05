@@ -52,11 +52,34 @@ import com.botbuddy.mobile.data.formatUptime
 import com.botbuddy.mobile.data.isHighStakes
 import com.botbuddy.mobile.data.laptopStatusRows
 import com.botbuddy.mobile.data.optText
+import com.botbuddy.mobile.data.parseIsoMs
 import com.botbuddy.mobile.data.parseLaptopStatus
+import com.botbuddy.mobile.data.parseRoutineSpec
+import com.botbuddy.mobile.data.routineNextRunFromCron
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+/** F-30: "in 2 h 4 m" for a same-day run, "tomorrow 08:00", or "Mon 09:00" beyond. */
+private fun routineNextLabel(atMs: Long, nowMs: Long): String {
+    val zone = ZoneId.systemDefault()
+    val at = Instant.ofEpochMilli(atMs).atZone(zone)
+    val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+    val time = DateTimeFormatter.ofPattern("HH:mm").format(at)
+    return when (at.toLocalDate()) {
+        today -> {
+            val minutes = ((atMs - nowMs) / 60_000L).coerceAtLeast(1L)
+            if (minutes < 60) "in ${minutes}m" else "today $time"
+        }
+        today.plusDays(1) -> "tomorrow $time"
+        else -> "${DateTimeFormatter.ofPattern("EEE").format(at)} $time"
+    }
+}
 
 /**
  * The Hub (sprint 8, R3-06 / plan §4.9): the screen where everything that is not chat or
@@ -73,68 +96,108 @@ fun HubScreen(
     activityCount: Int,
     onOpenDecisions: () -> Unit,
     onOpen: (Int) -> Unit,
+    api: ApiClient? = null,
 ) {
-    ShellTopBar(title = "Hub", linkLive = linkLive, pendingCount = pending.size, onOpenDecisions = onOpenDecisions)
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        // The two decision/record surfaces first — they are the ones with something to say.
-        HubRow(
-            icon = R.drawable.ic_row_approvals,
-            label = "Approvals",
-            value = if (pending.isEmpty()) "Nothing waiting on you" else "Waiting on you",
-            badgeCount = pending.size,
-            badgeLoud = pending.any { isHighStakes(it.actionClass) },
-            onClick = { onOpen(Destinations.APPROVALS) },
-        )
-        HubRow(
-            icon = R.drawable.ic_row_activity,
-            label = "Activity",
-            value = "Live from the laptop",
-            badgeCount = activityCount,
-            onClick = { onOpen(Destinations.ACTIVITY) },
-        )
-        HubRow(
-            icon = R.drawable.ic_row_laptop,
-            label = "Laptop",
-            value = "Battery, lock, autonomy, connection",
-            onClick = { onOpen(Destinations.LAPTOP) },
-        )
-        HubRow(
-            icon = R.drawable.ic_row_remote,
-            label = "Remote",
-            value = "See and control the laptop's screen",
-            onClick = { onOpen(Destinations.REMOTE) },
-        )
-        HubRow(
-            icon = R.drawable.ic_row_routines,
-            label = "Routines",
-            value = "Briefings · triage · run now",
-            onClick = { onOpen(Destinations.ROUTINES) },
-        )
-        HubRow(
-            icon = R.drawable.ic_row_coding,
-            label = "Coding",
-            value = "Start full-auto runs on the laptop",
-            onClick = { onOpen(Destinations.CODING) },
-        )
-        HubRow(
-            icon = R.drawable.ic_row_settings,
-            label = "Settings",
-            value = "Read-only views — managed on the desktop",
-            onClick = { onOpen(Destinations.SETTINGS) },
-        )
-        HubRow(
-            icon = R.drawable.ic_row_about,
-            label = "About",
-            value = "Versions and this phone",
-            onClick = { onOpen(Destinations.ABOUT) },
-        )
-        Spacer(Modifier.height(8.dp))
+    // F-30: the Remote row and the Routines row carry LIVE values — remote on/off from
+    // /system, the next scheduled run recomputed from now — instead of fixed subtitles.
+    var remoteEnabled by remember { mutableStateOf<Boolean?>(null) }
+    var nextRoutineText by remember { mutableStateOf("") }
+    LaunchedEffect(linkLive, api) {
+        if (api == null || !linkLive) return@LaunchedEffect
+        while (true) {
+            runCatching {
+                val system = withContext(Dispatchers.IO) { JSONObject(api.request("/system")) }
+                remoteEnabled = system.optBoolean("remoteControlEnabled", true)
+            }
+            runCatching {
+                val array = withContext(Dispatchers.IO) { JSONArray(api.request("/routines")) }
+                val now = System.currentTimeMillis()
+                val soonest = (0 until array.length())
+                    .mapNotNull { index ->
+                        val row = array.optJSONObject(index) ?: return@mapNotNull null
+                        if (!row.optBoolean("enabled")) return@mapNotNull null
+                        val spec = parseRoutineSpec(row)
+                        val cron = spec.optText("cron")
+                        routineNextRunFromCron(cron, now, ZoneId.systemDefault())
+                            .takeIf { it > 0 }
+                            ?: parseIsoMs(spec.optText("nextRunAt")).takeIf { it > now }
+                    }
+                    .minOrNull()
+                nextRoutineText = soonest?.let { routineNextLabel(it, now) } ?: ""
+            }
+            kotlinx.coroutines.delay(15_000)
+        }
+    }
+    // F-03: bar and content are parent+child in one Column (weight(1f)) — as siblings in a
+    // Box the full-size scroll column drew OVER the top bar, so the title and the pill
+    // were unreachable on the very screen that lists everything else.
+    Column(modifier = Modifier.fillMaxSize()) {
+        ShellTopBar(title = "Hub", linkLive = linkLive, pendingCount = pending.size, onOpenDecisions = onOpenDecisions)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            // The two decision/record surfaces first — they are the ones with something to say.
+            HubRow(
+                icon = R.drawable.ic_row_approvals,
+                label = "Approvals",
+                value = if (pending.isEmpty()) "Nothing waiting on you" else "Waiting on you",
+                badgeCount = pending.size,
+                badgeLoud = pending.any { isHighStakes(it.actionClass) },
+                onClick = { onOpen(Destinations.APPROVALS) },
+            )
+            HubRow(
+                icon = R.drawable.ic_row_activity,
+                label = "Activity",
+                value = "Live from the laptop",
+                badgeCount = activityCount,
+                onClick = { onOpen(Destinations.ACTIVITY) },
+            )
+            HubRow(
+                icon = R.drawable.ic_row_laptop,
+                label = "Laptop",
+                value = "Battery, lock, autonomy, connection",
+                onClick = { onOpen(Destinations.LAPTOP) },
+            )
+            HubRow(
+                icon = R.drawable.ic_row_remote,
+                label = "Remote",
+                value = when (remoteEnabled) {
+                    true -> "On — see and control the laptop's screen"
+                    false -> "Off on the laptop"
+                    null -> "See and control the laptop's screen"
+                },
+                onClick = { onOpen(Destinations.REMOTE) },
+            )
+            HubRow(
+                icon = R.drawable.ic_row_routines,
+                label = "Routines",
+                value = if (nextRoutineText.isBlank()) "Briefings · triage · run now" else "Next run $nextRoutineText",
+                onClick = { onOpen(Destinations.ROUTINES) },
+            )
+            HubRow(
+                icon = R.drawable.ic_row_coding,
+                label = "Coding",
+                value = "Start full-auto runs on the laptop",
+                onClick = { onOpen(Destinations.CODING) },
+            )
+            HubRow(
+                icon = R.drawable.ic_row_settings,
+                label = "Settings",
+                value = "Read-only views — managed on the desktop",
+                onClick = { onOpen(Destinations.SETTINGS) },
+            )
+            HubRow(
+                icon = R.drawable.ic_row_about,
+                label = "About",
+                value = "Versions and this phone",
+                onClick = { onOpen(Destinations.ABOUT) },
+            )
+            Spacer(Modifier.height(8.dp))
+        }
     }
 }
 
@@ -220,35 +283,45 @@ fun LaptopScreen(
     pending: List<ApprovalUi>,
     onOpenDecisions: () -> Unit,
     onUnpair: () -> Unit,
+    onBack: () -> Unit = {},
 ) {
-    ShellTopBar(title = "Laptop", linkLive = linkLive, pendingCount = pending.size, onOpenDecisions = onOpenDecisions)
-    var status by remember { mutableStateOf<LaptopStatus?>(null) }
-    var error by remember { mutableStateOf("") }
-    var retryTrigger by remember { mutableIntStateOf(0) }
+    // F-03: bar and content stacked in one Column — the bar is drawn first, above the
+    // scroll, instead of under a full-size sibling.
+    Column(modifier = Modifier.fillMaxSize()) {
+        ShellTopBar(
+            title = "Laptop",
+            linkLive = linkLive,
+            pendingCount = pending.size,
+            onOpenDecisions = onOpenDecisions,
+            onBack = onBack,
+        )
+        var status by remember { mutableStateOf<LaptopStatus?>(null) }
+        var error by remember { mutableStateOf("") }
+        var retryTrigger by remember { mutableIntStateOf(0) }
 
-    // Poll while visible; the host caches its expensive probe for 30 s, so a 15 s poll is
-    // one cheap store read most of the time. The link-live key also re-fetches on reconnect.
-    LaunchedEffect(linkLive, retryTrigger) {
-        while (true) {
-            try {
-                val body = withContext(Dispatchers.IO) { api.request("/system") }
-                status = parseLaptopStatus(body)
-                error = ""
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (throwable: Exception) {
-                error = throwable.message ?: "laptop unreachable"
+        // Poll while visible; the host caches its expensive probe for 30 s, so a 15 s poll is
+        // one cheap store read most of the time. The link-live key also re-fetches on reconnect.
+        LaunchedEffect(linkLive, retryTrigger) {
+            while (true) {
+                try {
+                    val body = withContext(Dispatchers.IO) { api.request("/system") }
+                    status = parseLaptopStatus(body)
+                    error = ""
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (throwable: Exception) {
+                    error = throwable.message ?: "laptop unreachable"
+                }
+                delay(15_000)
             }
-            delay(15_000)
         }
-    }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp),
-    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+        ) {
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 status?.let { parsed ->
@@ -274,8 +347,9 @@ fun LaptopScreen(
                 }
             }
         }
-        Spacer(Modifier.height(14.dp))
-        StatusScreen(store = store, api = api, conn = conn, approvals = approvals, onUnpair = onUnpair)
+            Spacer(Modifier.height(14.dp))
+            StatusScreen(store = store, api = api, conn = conn, approvals = approvals, onUnpair = onUnpair)
+        }
     }
 }
 
@@ -291,58 +365,69 @@ fun HubSettingsScreen(
     linkLive: Boolean,
     pendingCount: Int,
     onOpenDecisions: () -> Unit,
+    onBack: () -> Unit = {},
 ) {
-    ShellTopBar(title = "Settings", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions)
-    var approvalMode by remember { mutableStateOf<String?>(null) }
-    var defaultModel by remember { mutableStateOf<String?>(null) }
-    var permissionCount by remember { mutableStateOf<Int?>(null) }
-    var error by remember { mutableStateOf("") }
-    var retryTrigger by remember { mutableIntStateOf(0) }
+    // F-03: bar first, content below it in the same Column (weight(1f)) — not siblings
+    // where the scroll draws over the bar.
+    Column(modifier = Modifier.fillMaxSize()) {
+        ShellTopBar(
+            title = "Settings",
+            linkLive = linkLive,
+            pendingCount = pendingCount,
+            onOpenDecisions = onOpenDecisions,
+            onBack = onBack,
+        )
+        var approvalMode by remember { mutableStateOf<String?>(null) }
+        var defaultModel by remember { mutableStateOf<String?>(null) }
+        var permissionCount by remember { mutableStateOf<Int?>(null) }
+        var error by remember { mutableStateOf("") }
+        var retryTrigger by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(linkLive, retryTrigger) {
-        while (true) {
-            try {
-                val mode = withContext(Dispatchers.IO) { JSONObject(api.request("/settings/approvalMode")).optText("value") }
-                approvalMode = mode.ifEmpty { "auto_review" } // the desktop's default, shown before first save
-                val models = withContext(Dispatchers.IO) { JSONObject(api.request("/models")) }
-                defaultModel = if (models.isNull("globalDefault")) null else models.optString("globalDefault").ifEmpty { null }
-                val perms = withContext(Dispatchers.IO) { JSONObject(api.request("/tool-permissions")) }
-                permissionCount = perms.length()
-                error = ""
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (throwable: Exception) {
-                error = throwable.message ?: "laptop unreachable"
+        LaunchedEffect(linkLive, retryTrigger) {
+            while (true) {
+                try {
+                    val mode = withContext(Dispatchers.IO) { JSONObject(api.request("/settings/approvalMode")).optText("value") }
+                    approvalMode = mode.ifEmpty { "auto_review" } // the desktop's default, shown before first save
+                    val models = withContext(Dispatchers.IO) { JSONObject(api.request("/models")) }
+                    defaultModel = if (models.isNull("globalDefault")) null else models.optString("globalDefault").ifEmpty { null }
+                    val perms = withContext(Dispatchers.IO) { JSONObject(api.request("/tool-permissions")) }
+                    permissionCount = perms.length()
+                    error = ""
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (throwable: Exception) {
+                    error = throwable.message ?: "laptop unreachable"
+                }
+                delay(30_000)
             }
-            delay(30_000)
         }
-    }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        SettingsRow(
-            label = "Approval mode",
-            value = approvalMode?.let { approvalModeLabel(it) } ?: "…",
-            caption = "Auto Review asks before anything risky. Payments and deletes always ask. Managed on the desktop.",
-        )
-        SettingsRow(
-            label = "Default model",
-            value = defaultModel?.let { defaultModelLabel(it) } ?: defaultModelLabel(null),
-            caption = "Used for new chats. Managed on the desktop.",
-        )
-        SettingsRow(
-            label = "Tool permissions",
-            value = permissionCount?.let { "$it rule${if (it == 1) "" else "s"}" } ?: "…",
-            caption = "Allow/ask rules per tool. Managed on the desktop.",
-        )
-        if (error.isNotEmpty()) {
-            Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            OutlinedButton(onClick = { retryTrigger++ }) { Text("Retry") }
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            SettingsRow(
+                label = "Approval mode",
+                value = approvalMode?.let { approvalModeLabel(it) } ?: "…",
+                caption = "Auto Review asks before anything risky. Payments and deletes always ask. Managed on the desktop.",
+            )
+            SettingsRow(
+                label = "Default model",
+                value = defaultModel?.let { defaultModelLabel(it) } ?: defaultModelLabel(null),
+                caption = "Used for new chats. Managed on the desktop.",
+            )
+            SettingsRow(
+                label = "Tool permissions",
+                value = permissionCount?.let { "$it rule${if (it == 1) "" else "s"}" } ?: "…",
+                caption = "Allow/ask rules per tool. Managed on the desktop.",
+            )
+            if (error.isNotEmpty()) {
+                Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                OutlinedButton(onClick = { retryTrigger++ }) { Text("Retry") }
+            }
         }
     }
 }
@@ -376,44 +461,54 @@ fun AboutScreen(
     linkLive: Boolean,
     pendingCount: Int,
     onOpenDecisions: () -> Unit,
+    onBack: () -> Unit = {},
 ) {
-    ShellTopBar(title = "About", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions)
-    val context = LocalContext.current
-    val appVersion = remember {
-        runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrDefault("?")
-    }
-    var hostStatus by remember { mutableStateOf<LaptopStatus?>(null) }
-
-    LaunchedEffect(linkLive) {
-        if (!linkLive) return@LaunchedEffect
-        runCatching {
-            withContext(Dispatchers.IO) { parseLaptopStatus(api.request("/system")) }
-        }.getOrNull()?.let { hostStatus = it }
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("This phone", style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
-                AboutLine("App version", "v$appVersion")
-                AboutLine("Device name", store.deviceName.ifBlank { "phone" })
-                AboutLine("Device id", store.deviceId.ifBlank { "—" })
-            }
+    // F-03: bar first, content below it in the same Column (weight(1f)).
+    Column(modifier = Modifier.fillMaxSize()) {
+        ShellTopBar(
+            title = "About",
+            linkLive = linkLive,
+            pendingCount = pendingCount,
+            onOpenDecisions = onOpenDecisions,
+            onBack = onBack,
+        )
+        val context = LocalContext.current
+        val appVersion = remember {
+            runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName
+            }.getOrDefault("?")
         }
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-            Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("The laptop", style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
-                AboutLine("Bot Buddy host", hostStatus?.let { "v${it.hostVersion}" } ?: "…")
-                AboutLine("Running for", hostStatus?.let { formatUptime(it.uptimeSeconds) } ?: "…")
-                AboutLine("Computer name", hostStatus?.deviceName?.ifBlank { null } ?: "…")
+        var hostStatus by remember { mutableStateOf<LaptopStatus?>(null) }
+
+        LaunchedEffect(linkLive) {
+            if (!linkLive) return@LaunchedEffect
+            runCatching {
+                withContext(Dispatchers.IO) { parseLaptopStatus(api.request("/system")) }
+            }.getOrNull()?.let { hostStatus = it }
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("This phone", style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
+                    AboutLine("App version", "v$appVersion")
+                    AboutLine("Device name", store.deviceName.ifBlank { "phone" })
+                    AboutLine("Device id", store.deviceId.ifBlank { "—" })
+                }
+            }
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("The laptop", style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
+                    AboutLine("Bot Buddy host", hostStatus?.let { "v${it.hostVersion}" } ?: "…")
+                    AboutLine("Running for", hostStatus?.let { formatUptime(it.uptimeSeconds) } ?: "…")
+                    AboutLine("Computer name", hostStatus?.deviceName?.ifBlank { null } ?: "…")
+                }
             }
         }
     }

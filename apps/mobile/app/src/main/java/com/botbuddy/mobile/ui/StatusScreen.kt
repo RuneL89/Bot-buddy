@@ -20,6 +20,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -69,6 +70,8 @@ fun StatusScreen(
     var stateError by remember { mutableStateOf("") }
     var updateText by remember { mutableStateOf("") }
     var checking by remember { mutableStateOf(false) }
+    // F-33: unpair is irreversible from this phone — it asks first, in plain words.
+    var unpairConfirmOpen by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -181,13 +184,32 @@ fun StatusScreen(
         }
 
         Spacer(Modifier.height(14.dp))
-        OutlinedButton(onClick = onUnpair) { Text("Unpair this phone", color = MaterialTheme.colorScheme.error) }
+        OutlinedButton(onClick = { unpairConfirmOpen = true }) { Text("Unpair this phone", color = MaterialTheme.colorScheme.error) }
         // STAT-05: plain words, no protocol nouns — what unpairing does, and the one thing
         // it does NOT do (the laptop keeps its Paired-phones entry until removed there).
         Text(
             "Unpairing makes this phone forget your laptop. Your phone stays on the laptop's Paired-phones list until you remove it there.",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+
+    // F-33: the confirm sits between the tap and the wipe. Cancel never unpairs; the
+    // wording says the one thing the owner must know (they need the QR code again).
+    if (unpairConfirmOpen) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { unpairConfirmOpen = false },
+            title = { Text("Forget this laptop?") },
+            text = { Text("You will need its QR code to pair again.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    unpairConfirmOpen = false
+                    onUnpair()
+                }) { Text("Forget", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { unpairConfirmOpen = false }) { Text("Cancel") }
+            },
         )
     }
 }

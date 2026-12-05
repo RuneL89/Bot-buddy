@@ -7,6 +7,7 @@
 - **Companion:** [`MOBILE_UX_PLAN.md`](./MOBILE_UX_PLAN.md) — the target design and the phased roadmap that fixes every finding below (each finding carries a `R0`–`R5` phase reference).
 - **Fix status:** all eight P0s and a first batch of P1s are closed in the **v0.4.1 hotfix** — see *Fix status* in section 1. The findings tables remain the baseline record of v0.4.0.
 - **Owner requirement REQ-01** (2026-12-04): the desktop mascot is the character the owner chats with, visible in the chat — recorded in section 1. It moves VIS-02 to phase R1.
+- **Phase V final (sprint 13, 2026-12-05):** the R0–R5 roadmap shipped through twelve verified sprints (v0.4.1 → v1.0.0), then a full-gap verification (script-generated matrix over all 138 findings + REQ-01, a live screen-by-screen UX pass, and a 47-item fix plan in three rounds) re-verified the FINAL build: **every finding YES except HOST-08 (exempt trust-model note) and the explicitly owner-deferred rows** (SESS-06, FILE-05, STAT-04/HOST-04 writes, AUTO-03 free-text creation, NTF-05 in-app toggles, NTF-07 in-app categories, FILE-03 Excel/PowerPoint depth — each an owner decision recorded in the fix-plan register), and **zero open MEDIUM+ UX findings**. Details: `.state/sprint-13-gap-matrix.md`, `.state/sprint-13-ux-checklist.md`, `.state/sprint-13-fix-plan.md`, `.state/sprint-13-verification.md`.
 
 ---
 

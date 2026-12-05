@@ -33,3 +33,13 @@ fun View.hapticApprove() {
 fun View.hapticDeny() {
     performHapticFeedback(HapticFeedbackConstants.REJECT)
 }
+
+/**
+ * F-28: a decision APPEARED while the app is on screen (pending count 0 → n) — the
+ * phone taps the owner's wrist even without a notification (they are already looking
+ * at the app; the heads-up notification is suppressed in the foreground).
+ */
+fun View.hapticAlert() {
+    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+}

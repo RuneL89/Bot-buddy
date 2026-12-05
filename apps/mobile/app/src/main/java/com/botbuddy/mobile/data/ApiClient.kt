@@ -6,6 +6,7 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.source
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -89,6 +90,31 @@ class ApiClient(private val store: ConnectionStore) {
                 bytes.toRequestBody("application/octet-stream".toMediaType()),
             )
             .build()
+        return executeUpload(body)
+    }
+
+    /**
+     * F-24: the same multipart upload, but the body STREAMS from a local Uri — a 25 MB
+     * camera shot is never read whole into memory. [openStream] re-opens the source on
+     * the write thread (okhttp may retry); null aborts with a clean failure.
+     */
+    fun uploadStreaming(fileName: String, sizeBytes: Long, openStream: () -> java.io.InputStream?): JSONObject {
+        val part = object : okhttp3.RequestBody() {
+            override fun contentType(): okhttp3.MediaType = "application/octet-stream".toMediaType()
+            override fun contentLength(): Long = sizeBytes
+            override fun writeTo(sink: okio.BufferedSink) {
+                val source = openStream() ?: throw IOException("could not reopen the picked file")
+                source.use { input -> sink.writeAll(input.source()) }
+            }
+        }
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", fileName, part)
+            .build()
+        return executeUpload(body)
+    }
+
+    private fun executeUpload(body: okhttp3.RequestBody): JSONObject {
         val request = Request.Builder()
             .url(store.baseUrl + "/uploads")
             .header("Authorization", "Bearer ${store.token}")

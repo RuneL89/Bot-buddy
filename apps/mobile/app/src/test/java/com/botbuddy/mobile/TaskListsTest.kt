@@ -70,6 +70,33 @@ class TaskListsTest {
     }
 
     @Test
+    fun `a created task with no step is stalled after ten minutes`() {
+        // F-41: the stale "created" card must not tick forever with Stop and Take control —
+        // past the stall window it reads as Stalled and loses those actions entirely.
+        val created = task("c", "never got going", "created")
+        val justPastStall = created.startedAtMs + com.botbuddy.mobile.data.TASK_STALLED_AFTER_MS + 1
+        val anHourLater = created.startedAtMs + 3_600_000L
+        assertTrue(com.botbuddy.mobile.data.taskIsStalled(created, hasSteps = false, nowMs = justPastStall))
+        assertTrue(com.botbuddy.mobile.data.taskIsStalled(created, hasSteps = false, nowMs = anHourLater))
+        // Fresh, or with steps, or already parked on the owner: not stalled.
+        assertTrue(!com.botbuddy.mobile.data.taskIsStalled(created, hasSteps = false, nowMs = created.startedAtMs + 60_000))
+        assertTrue(!com.botbuddy.mobile.data.taskIsStalled(created, hasSteps = true, nowMs = anHourLater))
+        assertTrue(!com.botbuddy.mobile.data.taskIsStalled(task("w", "asks you", "waiting"), hasSteps = false, nowMs = anHourLater))
+    }
+
+    @Test
+    fun `every host status has a word`() {
+        // F-41: the chip never shows the raw token.
+        assertEquals("Starting", com.botbuddy.mobile.data.taskStatusWord("created"))
+        assertEquals("Working", com.botbuddy.mobile.data.taskStatusWord("running"))
+        assertEquals("Waiting on you", com.botbuddy.mobile.data.taskStatusWord("waiting"))
+        assertEquals("Done", com.botbuddy.mobile.data.taskStatusWord("done"))
+        assertEquals("Failed", com.botbuddy.mobile.data.taskStatusWord("failed"))
+        assertEquals("Stopped", com.botbuddy.mobile.data.taskStatusWord("cancelled"))
+        assertEquals("Stopped", com.botbuddy.mobile.data.taskStatusWord("something-new"))
+    }
+
+    @Test
     fun `kind maps from origin and title stamps`() {
         // The host writes origin "routine" for scheduled tasks.
         assertEquals(TaskKind.ROUTINE, taskKind(task("a", "Morning briefing", "done", origin = "routine")))

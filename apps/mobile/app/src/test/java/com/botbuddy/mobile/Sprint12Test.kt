@@ -4,6 +4,7 @@ import com.botbuddy.mobile.data.ChatStore
 import com.botbuddy.mobile.data.optText
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -73,5 +74,27 @@ class Sprint12Test {
     fun `optText stays null-free for the tile-adjacent payloads`() {
         val empty = JSONObject()
         assertEquals("", empty.optText("status"))
+    }
+
+    @Test
+    fun `the battery prompt fires after the first completed run - never twice`() {
+        // F-35: the battery-optimisation ask shares the first-completed-run moment with
+        // the notification prompt, with its OWN once-per-install flag — pairing itself
+        // fires no system dialog.
+        var notifAsked = false
+        var batteryAsked = false
+        val gates = com.botbuddy.mobile.data.FirstReplyGates(
+            notificationSeen = { notifAsked },
+            batterySeen = { batteryAsked },
+            markNotificationSeen = { notifAsked = true },
+            markBatterySeen = { batteryAsked = true },
+        )
+        assertTrue(!gates.batteryPromptNeeded.value)
+        gates.onFirstSuccessfulReply()
+        assertTrue(gates.notificationPromptNeeded.value)
+        assertTrue(gates.batteryPromptNeeded.value)
+        // A second completed run asks for neither — both are once-per-install.
+        gates.onFirstSuccessfulReply()
+        assertTrue(notifAsked && batteryAsked)
     }
 }

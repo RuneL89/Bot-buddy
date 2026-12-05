@@ -7,6 +7,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -41,6 +43,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -103,6 +106,7 @@ fun RemoteScreen(
     linkLive: Boolean = true,
     pendingCount: Int = 0,
     onOpenDecisions: () -> Unit = {},
+    onBack: () -> Unit = {},
 ) {
     var frameBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     var frameDims by remember { mutableStateOf(0 to 0) }
@@ -135,7 +139,16 @@ fun RemoteScreen(
     }
 
     // ---- frame feed (HW-5): one NDJSON stream, polling fallback, reused bitmaps ----
-    DisposableEffect(quality) {
+    // F-12: the stream state is honest — WHEN a frame last arrived ([lastFrameAt]) and
+    // whether that is stale ([frameStale], >3 s silent after having played). A frozen
+    // frame must never sit under a "live" label, and the effect keys on the connection
+    // so the stream RESTARTS when the link returns instead of dying with the first drop.
+    var everPlayed by remember { mutableStateOf(false) }
+    var lastFrameAt by remember { mutableLongStateOf(0L) }
+    var frameStale by remember { mutableStateOf(false) }
+    var errorExpanded by remember { mutableStateOf(false) }
+    var streamRetry by remember { mutableIntStateOf(0) }
+    DisposableEffect(quality, linkLive, streamRetry) {
         val call: Call = api.streamCall("/remote/stream${quality.query}")
         val reuse = arrayOfNulls<android.graphics.Bitmap>(1)
         fun show(line: String) {
@@ -151,6 +164,9 @@ fun RemoteScreen(
                     frameBitmap = bitmap
                     frameDims = w to h
                     error = ""
+                    everPlayed = true
+                    lastFrameAt = System.currentTimeMillis()
+                    frameStale = false
                 }
             }
         }
@@ -183,6 +199,14 @@ fun RemoteScreen(
             // A blocking read only unblocks through the call being cancelled.
             call.cancel()
             job.cancel()
+        }
+    }
+    // F-12: the staleness clock — 1 Hz while a stream has played, so the label flips to
+    // "Not live — stream paused" within seconds of frames stopping.
+    LaunchedEffect(everPlayed) {
+        while (everPlayed) {
+            kotlinx.coroutines.delay(1_000)
+            frameStale = lastFrameAt > 0L && System.currentTimeMillis() - lastFrameAt > STALE_AFTER_MS
         }
     }
 
@@ -260,12 +284,58 @@ fun RemoteScreen(
             linkLive = linkLive,
             pendingCount = pendingCount,
             onOpenDecisions = onOpenDecisions,
+            onBack = onBack,
         ) {
+            // F-12: the status word tells the truth — "live" only while frames arrive.
             Text(
-                if (error.isEmpty()) "live" else error.take(40),
+                when {
+                    error.isNotEmpty() -> "stream error"
+                    frameStale -> "paused"
+                    everPlayed -> "live"
+                    else -> "connecting"
+                },
                 style = MaterialTheme.typography.labelSmall,
-                color = if (error.isEmpty()) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+                color = when {
+                    error.isNotEmpty() || frameStale -> MaterialTheme.colorScheme.error
+                    everPlayed -> MaterialTheme.colorScheme.secondary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
             )
+        }
+        // F-12: the WHOLE error, one tap to expand, with the Retry that restarts the stream —
+        // the top bar's 40-character slice said nothing an owner could act on.
+        if (error.isNotEmpty() || frameStale) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(top = 2.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    if (frameStale) {
+                        Text(
+                            "Not live — stream paused",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (error.isNotEmpty()) {
+                        Text(
+                            error,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = if (errorExpanded) 8 else 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clickable { errorExpanded = !errorExpanded }
+                                .semantics {
+                                    contentDescription =
+                                        "Stream error. Tap to ${if (errorExpanded) "collapse" else "expand"}"
+                                },
+                        )
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(onClick = { streamRetry++; frameStale = false }) { Text("Retry") }
+            }
         }
         // In landscape the hint line would eat frame height (REM-04/REM-06) — hide it there.
         if (!landscape) {
@@ -624,6 +694,9 @@ private val FrameQuality.query: String
     get() = "?q=$q&s=$s&f=$f"
 
 private const val PREF_TRACKPAD = "remote_trackpad"
+
+/** F-12: frames silent longer than this after having played read as "Not live — stream paused". */
+private const val STALE_AFTER_MS = 3_000L
 
 /**
  * ENG-04: decode a JPEG frame INTO the previous frame's bitmap when the dimensions match,

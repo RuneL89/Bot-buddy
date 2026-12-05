@@ -10,11 +10,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,9 +48,15 @@ fun ApprovalsScreen(
     onToast: (String) -> Unit,
     linkLive: Boolean = true,
     onOpenDecisions: () -> Unit = {},
+    onBack: () -> Unit = {},
 ) {
     val pending by approvals.pending.collectAsState()
     val history by approvals.history.collectAsState()
+    // F-10: the load's honesty — the empty text may only show after a successful load,
+    // a failed one shows its error with Retry (never "Nothing is waiting on you." blind).
+    val loadError by approvals.loadError.collectAsState()
+    val loaded by approvals.loaded.collectAsState()
+    var retryTrigger by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     // One decision in flight at a time: a double tap must not post twice.
     var deciding by remember { mutableStateOf(false) }
@@ -65,9 +73,12 @@ fun ApprovalsScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
+    // F-10: load on entry and on Retry; F-11: and again whenever the link state changes,
+    // so the list refills without leaving the screen after the laptop comes back.
+    LaunchedEffect(retryTrigger, linkLive) {
         kotlinx.coroutines.withContext(Dispatchers.IO) {
             runCatching { approvals.load(api.request("/approvals")) }
+                .onFailure { approvals.onLoadFailed(it.message ?: "couldn't reach the laptop") }
         }
     }
 
@@ -97,12 +108,30 @@ fun ApprovalsScreen(
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         // Shared shell header (sprint 8): the pill's count is the pending list this screen
         // already shows — a tap opens the same decision sheet every other screen uses.
-        ShellTopBar(title = "Approvals", linkLive = linkLive, pendingCount = pending.size, onOpenDecisions = onOpenDecisions)
-        Text(
-            if (pending.isEmpty()) "Nothing is waiting on you." else "${pending.size} waiting on you",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        ShellTopBar(title = "Approvals", linkLive = linkLive, pendingCount = pending.size, onOpenDecisions = onOpenDecisions, onBack = onBack)
+        // F-10: honest states — the error with Retry on a failed load, "loading" before
+        // the first success, and only THEN the empty line.
+        when {
+            loadError != null -> {
+                Text(
+                    "Couldn't load approvals — $loadError",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(onClick = { retryTrigger++ }) { Text("Retry") }
+            }
+            !loaded -> Text(
+                "Loading approvals…",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            else -> Text(
+                if (pending.isEmpty()) "Nothing is waiting on you." else "${pending.size} waiting on you",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         Spacer(Modifier.height(12.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
             items(pending, key = { it.id }) { approval ->

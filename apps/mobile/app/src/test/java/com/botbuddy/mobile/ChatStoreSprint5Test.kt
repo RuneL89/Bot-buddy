@@ -58,6 +58,23 @@ class ChatStoreSprint5Test {
         assertFalse(store.messages.value.first { it.id == "m1" }.queued)
     }
 
+    @Test
+    fun `drafts are keyed by session and New chat clears only its own`() {
+        // F-47: chat A's typing must not leak into chat B, and New chat must not erase it.
+        val store = ChatStore()
+        store.selectSession("s1")
+        store.setDraft("buy the blue one")
+        store.selectSession("s2")
+        assertEquals("", store.draft.value) // B starts empty
+        store.setDraft("hello from B")
+        store.newChat()
+        assertEquals("", store.draft.value) // New chat is empty
+        store.selectSession("s1")
+        assertEquals("buy the blue one", store.draft.value) // A kept its draft
+        store.selectSession("s2")
+        assertEquals("hello from B", store.draft.value)
+    }
+
     // ---------- CHAT-13: notify ----------
 
     @Test

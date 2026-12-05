@@ -21,6 +21,10 @@ data class RunOutcome(
     val error: String = "",
     /** When the run started (send receipt / run.started) — 0 for reloaded history. */
     val startedAtMs: Long = 0,
+    /** F-21: tool calls the run made — the summary row's "· N steps". */
+    val steps: Int = 0,
+    /** F-21: decisions answered during the run — the summary row's "· 1 ask". */
+    val asks: Int = 0,
 )
 
 /** Host `createdAt` values are ISO instants; anything unreadable means "time unknown". */
@@ -53,8 +57,8 @@ sealed interface TranscriptItem {
         override val key: String get() = "user-${message.id}"
     }
 
-    /** "✓ Done · 2 m 41 s" after a completed run. */
-    data class RunSummaryRow(val durationMs: Long) : TranscriptItem {
+    /** "✓ Done · 2 m 41 s · 9 steps · 1 ask" after a completed run (F-21; zero parts omitted). */
+    data class RunSummaryRow(val durationMs: Long, val steps: Int = 0, val asks: Int = 0) : TranscriptItem {
         override val key: String get() = "run-summary"
     }
 
@@ -133,7 +137,11 @@ fun buildTranscript(
     closeGroup()
 
     when (outcome?.status) {
-        OutcomeStatus.COMPLETED -> items += TranscriptItem.RunSummaryRow(runDurationMs(outcome, items))
+        OutcomeStatus.COMPLETED -> items += TranscriptItem.RunSummaryRow(
+            runDurationMs(outcome, items),
+            steps = outcome.steps,
+            asks = outcome.asks,
+        )
         OutcomeStatus.FAILED -> items += TranscriptItem.FailureRow(
             error = outcome.error.ifBlank { "something went wrong on the laptop" },
             retryText = messages.lastOrNull { it.role == "user" }?.content.orEmpty(),

@@ -111,3 +111,34 @@ fun tasksInSegment(tasks: List<TasksTask>, segment: TaskSegment): List<TasksTask
 /** null kind = the All chip: everything, unfiltered. */
 fun filterByKind(tasks: List<TasksTask>, kind: TaskKind?): List<TasksTask> =
     if (kind == null) tasks else tasks.filter { taskKind(it) == kind }
+
+// ---------- F-41: statuses speak, and a stuck task says so ----------
+
+/** After this long a task with no recorded step is not "working" — it is stalled. */
+const val TASK_STALLED_AFTER_MS = 10 * 60_000L
+
+/**
+ * The chip's word for every host status (F-41: the raw token never reaches the card):
+ * created → Starting, running → Working, waiting → Waiting on you, done → Done,
+ * failed → Failed, anything else → Stopped.
+ */
+fun taskStatusWord(status: String): String = when (status) {
+    "created" -> "Starting"
+    "running" -> "Working"
+    "waiting" -> "Waiting on you"
+    "done" -> "Done"
+    "failed" -> "Failed"
+    else -> "Stopped"
+}
+
+/**
+ * F-41: a task that never produced a step and has sat past [TASK_STALLED_AFTER_MS] is
+ * STALLED — no timer, no Stop, no Take control (the host lost it or never started it).
+ * Only live statuses can stall; a waiting task is legitimately parked on the owner.
+ */
+fun taskIsStalled(task: TasksTask, hasSteps: Boolean, nowMs: Long): Boolean {
+    if (hasSteps) return false
+    if (task.status != "created" && task.status != "running") return false
+    if (task.startedAtMs <= 0L) return false
+    return nowMs - task.startedAtMs > TASK_STALLED_AFTER_MS
+}

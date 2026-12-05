@@ -66,6 +66,127 @@ function deviceOrigin(req: any): string {
   return String(req.headers?.['x-bb-device'] ?? '');
 }
 
+// ---- F-18: one-line human summaries for the phone's activity feed ----
+
+/** First non-blank line; a JSON blob is not words, so it reads as empty here. */
+function firstPlainLine(text: string): string {
+  const line = String(text ?? '')
+    .split('\n')
+    .map((row) => row.trim())
+    .find((row) => row.length > 0);
+  if (!line) return '';
+  const trimmed = line.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return '';
+  return trimmed.slice(0, 160);
+}
+
+function toolVerb(base: string): string {
+  const words: Record<string, string> = {
+    bash: 'Ran a command',
+    shell: 'Ran a command',
+    run_command: 'Ran a command',
+    terminal: 'Ran a command',
+    execute: 'Ran a command',
+    open: 'Opened a page',
+    navigate: 'Opened a page',
+    search: 'Searched',
+    read_page: 'Read the page',
+    snapshot: 'Read the page',
+    screenshot: 'Took a screenshot',
+    click: 'Clicked the page',
+    type: 'Typed into the page',
+    press: 'Pressed a key',
+    scroll: 'Scrolled the page',
+    wait_for: 'Waited for the page',
+    watch_page: 'Watched the page',
+    download: 'Downloaded a file',
+    upload_file: 'Uploaded a file',
+    tabs: 'Switched tabs',
+    tab_new: 'Opened a tab',
+    tab_select: 'Switched tabs',
+    tab_close: 'Closed a tab',
+    send: 'Sent an email',
+    reply: 'Replied to an email',
+    create_draft: 'Wrote an email draft',
+    draft: 'Wrote an email draft',
+    read_thread: 'Read an email thread',
+    archive: 'Tidied the inbox',
+    mark_read: 'Tidied the inbox',
+    trash: 'Tidied the inbox',
+    list_calendars: 'Read the calendar',
+    list_events: 'Read the calendar',
+    create_event: 'Created a calendar event',
+    update_event: 'Updated a calendar event',
+    write: 'Wrote a file',
+    edit: 'Edited a file',
+    autofill_login: 'Filled in a sign-in',
+    fill_form: 'Filled in a form',
+    pay_with_saved_card: 'Paid with the saved card',
+    request_handoff: 'Handed control to you',
+  };
+  return words[base] ?? '';
+}
+
+function toolBase(name: string): string {
+  let cleaned = String(name ?? '').trim();
+  if (cleaned.startsWith('mcp__')) {
+    cleaned = cleaned.slice('mcp__'.length);
+    const split = cleaned.lastIndexOf('__');
+    if (split >= 0) cleaned = cleaned.slice(split + 2);
+  }
+  return cleaned.split('.').pop()!.toLowerCase();
+}
+
+/** The readable bit of an argument: url host, query, command, subject, or path tail. */
+function argGist(input: any): string {
+  const value = input?.url ?? input?.query ?? input?.q ?? input?.command ?? input?.subject ?? input?.file_path ??
+    input?.path ?? input?.filename ?? input?.name;
+  if (typeof value !== 'string' || !value.trim()) return '';
+  const text = value.trim();
+  if (/^https?:\/\//i.test(text)) {
+    try {
+      return new URL(text).host.replace(/^www\./, '');
+    } catch {
+      return text.slice(0, 60);
+    }
+  }
+  return text.split(/[\\/]/).pop()!.slice(0, 60);
+}
+
+/** "Read the page · www2.hm.com" — tool verb + the one argument that tells the story. */
+function toolEventSummary(name: string, input: any): string {
+  const verb = toolVerb(toolBase(name));
+  const gist = argGist(input);
+  if (!verb) return gist ? `Worked on ${gist}` : '';
+  return gist ? `${verb} · ${gist}` : verb;
+}
+
+/** Result rows: the tool's own first summary line, else the verb as a done-phrase. */
+function resultEventSummary(name: string, summary: unknown): string {
+  const line = firstPlainLine(String(summary ?? ''));
+  if (line) return line;
+  const verb = toolVerb(toolBase(name));
+  return verb ? `${verb} — done` : '';
+}
+
+/** Screenshot files referenced by run events: "browser-abc.png" → the run that took it. */
+const SCREENSHOT_FILE_RE = /screenshots[\\/]+([\w.-]+\.(?:png|jpg))/gi;
+
+export function screenshotRunsFromEvents(events: Array<{ type: string; payload_json: string }>): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const event of events) {
+    const haystack = String(event.payload_json ?? '');
+    if (!haystack.includes('screenshots')) continue;
+    SCREENSHOT_FILE_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = SCREENSHOT_FILE_RE.exec(haystack)) !== null) {
+      const file = match[1].toLowerCase();
+      if (!map.has(file)) map.set(file, String((event as any).run_id ?? ''));
+    }
+  }
+  return map;
+}
+
 export class HostServer {
   readonly app: FastifyInstance;
   private readonly clients = new Set<ServerResponse>();
@@ -253,6 +374,26 @@ export class HostServer {
       }
       const { readFileSync } = await import('node:fs');
       await reply.type(mimeFor(resolved)).send(readFileSync(resolved));
+    });
+
+    // F-09: sizes for the phone's deliverables card — one round trip for the whole card
+    // instead of downloading each file. Same root bounds as /files/read; unknown or
+    // refused paths come back with size 0 and the phone just omits the size.
+    api.post('/files/sizes', async (req) => {
+      const body = (req.body ?? {}) as { paths?: string[] };
+      const bot = this.primaryBot();
+      const workspace = bot?.workspace_path ?? botsRoot;
+      const paths = Array.isArray(body.paths) ? body.paths.slice(0, 20).map((p) => String(p ?? '')) : [];
+      const sizes = paths.map((input) => {
+        const resolved = resolveReadableFile(input, workspace);
+        if (!resolved) return { path: input, size: 0 };
+        try {
+          return { path: input, size: statSync(resolved).size };
+        } catch {
+          return { path: input, size: 0 };
+        }
+      });
+      return { ok: true, sizes };
     });
 
     /** In-app update: drop a botbuddy-<versionCode>-<versionName>.apk into docsHome/apks/. */
@@ -788,11 +929,18 @@ export class HostServer {
       // Sprint-10 additions for the phone's readable feed: `tool` + `args` carry the
       // structured form (humanised phrase + raw JSON behind a details toggle need the
       // untruncated values; the 160-char `detail` stays for the desktop renderer).
+      // F-18: every row also carries a one-line human `summary` — the phone renders
+      // words first and drops to its own vocabulary only for live/legacy rows.
+      // F-44: screenshot rows are tagged with the run that took them (a per-run lookup
+      // over the tool events that reference the screenshots dir — the files themselves
+      // carry no run id, their producing tool results do).
+      const screenshotRuns = this.screenshotRunLookup(Math.min(limit * 2, 260));
       const items: Array<{
         ts: string;
         kind: string;
         title: string;
         detail?: string;
+        summary?: string;
         ok?: boolean;
         runId?: string;
         ref?: string;
@@ -813,6 +961,7 @@ export class HostServer {
             kind: 'tool',
             title: `Tool: ${String(payload.name ?? 'tool')}`,
             detail: JSON.stringify(payload.input ?? {}).slice(0, 160),
+            summary: toolEventSummary(String(payload.name ?? ''), payload.input ?? {}),
             runId: event.run_id,
             tool: String(payload.name ?? ''),
             args: JSON.stringify(payload.input ?? {}),
@@ -823,12 +972,20 @@ export class HostServer {
             kind: payload.ok === false ? 'error' : 'result',
             title: `Result: ${String(payload.name ?? 'tool')}`,
             detail: String(payload.summary ?? '').slice(0, 240),
+            summary: resultEventSummary(String(payload.name ?? ''), payload.summary),
             ok: payload.ok !== false,
             runId: event.run_id,
             tool: String(payload.name ?? ''),
           });
         } else if (event.type === 'error') {
-          items.push({ ts: event.created_at, kind: 'error', title: 'Run error', detail: String(payload.message ?? ''), runId: event.run_id });
+          items.push({
+            ts: event.created_at,
+            kind: 'error',
+            title: 'Run error',
+            detail: String(payload.message ?? ''),
+            summary: firstPlainLine(String(payload.message ?? '')) || 'The run hit an error',
+            runId: event.run_id,
+          });
         }
       }
       for (const approval of this.store.listApprovals().slice(0, 40)) {
@@ -837,22 +994,43 @@ export class HostServer {
           kind: 'approval',
           title: `Approval ${approval.status}: ${approval.tool_name}`,
           detail: approval.risk_summary,
+          summary: `${approvalTitle(approval.tool_name, approval.action_class)} — ${approval.status}`,
           ref: approval.id,
         });
       }
       for (const task of this.store.listTasks().slice(0, 40)) {
-        items.push({ ts: task.updated_at, kind: 'task', title: `Task ${task.status}: ${task.title}`, ref: task.id });
+        items.push({
+          ts: task.updated_at,
+          kind: 'task',
+          title: `Task ${task.status}: ${task.title}`,
+          summary: `${task.title} · ${task.status}`,
+          ref: task.id,
+        });
       }
       for (const routine of this.store.listRoutines()) {
         for (const run of this.store.listRoutineRuns(routine.id).slice(0, 5)) {
-          items.push({ ts: run.started_at, kind: 'routine', title: `Routine ${routine.name}: ${run.status}`, detail: run.summary ?? '' });
+          items.push({
+            ts: run.started_at,
+            kind: 'routine',
+            title: `Routine ${routine.name}: ${run.status}`,
+            detail: run.summary ?? '',
+            summary: `${routine.name} ${run.status}: ${firstPlainLine(String(run.summary ?? ''))}`.trimEnd(),
+          });
         }
       }
       try {
         for (const file of readdirSync(screenshotsDir)) {
           if (!/^[\w.-]+\.(png|jpg)$/i.test(file)) continue;
           const stats = statSync(path.join(screenshotsDir, file));
-          items.push({ ts: stats.mtime.toISOString(), kind: 'screenshot', title: 'Screenshot', file, ref: file });
+          items.push({
+            ts: stats.mtime.toISOString(),
+            kind: 'screenshot',
+            title: 'Screenshot',
+            summary: 'Screenshot saved while Buddy worked',
+            file,
+            ref: file,
+            runId: screenshotRuns.get(file.toLowerCase()),
+          });
         }
       } catch {
         /* no screenshots dir */
@@ -1924,6 +2102,20 @@ export class HostServer {
       return existsSync(path.resolve(candidate));
     } catch {
       return undefined;
+    }
+  }
+
+  /**
+   * F-44: map screenshot file names to the run that produced them, from the run events
+   * that reference the screenshots dir (a tool result says "saved to …screenshots\file.png";
+   * some tools Read the file back — both tag the row). Newest events win nothing: the
+   * FIRST reference is the producer.
+   */
+  private screenshotRunLookup(limit: number): Map<string, string> {
+    try {
+      return screenshotRunsFromEvents(this.store.recentRunEvents(limit) as any);
+    } catch {
+      return new Map();
     }
   }
 

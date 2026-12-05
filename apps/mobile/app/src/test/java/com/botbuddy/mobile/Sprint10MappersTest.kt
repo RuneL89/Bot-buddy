@@ -12,8 +12,11 @@ import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.parseFolders
 import com.botbuddy.mobile.data.parseRoutineSpec
 import com.botbuddy.mobile.data.resolveActiveBotId
+import com.botbuddy.mobile.data.routineNextRunFromCron
+import com.botbuddy.mobile.data.routineNextText
 import com.botbuddy.mobile.data.routineRunLine
 import com.botbuddy.mobile.data.routineScheduleText
+import com.botbuddy.mobile.data.routineScheduleWords
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -96,8 +99,12 @@ class Sprint10MappersTest {
         // The failed pair in run_2 shows ✗ twice (use + result both red).
         val run2Group = groups.first { it.key.endsWith("run_2") }
         assertTrue(run2Group.entries.all { it.status == ActivityStatus.FAILED })
-        // An unpaired tool call (no result yet) stays ⟳.
-        val openOnly = groupActivityByRun(listOf(toolRow("2026-12-05T10:00:00Z", "run_9", "search", "{}")))
+        // An unpaired tool call (no result yet) stays ⟳ while it is still FRESH — F-18's
+        // stale rule settles calls of ended runs, so the clock is pinned near the row.
+        val openOnly = groupActivityByRun(
+            listOf(toolRow("2026-12-05T10:00:00Z", "run_9", "search", "{}")),
+            nowMs = java.time.Instant.parse("2026-12-05T10:02:00Z").toEpochMilli(),
+        )
         assertEquals(listOf("⟳"), openOnly.single().entries.map {
             when (it.status) {
                 ActivityStatus.OK -> "✓"
@@ -116,6 +123,54 @@ class Sprint10MappersTest {
     }
 
     @Test
+    fun resultRowsSpeakWhenTheSummaryIsMissing() {
+        // F-18: no host summary — the humanised vocabulary stands in, never raw JSON,
+        // never "null". (Pins the fallback the live SSE rows and older hosts rely on.)
+        assertEquals(
+            "Read page",
+            activityPhrase(resultRow("2026-12-05T10:00:05Z", "run_1", "mcp__botbuddy-browser__read_page", true, "")),
+        )
+        assertEquals(
+            "Read page",
+            activityPhrase(resultRow("2026-12-05T10:00:05Z", "run_1", "read_page", true, """{"items":[1,2,3]}""")),
+        )
+        // The host's one-line summary (F-18's host part) wins whenever it exists.
+        assertEquals(
+            "Found 3 products",
+            activityPhrase(
+                resultRow("2026-12-05T10:00:05Z", "run_1", "search", true, "").copy(summary = "Found 3 products"),
+            ),
+        )
+    }
+
+    @Test
+    fun endedRunRowsStopSpinningAndFreshOnesKeepTheClock() {
+        val hourLater = java.time.Instant.parse("2026-12-05T11:00:00Z").toEpochMilli()
+        // F-18: an unpaired call older than the stale window settles — no forever-⟳ on
+        // rows of ended runs.
+        val old = groupActivityByRun(
+            listOf(toolRow("2026-12-05T10:00:00Z", "run_old", "search", "{}")),
+            nowMs = hourLater,
+        )
+        assertEquals(ActivityStatus.OK, old.single().entries.single().status)
+        // A call that is still fresh spins — it may genuinely be running.
+        val fresh = groupActivityByRun(
+            listOf(toolRow("2026-12-05T10:59:30Z", "run_new", "search", "{}")),
+            nowMs = hourLater,
+        )
+        assertEquals(ActivityStatus.RUNNING, fresh.single().entries.single().status)
+        // A generic result (different tool name) closes the newest open call.
+        val generic = groupActivityByRun(
+            listOf(
+                resultRow("2026-12-05T10:00:05Z", "run_g", "tool", true, ""),
+                toolRow("2026-12-05T10:00:00Z", "run_g", "search", "{}"),
+            ),
+            nowMs = hourLater,
+        )
+        assertEquals(ActivityStatus.OK, generic.single().entries.single { it.item.kind == "tool" }.status)
+    }
+
+    @Test
     fun relativeTimeSpeaksCoarseHumanBuckets() {
         val now = java.time.Instant.parse("2026-12-05T12:00:00Z").toEpochMilli()
         assertEquals("now", activityRelativeTime("2026-12-05T11:59:30Z", now, java.time.ZoneId.of("UTC")))
@@ -127,18 +182,44 @@ class Sprint10MappersTest {
     // ---------- routines v2 (R3-04, AUTO-01/02/03) ----------
 
     @Test
-    fun routineScheduleReadsTheJoinedSpec() {
+    fun cronSpecReadsAsEveryDayAtNine() {
+        // F-34: the schedule speaks words, never the raw cron string, and "next" is
+        // computed FROM NOW (not the host's possibly stale stored nextRunAt).
         val row = JSONObject()
             .put("name", "briefing")
             .put("trigger_kind", "cron")
-            .put("spec_json", """{"cron":"0 8 * * *","timezone":"UTC","nextRunAt":"2026-12-05T08:00:00Z"}""")
-        assertEquals("0 8 * * *", parseRoutineSpec(row).optText("cron"))
-        assertEquals("UTC", parseRoutineSpec(row).optText("timezone"))
+            .put("spec_json", """{"cron":"0 9 * * *","timezone":"UTC","nextRunAt":"2026-11-26T08:00:00Z"}""")
+        assertEquals("Every day · 09:00", routineScheduleWords("0 9 * * *"))
+        assertEquals("Weekdays · 08:30", routineScheduleWords("30 8 * * 1-5"))
+        assertEquals("Every 15 min", routineScheduleWords("*/15 * * * *"))
+        assertEquals("Custom schedule", routineScheduleWords("0 9 1 * *"))
+        // The stale spec nextRunAt (26 Nov) is ignored: next is recomputed from now.
         val text = routineScheduleText(row, java.time.Instant.parse("2026-12-05T07:00:00Z").toEpochMilli(), java.time.ZoneId.of("UTC"))
-        assertTrue(text.contains("cron 0 8 * * *"))
-        assertTrue(text.contains("next"))
+        assertTrue(text.contains("Every day · 09:00"))
+        assertTrue(text.contains("next 09:00"))
+        assertTrue(!text.contains("cron"))
         // A corrupt spec degrades to an empty schedule line, never a crash.
         assertTrue(routineScheduleText(JSONObject().put("spec_json", "not json")).isEmpty())
+    }
+
+    @Test
+    fun routineNextComputesTomorrowAndWeekdaysFromNow() {
+        val zone = java.time.ZoneId.of("UTC")
+        val fridayNine = java.time.Instant.parse("2026-12-04T09:00:00Z").toEpochMilli() // a Friday 09:00
+        val fridayTen = java.time.Instant.parse("2026-12-04T10:00:00Z").toEpochMilli()
+        // Past 09:00 today → tomorrow 09:00.
+        assertEquals(
+            java.time.Instant.parse("2026-12-05T09:00:00Z").toEpochMilli(),
+            routineNextRunFromCron("0 9 * * *", fridayTen, zone),
+        )
+        // Weekday cron skips the weekend: Friday after the run → Monday.
+        assertEquals(
+            java.time.Instant.parse("2026-12-07T08:00:00Z").toEpochMilli(),
+            routineNextRunFromCron("0 8 * * 1-5", fridayTen, zone),
+        )
+        // Out-of-scope crons compute nothing (0) — the caller falls back to the spec.
+        assertEquals(0L, routineNextRunFromCron("0 9 1 * *", fridayTen, zone))
+        assertEquals("tomorrow 09:00", routineNextText("0 9 * * *", "", fridayTen, zone))
     }
 
     @Test

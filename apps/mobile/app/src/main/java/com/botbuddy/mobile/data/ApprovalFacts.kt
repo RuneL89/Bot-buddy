@@ -31,6 +31,42 @@ fun classInWords(actionClass: String): String = when (actionClass) {
 /** True when the card deserves the loudest tone everywhere (pill, borders, notifications). */
 fun isHighStakes(actionClass: String): Boolean = actionClass == "A5" || actionClass == "A4"
 
+/**
+ * F-19: the past-decisions headline — action class + verb phrase ("Send an email"),
+ * never the raw tool identifier (`mcp__botbuddy-gmail__send`). Families follow the same
+ * classifier order as [factsFor]; unknown tools degrade to the humanised name, so no
+ * `mcp__`, `__` or CamelCase identifier can reach the list.
+ */
+fun decisionTitle(tool: String, actionClass: String): String {
+    val (server, base) = splitTool(tool)
+    if (tool.isBlank()) return when (actionClass) {
+        "A5" -> "A payment"
+        "A4" -> "A delete or security change"
+        "A3" -> "A send or publish"
+        else -> "An everyday action"
+    }
+    return when {
+        server in setOf("pdfcraft", "photocraft", "wordcraft", "deckcraft", "gridcraft") || server.contains("office") ->
+            "Ran an office operation"
+        base in setOf("bash", "shell", "run_command", "terminal", "execute") || server.contains("shell") ->
+            "Ran a command"
+        base in setOf("write", "edit", "applypatch", "multiedit") -> "Wrote to a file"
+        base in setOf("send", "reply", "forward", "send_email") -> "Sent an email"
+        base in setOf("create_draft", "draft") -> "Wrote an email draft"
+        server.contains("calendar") || base in setOf("create_event", "update_event", "delete_event") ->
+            "Changed the calendar"
+        base.contains("pay") || base.contains("purchase") || base.contains("checkout") -> "Made a payment"
+        base in setOf("autofill_login", "fill_login", "fill_form") -> "Filled in a sign-in"
+        base.contains("download") -> "Downloaded a file"
+        base.contains("upload") -> "Uploaded a file"
+        base in setOf("type", "key", "press") -> "Typed on the laptop"
+        base == "click" || base == "scroll" -> "Used the mouse on the laptop"
+        base.contains("delete") || base.contains("remove") || base.contains("trash") -> "Deleted something"
+        server.contains("gmail") -> "Worked on the inbox"
+        else -> humaniseToolName(tool)
+    }
+}
+
 /** mcp__server__tool → (server, tool); bare and dotted names pass through (mirrors [actionPhrase]). */
 private fun splitTool(tool: String): Pair<String, String> {
     var cleaned = tool.trim()

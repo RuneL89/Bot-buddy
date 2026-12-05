@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -57,6 +58,7 @@ import org.json.JSONObject
  * briefing rendered as markdown, Run now, Edit (name + schedule via the host's HW-2
  * PATCH), and Delete (host cascade). TASK-06 honest states are kept from sprint 5.
  */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun RoutinesScreen(
     api: ApiClient,
@@ -65,23 +67,32 @@ fun RoutinesScreen(
     linkLive: Boolean = true,
     pendingCount: Int = 0,
     onOpenDecisions: () -> Unit = {},
+    onBack: () -> Unit = {},
+    // F-34: the list lives in the store now, so routine.started/paused/finished land live.
+    routinesStore: com.botbuddy.mobile.data.RoutinesStore? = null,
 ) {
-    var routines by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
-    // TASK-06: same honest states as Tasks — a failed fetch shows its error with Retry,
-    // never the empty-state line.
+    // F-34: the store's list when one is wired (SSE mutations visible without leaving);
+    // the local fallback keeps the screen whole for any caller without the graph.
+    val fallbackItems = remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList<JSONObject>()) }
+    val fallbackRunning = remember { kotlinx.coroutines.flow.MutableStateFlow(emptySet<String>()) }
+    val storeItems by (routinesStore?.items ?: fallbackItems).collectAsState()
+    val runningIds by (routinesStore?.runningIds ?: fallbackRunning).collectAsState()
     var loadError by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var retryTrigger by remember { mutableIntStateOf(0) }
+    // F-11: pull-to-refresh on the list, and a re-fetch when the link returns.
+    var refreshing by remember { mutableStateOf(false) }
     // Non-null = the detail view replaces the list.
     var selectedId by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val routines = storeItems
 
     suspend fun refresh() = withContext(Dispatchers.IO) {
         loading = true
         try {
-            val array = JSONArray(api.request("/routines"))
-            routines = (0 until array.length()).map { array.getJSONObject(it) }
+            val body = api.request("/routines")
+            if (routinesStore != null) routinesStore.load(body) else Unit
             loadError = null
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
@@ -92,8 +103,9 @@ fun RoutinesScreen(
         }
     }
 
-    // Fetch on entry; Retry bumps the key so the same effect re-runs the fetch.
-    LaunchedEffect(retryTrigger) { refresh() }
+    // Fetch on entry; Retry bumps the key so the same effect re-runs the fetch; F-11:
+    // the link's return re-fetches so a stale list never outlives the reconnect.
+    LaunchedEffect(retryTrigger, linkLive) { refresh() }
 
     // R0-03: a routine notification deep link lands here — scroll to it and mark it.
     LaunchedEffect(focusId, routines) {
@@ -141,7 +153,7 @@ fun RoutinesScreen(
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         // Shared shell header (sprint 8) — Routines is a Hub sub-screen now.
-        ShellTopBar(title = "Routines", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions)
+        ShellTopBar(title = "Routines", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions, onBack = onBack)
         Text("Scheduled work that runs on the laptop", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         when {
             loadError != null -> {
@@ -168,47 +180,60 @@ fun RoutinesScreen(
             TextButton(onClick = { call("POST", "/routines", JSONObject().put("preset", "inbox_triage")) }) { Text("+ 08:00 triage") }
         }
         Spacer(Modifier.height(8.dp))
-        LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
-            items(routines, key = { it.optText("id") }) { routine ->
-                val id = routine.optText("id")
-                val enabled = routine.optBoolean("enabled")
-                val focused = focusId != null && id == focusId
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = if (focused) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+        androidx.compose.material3.pulltorefresh.PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = {
+                scope.launch {
+                    refreshing = true
+                    refresh()
+                    refreshing = false
+                }
+            },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
+                items(routines, key = { it.optText("id") }) { routine ->
+                    val id = routine.optText("id")
+                    val enabled = routine.optBoolean("enabled")
+                    val focused = focusId != null && id == focusId
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = if (focused) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    routine.optText("name"),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { selectedId = id }
+                                        .padding(vertical = 4.dp),
+                                )
+                                Switch(checked = enabled, onCheckedChange = {
+                                    call("PATCH", "/routines/$id", JSONObject().put("enabled", it))
+                                }, modifier = Modifier.semantics {
+                                    // A11Y-02: an unlabelled bare switch announces nothing but
+                                    // "on/off" — name the routine it toggles.
+                                    contentDescription = "Enable ${routine.optText("name").ifBlank { "routine" }}"
+                                })
+                            }
                             Text(
-                                routine.optText("name"),
-                                style = MaterialTheme.typography.titleSmall,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable { selectedId = id }
-                                    .padding(vertical = 4.dp),
+                                buildString {
+                                    append(if (enabled) "enabled" else "paused")
+                                    if (id in runningIds) append(" · running now")
+                                    val schedule = routineScheduleText(routine)
+                                    if (schedule.isNotBlank()) append(" · $schedule")
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            Switch(checked = enabled, onCheckedChange = {
-                                call("PATCH", "/routines/$id", JSONObject().put("enabled", it))
-                            }, modifier = Modifier.semantics {
-                                // A11Y-02: an unlabelled bare switch announces nothing but
-                                // "on/off" — name the routine it toggles.
-                                contentDescription = "Enable ${routine.optText("name").ifBlank { "routine" }}"
-                            })
-                        }
-                        Text(
-                            buildString {
-                                append(if (enabled) "enabled" else "paused")
-                                val schedule = routineScheduleText(routine)
-                                if (schedule.isNotBlank()) append(" · $schedule")
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(modifier = Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = { call("POST", "/routines/$id/run") }) { Text("Run now") }
-                            OutlinedButton(onClick = { selectedId = id }) { Text("History & edit") }
+                            Row(modifier = Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = { call("POST", "/routines/$id/run") }) { Text("Run now") }
+                                OutlinedButton(onClick = { selectedId = id }) { Text("History & edit") }
+                            }
                         }
                     }
                 }
