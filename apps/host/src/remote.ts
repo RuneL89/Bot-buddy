@@ -9,6 +9,48 @@ export interface RemoteFrame {
   jpeg: string;
 }
 
+/**
+ * HW-5/R4-01 pure input math, split out of the routes so the unit tests can pin the exact
+ * argv the helper receives without ever spawning bbremote.exe.
+ */
+
+/**
+ * `/remote/move` body → `move` argv. The phone sends fractions of the frame (it knows the
+ * frame size only as w×h), the laptop needs whole pixels. Clamped to one screen per call.
+ */
+export function moveArgs(frame: RemoteFrame, dxPct: number, dyPct: number): string[] {
+  const dx = Math.round(sanitizePct(dxPct) * frame.w);
+  const dy = Math.round(sanitizePct(dyPct) * frame.h);
+  return ['move', String(dx), String(dy)];
+}
+
+/**
+ * `/remote/click` body → `click` argv. With fractions the click pre-moves to that absolute
+ * point (direct mode). WITHOUT fractions it clicks at the cursor's current spot (`cur`) —
+ * trackpad mode: the pointer has already been moved by drag, and a tap must not teleport it.
+ */
+export function clickArgs(
+  body: { xPct?: number; yPct?: number; button?: string },
+  frame: RemoteFrame,
+): string[] {
+  const button = body.button === 'right' ? 'right' : 'left';
+  const hasPoint = body.xPct !== undefined && body.yPct !== undefined;
+  if (!hasPoint) return ['click', 'cur', button];
+  const x = Math.round(sanitizeUnit(body.xPct) * frame.w);
+  const y = Math.round(sanitizeUnit(body.yPct) * frame.h);
+  return ['click', String(x), String(y), button];
+}
+
+function sanitizePct(v: number | undefined): number {
+  const n = Number(v ?? 0) || 0;
+  return Math.min(1, Math.max(-1, n));
+}
+
+function sanitizeUnit(v: number | undefined): number {
+  const n = Number(v ?? 0) || 0;
+  return Math.min(1, Math.max(0, n));
+}
+
 const HELPER_DIR = path.join(import.meta.dirname ?? '.', '..', 'native', 'build');
 const HELPER_SRC = path.join(import.meta.dirname ?? '.', '..', 'native', 'bbremote.cs');
 const HELPER_EXE = path.join(HELPER_DIR, 'bbremote.exe');
@@ -59,6 +101,11 @@ export class RemoteControl {
   async screen(quality = 55, scale = 1.0, fps = 2): Promise<RemoteFrame | null> {
     const key = `${quality}|${scale}|${fps}`;
     if (!this.capture || this.captureKey !== key) this.startStream(quality, scale, fps);
+    return this.latest;
+  }
+
+  /** The cached frame without (re)starting anything — the SSE/NDJSON stream route reads this. */
+  current(): RemoteFrame | null {
     return this.latest;
   }
 

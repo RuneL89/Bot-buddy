@@ -23,7 +23,7 @@ import { PolicyEngine, type PolicyInput } from './policy.js';
 import { ZcodeRunner } from './runner.js';
 import { MESSAGE_PLACEHOLDER_TEXT, type Store } from './store.js';
 import type { Vault } from './vault.js';
-import { RemoteControl } from './remote.js';
+import { RemoteControl, clickArgs, moveArgs, type RemoteFrame } from './remote.js';
 import { composePrompt, ensureBotWorkspace } from './workspace.js';
 import { codingRoots, listDirectory, recentCodingProjects, rememberCodingProject } from './folders.js';
 import { botsRoot, chromeProfileDir, docsHome, hostFile, screenshotsDir, version } from './paths.js';
@@ -293,15 +293,64 @@ export class HostServer {
         await reply.code(403).send({ error: 'remote control is disabled on the laptop' });
         return;
       }
-      const query = req.query as { q?: string; s?: string };
+      const query = req.query as { q?: string; s?: string; f?: string };
       const quality = Math.min(90, Math.max(30, Number(query.q ?? 55) || 55));
       const scale = Math.min(1, Math.max(0.4, Number(query.s ?? 1) || 1));
-      const frame = await this.remote.screen(quality, scale);
+      const fps = Math.min(5, Math.max(1, Number(query.f ?? 2) || 2));
+      const frame = await this.remote.screen(quality, scale, fps);
       if (!frame) {
         await reply.code(503).send({ error: 'screen stream unavailable (helper missing or session locked)' });
         return;
       }
       return { ok: true, w: frame.w, h: frame.h, jpeg: frame.jpeg };
+    });
+
+    // HW-5 (R4): one chunked frame stream for the phone's Remote v2 — NDJSON lines, one
+    // frame object per line, pushed as the bbremote child produces them instead of the
+    // phone re-requesting `/remote/screen` in a poll loop. Frame shape is identical to
+    // /remote/screen's payload, so the decoder is shared.
+    api.get('/remote/stream', async (req, reply) => {
+      if (!remoteEnabled()) {
+        await reply.code(403).send({ error: 'remote control is disabled on the laptop' });
+        return;
+      }
+      const query = req.query as { q?: string; s?: string; f?: string };
+      const quality = Math.min(90, Math.max(30, Number(query.q ?? 55) || 55));
+      const scale = Math.min(1, Math.max(0.4, Number(query.s ?? 1) || 1));
+      const fps = Math.min(5, Math.max(1, Number(query.f ?? 2) || 2));
+      await this.remote.screen(quality, scale, fps);
+      // A freshly (re)started helper needs up to one frame period before its first line.
+      let first = this.remote.current();
+      const deadline = Date.now() + 3_000;
+      while (!first && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        first = this.remote.current();
+      }
+      if (!first) {
+        await reply.code(503).send({ error: 'screen stream unavailable (helper missing or session locked)' });
+        return;
+      }
+      reply.raw.writeHead(200, {
+        'Content-Type': 'application/x-ndjson',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+      });
+      reply.hijack();
+      let lastLine = '';
+      const push = (frame: RemoteFrame) => {
+        const line = JSON.stringify({ w: frame.w, h: frame.h, jpeg: frame.jpeg });
+        if (line === lastLine) return;
+        lastLine = line;
+        reply.raw.write(`${line}\n`);
+      };
+      push(first);
+      const timer = setInterval(() => {
+        const frame = this.remote.current();
+        if (frame) push(frame);
+      }, 120);
+      req.raw.on('close', () => {
+        clearInterval(timer);
+      });
     });
 
     api.post('/remote/click', async (req, reply) => {
@@ -315,15 +364,33 @@ export class HostServer {
         await reply.code(503).send({ error: 'no screen stream' });
         return;
       }
-      const x = Math.round(Math.min(1, Math.max(0, Number(body.xPct ?? 0))) * frame.w);
-      const y = Math.round(Math.min(1, Math.max(0, Number(body.yPct ?? 0))) * frame.h);
-      const button = body.button === 'right' ? 'right' : 'left';
-      const ok = await this.remote.input(['click', String(x), String(y), button]);
+      const args = clickArgs(body, frame);
+      const ok = await this.remote.input(args);
       this.store.appendAudit({
         actor: 'owner',
         decision: 'allow',
-        resultSummary: `remote ${button} click at ${x},${y}`,
+        // clickArgs sends coordinates (direct tap) or `cur` (trackpad tap) — mirror that here.
+        resultSummary: args[1] === 'cur'
+          ? `remote ${args[2]} click at cursor`
+          : `remote ${args[3]} click at ${args[1]},${args[2]}`,
       });
+      return { ok };
+    });
+
+    // R4 trackpad mode: relative cursor movement. High-frequency (every drag delta) like
+    // scroll/type, so — deliberately — no audit entry per call; clicks stay audited.
+    api.post('/remote/move', async (req, reply) => {
+      if (!remoteEnabled()) {
+        await reply.code(403).send({ error: 'remote control is disabled on the laptop' });
+        return;
+      }
+      const body = (req.body ?? {}) as { dxPct?: number; dyPct?: number };
+      const frame = await this.remote.screen();
+      if (!frame) {
+        await reply.code(503).send({ error: 'no screen stream' });
+        return;
+      }
+      const ok = await this.remote.input(moveArgs(frame, Number(body.dxPct ?? 0), Number(body.dyPct ?? 0)));
       return { ok };
     });
 

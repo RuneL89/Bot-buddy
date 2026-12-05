@@ -1,5 +1,6 @@
 package com.botbuddy.mobile.data
 
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -121,6 +122,25 @@ class ApiClient(private val store: ConnectionStore) {
             return response.body?.bytes() ?: ByteArray(0)
         }
     }
+
+    /**
+     * HW-5 (R4): an authorised streaming GET without a read timeout — the Remote frame
+     * stream keeps a connection open for minutes. The caller executes the [Call] itself
+     * so it can [Call.cancel] it when the screen goes away (a blocked read only unblocks
+     * through cancellation, not coroutine cancellation).
+     */
+    private val streamClient: OkHttpClient = client.newBuilder()
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
+    fun streamCall(path: String): Call = streamClient.newCall(
+        Request.Builder()
+            .url(store.baseUrl + path)
+            .header("Authorization", "Bearer ${store.token}")
+            .header("X-BB-Device", store.deviceId)
+            .header("Accept", "application/x-ndjson")
+            .build(),
+    )
 
     /**
      * Stream a download straight to a file (FILE-06: the update APK is ~20 MB and must

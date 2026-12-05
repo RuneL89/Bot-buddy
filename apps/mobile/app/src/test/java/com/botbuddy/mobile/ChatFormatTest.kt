@@ -5,6 +5,7 @@ import com.botbuddy.mobile.data.PLACEHOLDER_TEXT
 import com.botbuddy.mobile.data.formatToolDuration
 import com.botbuddy.mobile.data.humaniseToolName
 import com.botbuddy.mobile.data.isPlaceholder
+import com.botbuddy.mobile.data.mentionedPaths
 import com.botbuddy.mobile.data.shouldEmit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -154,5 +155,34 @@ class ChatFormatTest {
     @Test
     fun `minutes render with remainder`() {
         assertEquals("1 m 4 s", formatToolDuration(64_000L))
+    }
+}
+
+class Sprint11PathTest {
+    // ISSUE-1 (P1): the host writes drive paths with FORWARD slashes in its replies.
+    @Test
+    fun `mentionedPaths trims trailing prose to the file extension`() {
+        val reply = "Saved to C:/Users/rune/Documents/Bot Buddy/files/report.pdf for you."
+        assertEquals(listOf("C:/Users/rune/Documents/Bot Buddy/files/report.pdf"), mentionedPaths(reply))
+    }
+
+    @Test
+    fun `mentionedPaths still matches backslash paths`() {
+        val reply = "Saved to C:\\Users\\rune\\files\\report.pdf."
+        assertEquals(listOf("C:\\Users\\rune\\files\\report.pdf"), mentionedPaths(reply))
+    }
+
+    @Test
+    fun `mentionedPaths keeps relative file paths and dedupes`() {
+        // Real bot replies list files one per line; space-chained prose collapses into a
+        // single trimmed match by design (paths may contain spaces: "…/Bot Buddy/…").
+        val reply = "files/a.pdf\ndownloads/b.pdf\nfiles/a.pdf"
+        val found = mentionedPaths(reply)
+        assertEquals(listOf("files/a.pdf", "downloads/b.pdf"), found)
+    }
+
+    @Test
+    fun `mentionedPaths ignores non-paths`() {
+        assertEquals(emptyList<String>(), mentionedPaths("Just text, no paths here. C: drive mention alone."))
     }
 }

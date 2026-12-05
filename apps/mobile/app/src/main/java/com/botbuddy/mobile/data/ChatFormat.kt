@@ -73,3 +73,39 @@ fun formatToolDuration(ms: Long): String = when {
     ms < 60_000L -> "${ms / 1_000} s"
     else -> "${ms / 60_000} m ${(ms % 60_000) / 1_000} s"
 }
+
+/**
+ * Laptop paths the bot mentions become tappable download chips on the phone. The host
+ * writes drive paths with FORWARD slashes in its own replies (C:/Users/...) while other
+ * text uses backslashes — both must match (sprint-11 verifier ISSUE-1).
+ */
+val WIN_PATH_RE = Regex("[A-Za-z]:[\\\\/][A-Za-z0-9 ._()\\\\/-]{3,160}")
+val REL_PATH_RE = Regex("(?<![A-Za-z0-9:])(?:files|downloads|office|artifacts)[\\\\/][A-Za-z0-9 ._()\\\\/-]{3,160}")
+
+/**
+ * The character classes include spaces (real paths contain them: "…/Bot Buddy/files/…"), so
+ * a greedy match swallows trailing prose ("report.pdf for you."). Trim each match to its
+ * last known file extension — the deliverables this product produces are a fixed, small set,
+ * which makes the cut deterministic and testable.
+ */
+private val KNOWN_EXTENSIONS = Regex("\\.(?:pdf|docx?|xlsx?|pptx|txt|md|png|jpe?g|csv|zip|ps1|bat|json|html?)\\b", RegexOption.IGNORE_CASE)
+
+private fun trimToPathTail(match: String): String {
+    val ends = KNOWN_EXTENSIONS.findAll(match).toList()
+    return if (ends.isEmpty()) match else match.substring(0, ends.last().range.last + 1)
+}
+
+fun mentionedPaths(content: String): List<String> {
+    val found = LinkedHashMap<String, String>()
+    for (match in WIN_PATH_RE.findAll(content)) {
+        val path = trimToPathTail(match.value)
+        found[path] = path
+    }
+    for (match in REL_PATH_RE.findAll(content)) {
+        val path = trimToPathTail(match.value)
+        // A relative path inside an already-matched drive path is the same file, not a chip.
+        if (found.values.any { it.contains(path) }) continue
+        found.putIfAbsent(path, path)
+    }
+    return found.values.toList()
+}

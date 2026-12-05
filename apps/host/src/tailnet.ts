@@ -109,6 +109,12 @@ const ALLOWED: Array<{ m: string; re: RegExp }> = [
 /** Remote GUI + app updates join in later phases; kept explicit here. */
 const PLANNED: Array<{ m: string; re: RegExp }> = [
   { m: 'GET', re: /^\/devices\/apk\/latest$/ },
+  // HW-5/R4 (sprint 11, owner-review list): the stream is the phone's frame feed (same
+  // payload as /remote/screen, one NDJSON line per frame); /remote/move is the trackpad's
+  // relative pointer drag — no audit entry per drag delta, clicks stay audited. Both remain
+  // behind the device token and the remoteControl.enabled kill switch.
+  { m: 'GET', re: /^\/remote\/stream$/ },
+  { m: 'POST', re: /^\/remote\/move$/ },
   { m: 'GET', re: /^\/remote\/screen$/ },
   { m: 'POST', re: /^\/remote\/(click|type|key|scroll)$/ },
 ];

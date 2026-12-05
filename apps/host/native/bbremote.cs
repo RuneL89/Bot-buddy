@@ -1,7 +1,9 @@
 // bbremote — Bot Buddy's tiny remote-control helper for the laptop.
 //
 //   bbremote screen [fps] [quality] [scale]   JSON lines: {"w":W,"h":H,"jpeg":"<base64>"}
-//   bbremote click X Y left|right             absolute screen pixels
+//   bbremote click X Y left|right             absolute screen pixels (X Y = "cur" clicks
+//                                             where the cursor already is — trackpad tap)
+//   bbremote move DX DY                       relative cursor move, screen pixels (trackpad)
 //   bbremote type <text>                      unicode text injection
 //   bbremote key <name>                       named key press (enter, esc, tab, …)
 //   bbremote scroll <delta>                   vertical wheel
@@ -11,6 +13,7 @@
 // the owner's interactive session; input reaches the real desktop.
 
 using System;
+using System.Globalization;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -63,6 +66,7 @@ public static class BbRemote
             {
                 case "screen": Stream(args); return 0;
                 case "click": Click(args); return 0;
+                case "move": MoveBy(args); return 0;
                 case "type": TypeText(args); return 0;
                 case "key": Key(args); return 0;
                 case "scroll": Scroll(args); return 0;
@@ -83,16 +87,18 @@ public static class BbRemote
 
     static void Usage()
     {
-        Console.Error.WriteLine("bbremote screen|click|type|key|scroll|info");
+        Console.Error.WriteLine("bbremote screen|click|move|type|key|scroll|info");
     }
 
     // ---- screen streaming -------------------------------------------------------
 
     static void Stream(string[] args)
     {
-        double fps = args.Length > 1 ? double.Parse(args[1]) : 2.0;
-        long quality = args.Length > 2 ? long.Parse(args[2]) : 55;
-        double scale = args.Length > 3 ? double.Parse(args[3]) : 1.0;
+        // Invariant culture: the laptop may run a comma-decimal locale (fi-FI), where
+        // double.Parse("0.6") would read as 6 and get clamped back to full size (P3).
+        double fps = args.Length > 1 ? double.Parse(args[1], CultureInfo.InvariantCulture) : 2.0;
+        long quality = args.Length > 2 ? long.Parse(args[2], CultureInfo.InvariantCulture) : 55;
+        double scale = args.Length > 3 ? double.Parse(args[3], CultureInfo.InvariantCulture) : 1.0;
         if (fps <= 0 || fps > 10) fps = 2;
         if (quality <= 0 || quality > 95) quality = 55;
         if (scale <= 0 || scale > 1.5) scale = 1.0;
@@ -109,7 +115,11 @@ public static class BbRemote
         var stdout = Console.Out;
         var buffer = new StringBuilder(1 << 20);
 
+        // Full-size capture each frame, then scale-DRAW into the target bitmap:
+        // CopyFromScreen alone CROPS (1:1 block copy) when the target bitmap is smaller
+        // than the screen — scale < 1 would show only the top-left corner (P3).
         using (var bitmap = new Bitmap(targetWidth, targetHeight, PixelFormat.Format24bppRgb))
+        using (var full = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb))
         using (var graphics = Graphics.FromImage(bitmap))
         {
             graphics.CompositingQuality = CompositingQuality.HighSpeed;
@@ -118,7 +128,11 @@ public static class BbRemote
             {
                 try
                 {
-                    graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0, new Size(bounds.Width, bounds.Height));
+                    using (var capture = Graphics.FromImage(full))
+                    {
+                        capture.CopyFromScreen(bounds.X, bounds.Y, 0, 0, new Size(bounds.Width, bounds.Height));
+                    }
+                    graphics.DrawImage(full, new Rectangle(0, 0, targetWidth, targetHeight), new Rectangle(0, 0, bounds.Width, bounds.Height), GraphicsUnit.Pixel);
                     using (var stream = new MemoryStream())
                     {
                         bitmap.Save(stream, jpegCodec, parameters);
@@ -150,21 +164,50 @@ public static class BbRemote
 
     static void Click(string[] args)
     {
+        bool right = args.Length > 3 && args[3] == "right" || args.Length > 2 && args[2] == "right";
+        int down = right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+        int up = right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+
+        if (args.Length > 1 && args[1] == "cur")
+        {
+            // Trackpad tap: press where the cursor already sits — no pre-move, so a tap can
+            // never teleport the pointer back to a stale position.
+            Send(new INPUT { type = INPUT_MOUSE, u = new INPUTUNION { mi = MouseInput(0, 0, down, 0) } });
+            Thread.Sleep(30);
+            Send(new INPUT { type = INPUT_MOUSE, u = new INPUTUNION { mi = MouseInput(0, 0, up, 0) } });
+            return;
+        }
+
         int x = int.Parse(args[1]);
         int y = int.Parse(args[2]);
-        bool right = args.Length > 3 && args[3] == "right";
 
         var bounds = ScreenBounds();
         int normX = (x * 65535) / Math.Max(1, bounds.Width - 1);
         int normY = (y * 65535) / Math.Max(1, bounds.Height - 1);
-        int down = right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
-        int up = right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
 
         Send(new INPUT { type = INPUT_MOUSE, u = new INPUTUNION { mi = MouseInput(normX, normY, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0) } });
         Thread.Sleep(20);
         Send(new INPUT { type = INPUT_MOUSE, u = new INPUTUNION { mi = MouseInput(0, 0, down, 0) } });
         Thread.Sleep(30);
         Send(new INPUT { type = INPUT_MOUSE, u = new INPUTUNION { mi = MouseInput(0, 0, up, 0) } });
+    }
+
+    // Relative cursor move in whole screen pixels (the trackpad's finger deltas). The target
+    // is computed from the CURRENT cursor and sent as an ABSOLUTE normalized move: SendInput's
+    // relative moves pass through Windows pointer ballistics ("enhance pointer precision"),
+    // which make the same finger distance land differently depending on flick speed — absolute
+    // moves bypass that, so the phone's drag gain stays constant.
+    static void MoveBy(string[] args)
+    {
+        int dx = int.Parse(args[1]);
+        int dy = int.Parse(args[2]);
+        var bounds = ScreenBounds();
+        var cursor = Cursor.Position;
+        int x = Math.Max(bounds.X, Math.Min(bounds.X + bounds.Width - 1, cursor.X + dx));
+        int y = Math.Max(bounds.Y, Math.Min(bounds.Y + bounds.Height - 1, cursor.Y + dy));
+        int normX = ((x - bounds.X) * 65535) / Math.Max(1, bounds.Width - 1);
+        int normY = ((y - bounds.Y) * 65535) / Math.Max(1, bounds.Height - 1);
+        Send(new INPUT { type = INPUT_MOUSE, u = new INPUTUNION { mi = MouseInput(normX, normY, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0) } });
     }
 
     static MOUSEINPUT MouseInput(int dx, int dy, int flags, int wheel)

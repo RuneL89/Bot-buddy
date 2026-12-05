@@ -88,6 +88,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
+import com.botbuddy.mobile.data.mentionedPaths
 import com.botbuddy.mobile.data.ApprovalUi
 import com.botbuddy.mobile.data.ApprovalsStore
 import com.botbuddy.mobile.data.ChatMessageUi
@@ -132,17 +133,6 @@ import org.json.JSONObject
 import java.io.File
 
 private val WIDGET_RE = Regex("```bb-widget\\s*\\n([\\s\\S]*?)```")
-
-/** Laptop paths the bot mentions become tappable download chips on the phone. */
-private val WIN_PATH_RE = Regex("[A-Za-z]:\\\\[A-Za-z0-9 ._()\\\\-]{3,160}")
-private val REL_PATH_RE = Regex("(?<![A-Za-z0-9:])(?:files|downloads|office|artifacts)[\\\\/][A-Za-z0-9 ._()\\\\/-]{3,160}")
-
-private fun mentionedPaths(content: String): List<String> {
-    val found = LinkedHashMap<String, String>()
-    for (match in WIN_PATH_RE.findAll(content)) found[match.value] = match.value
-    for (match in REL_PATH_RE.findAll(content)) found.putIfAbsent(match.value, match.value)
-    return found.values.toList()
-}
 
 /** A chat bubble is text plus optional widget cards parsed from bb-widget fences. */
 private data class Segment(val text: String, val widget: JSONObject? = null)
@@ -741,6 +731,7 @@ fun ChatScreen(
                             onWidgetSend = { text -> setComposer(text); doSend(interrupt = true) },
                             onOpenFile = { previewPath = it },
                             onToast = onToast,
+                            api = api,
                         )
                     }
                     is TranscriptItem.RunSummaryRow -> RunSummaryRowView(item.durationMs)
@@ -835,20 +826,39 @@ fun ChatScreen(
             Column(modifier = Modifier.padding(8.dp)) {
                 if (attachments.isNotEmpty()) {
                     // Wraps instead of overflowing: several attachments must stay visible (R0-12).
+                    // COMP-09: each chip has an × — a wrong attach is REMOVED, not sent.
                     FlowRow(
                         modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         attachments.forEach { (uploadId, name) ->
-                            Text(
-                                "📎 ${name.take(18)}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.secondary,
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant)
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                            )
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    "📎 $name",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(end = 2.dp),
+                                )
+                                Text(
+                                    "×",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            chat.attachments.value = attachments.filterNot { it.first == uploadId }
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                                        .semantics { contentDescription = "Remove attachment $name" },
+                                )
+                            }
                         }
                     }
                 }
@@ -1284,6 +1294,7 @@ private fun AssistantGroupRow(
     onWidgetSend: (String) -> Unit,
     onOpenFile: (String) -> Unit,
     onToast: (String) -> Unit,
+    api: ApiClient,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     // Selection mode (CHAT-05/A11Y-04): long-press offers "Select text"; the SelectionContainer
@@ -1404,12 +1415,10 @@ private fun AssistantGroupRow(
                             )
                         }
                     }
-                    // Laptop paths become tappable download chips; wrapped so long lists never
-                    // overflow (CHAT-15).
+                    // FILE-04: laptop paths Buddy produced render as ONE deliverables card
+                    // (type glyphs, open/share) instead of a scatter of bare chips.
                     if (paths.isNotEmpty()) {
-                        FlowRow(modifier = Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            paths.forEach { path -> FileChip(path, onOpen = onOpenFile) }
-                        }
+                        DeliverablesCard(paths = paths, api = api, onOpen = onOpenFile, onToast = onToast)
                     }
                     if (selecting) {
                         Text(
