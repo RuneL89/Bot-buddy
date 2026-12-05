@@ -13,18 +13,32 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.botbuddy.mobile.data.AppGraph
+import com.botbuddy.mobile.data.Mood
+import com.botbuddy.mobile.data.classInWords
+import com.botbuddy.mobile.data.humaniseToolName
+import com.botbuddy.mobile.data.isFinished
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Foreground service (specialUse — a persistent live link to the owner's laptop is the
  * product; see the PROPERTY_SPECIAL_USE_FGS_SUBTYPE in the manifest) keeping one SSE
  * connection alive while the app is backgrounded, and turning events into tap-through
- * notifications: approvals, run results, routine results. No inline actions (product
- * decision).
+ * notifications under the R2-06 rules (plan §4.11):
+ *
+ * - Results/routines fire ONLY while the app is in the background (NTF-03 — nothing for
+ *   a screen the owner is already looking at).
+ * - Approvals (heads-up) fire regardless of app state, but NOT when the desktop app is
+ *   in the foreground — the desktop toast already covers it (HW-8 de-dup, NTF-07).
+ * - The ongoing Link notification becomes the working-state line while a run is active:
+ *   "Buddy is working · {action}", at most one update per 10 s (WORK-11).
+ * No inline actions (product decision). Per-category muting is OS-level via channels
+ * (Approvals / Results / Connection); in-app toggles are the R3 Hub.
  */
 class LiveService : Service() {
 
@@ -39,6 +53,16 @@ class LiveService : Service() {
     // Oldest ids are evicted; they are also the least likely to be seen again.
     private val seenApprovals = LinkedHashMap<String, Boolean>()
 
+    // HW-8: the desktop app's foreground flag, mirrored from GET /state (`desktopForeground`).
+    // Refreshed on a light poll so approval de-dup stays right even between our fetches.
+    @Volatile
+    private var desktopForeground = false
+
+    // WORK-11: the last text the ongoing notification carried, and when — the throttle
+    // (≥10 s between updates) keeps a chatty run from refreshing the bar every second.
+    private var lastStatusText = ""
+    private var lastStatusUpdateMs = 0L
+
     override fun onCreate() {
         super.onCreate()
         // START_STICKY can resurrect this service in a fresh process where MainActivity
@@ -50,6 +74,8 @@ class LiveService : Service() {
             scope.launch {
                 AppGraph.live.rawEvents.collect { (name, payload) -> handleEvent(name, payload) }
             }
+            scope.launch { pollDesktopForeground() }
+            scope.launch { reflectWorkingState() }
         }
     }
 
@@ -90,12 +116,18 @@ class LiveService : Service() {
             "approval.created" -> {
                 val id = payload.optString("id")
                 if (id.isNotEmpty() && rememberApproval(id)) {
+                    // HW-8 de-dup: the desktop shows its own card/toast — the phone stays
+                    // quiet while the desktop is in front. Deciding stays possible on both.
+                    if (desktopForeground) return
                     val tool = payload.optString("tool_name")
                     val risk = payload.optString("risk_summary")
+                    // Plan §4.11 Approvals row: "{Class}: {verb phrase}" — the class in
+                    // words plus the host's human title (HW-7), not the raw tool name.
+                    val title = payload.optString("title").ifBlank { humaniseToolName(tool) }
                     notify(
                         manager,
                         CHANNEL_APPROVALS,
-                        "Approval needed: $tool",
+                        "${classInWords(payload.optString("action_class"))}: $title",
                         risk.ifBlank { "Bot Buddy is asking permission for $tool" },
                         NavTargets.TAB_APPROVALS,
                         id.hashCode(),
@@ -103,32 +135,57 @@ class LiveService : Service() {
                     )
                 }
             }
-            "run.finished" -> {
-                val status = payload.optString("status")
-                val text = when (status) {
-                    "completed" -> "Buddy finished the task"
-                    "failed" -> "Buddy's task failed"
-                    else -> return
+            "task.updated" -> {
+                // NTF-05: the host's owner-wait signal — a task paused for the owner's input
+                // ("{What} needs you"). Fires like approvals (actionable from either side),
+                // suppressed while the desktop is in front; opens the focused task.
+                if (payload.optString("status") == "waiting" && !desktopForeground) {
+                    val taskId = payload.optString("taskId")
+                    if (taskId.isNotEmpty() && rememberApproval("wait-$taskId")) {
+                        notify(
+                            manager,
+                            CHANNEL_NEEDS_YOU,
+                            "A task needs you",
+                            "Buddy is waiting for your input — tap to open it",
+                            NavTargets.TAB_TASKS,
+                            ("wait-$taskId").hashCode(),
+                            highImportance = true,
+                            taskId = taskId,
+                        )
+                    }
                 }
-                // Open the conversation that finished, not just the chat tab.
+            }
+            "run.finished" -> {
+                // NTF-03: nothing for a screen the owner is looking at. The transcript
+                // already carries the result; the notification is for the away case.
+                if (AppGraph.appInForeground.value) return
+                val status = payload.optString("status")
+                if (status != "completed" && status != "failed") return
+                // Plan §4.11 Results row: "Done: {first line}" / "Failed: {reason}" — the
+                // first assistant line is one small fetch, best-effort (ISSUE-4).
                 val session = payload.optString("sessionId").takeIf { it.isNotEmpty() && it != "null" }
-                notify(
-                    manager,
-                    CHANNEL_RESULTS,
-                    text,
-                    "Tap to open the chat",
-                    NavTargets.TAB_CHAT,
-                    idFor(payload),
-                    highImportance = false,
-                    sessionId = session,
-                )
+                scope.launch {
+                    val (title, text) = resultContent(status, payload.optString("error"), session)
+                    notify(
+                        manager,
+                        CHANNEL_RESULTS,
+                        title,
+                        text,
+                        NavTargets.TAB_CHAT,
+                        idFor(payload),
+                        highImportance = false,
+                        sessionId = session,
+                        mood = if (status == "completed") Mood.HAPPY else Mood.CONCERNED,
+                    )
+                }
             }
             "routine.finished" -> {
+                if (AppGraph.appInForeground.value) return
                 val routineName = payload.optString("name", "Routine")
                 val status = payload.optString("status")
                 val summary = payload.optString("summary").ifBlank { if (status == "done") "Completed" else "Failed" }
                 // NAV-09: the notification opens Routines focused on this routine, not just
-                // the activity tab. (The decision sheet inside chat arrives with R2-04.)
+                // the activity tab. (The decision sheet inside chat arrived with R2-04.)
                 notify(
                     manager,
                     CHANNEL_RESULTS,
@@ -143,6 +200,50 @@ class LiveService : Service() {
         }
     }
 
+    /**
+     * HW-8: a light poll of `GET /state` keeps `desktopForeground` current (the field is
+     * not secret and /state is device-allowed). Failures leave the last known value —
+     * a missed poll at worst delays one notification.
+     */
+    private suspend fun pollDesktopForeground() {
+        while (true) {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val body = AppGraph.api.request("/state")
+                    desktopForeground = org.json.JSONObject(body).optBoolean("desktopForeground", false)
+                }
+            }
+            delay(DESKTOP_POLL_MS)
+        }
+    }
+
+    /**
+     * WORK-11: the ongoing notification carries the working state — "Buddy is working ·
+     * {action}" while any run is active (the open session's run wins), the plain "linked"
+     * line otherwise. At most one update per 10 s, and only when the text actually
+     * changed, so the status bar never flickers on every streamed step.
+     */
+    private suspend fun reflectWorkingState() {
+        val manager = getSystemService(NotificationManager::class.java)
+        while (true) {
+            val states = AppGraph.runs.states.value
+            val active = states[AppGraph.runs.currentSessionId.value]?.takeUnless { it.status.isFinished }
+                ?: states.values.firstOrNull { !it.status.isFinished }
+            val text = if (active == null) {
+                "Connected to your laptop over Tailscale"
+            } else {
+                "Buddy is working · ${active.currentAction}"
+            }
+            val now = System.currentTimeMillis()
+            if (text != lastStatusText && now - lastStatusUpdateMs >= WORK_UPDATE_MIN_MS) {
+                lastStatusText = text
+                lastStatusUpdateMs = now
+                manager.notify(NOTIF_ID, statusNotification(text))
+            }
+            delay(WORK_UPDATE_MIN_MS)
+        }
+    }
+
     /** True the first time an id is seen; false when it is a duplicate or was evicted before. */
     private fun rememberApproval(id: String): Boolean {
         if (seenApprovals.put(id, true) != null) return false
@@ -151,6 +252,35 @@ class LiveService : Service() {
             seenApprovals.remove(eldest)
         }
         return true
+    }
+
+    /**
+     * Plan §4.11 Results content: "Done: {first line}" / "Failed: {reason}". The first
+     * assistant line comes from one small messages fetch (backgrounded only, best-effort —
+     * any failure falls back to the generic text). Returns title to text.
+     */
+    private suspend fun resultContent(status: String, error: String, session: String?): Pair<String, String> {
+        if (status == "failed") {
+            val reason = error.lineSequence().firstOrNull { it.isNotBlank() } ?: "The run failed"
+            return "Failed: $reason" to reason.take(180)
+        }
+        var firstLine = ""
+        if (session != null) {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val rows = org.json.JSONArray(AppGraph.api.request("/messages?sessionId=$session"))
+                    for (i in rows.length() - 1 downTo 0) {
+                        val row = rows.optJSONObject(i) ?: continue
+                        if (row.optString("role") == "assistant" && row.optString("content").isNotBlank()) {
+                            firstLine = row.optString("content").lineSequence().firstOrNull { it.isNotBlank() } ?: ""
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        val title = if (firstLine.isNotBlank()) "Done: $firstLine" else "Buddy finished the task"
+        return title to "Tap to open the chat"
     }
 
     private fun idFor(payload: org.json.JSONObject): Int =
@@ -166,12 +296,15 @@ class LiveService : Service() {
         highImportance: Boolean,
         sessionId: String? = null,
         routineId: String? = null,
+        taskId: String? = null,
+        mood: Mood = Mood.IDLE,
     ) {
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(NavTargets.EXTRA_TAB, tab)
             sessionId?.takeIf { it.isNotEmpty() && it != "null" }?.let { putExtra(NavTargets.EXTRA_SESSION, it) }
             routineId?.takeIf { it.isNotEmpty() && it != "null" }?.let { putExtra(NavTargets.EXTRA_ROUTINE, it) }
+            taskId?.takeIf { it.isNotEmpty() && it != "null" }?.let { putExtra(NavTargets.EXTRA_TASK, it) }
         }
         val pending = PendingIntent.getActivity(
             this,
@@ -181,6 +314,7 @@ class LiveService : Service() {
         )
         val notification: Notification = NotificationCompat.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_notification)
+            .setLargeIcon(NotificationMascot.bitmap(this, mood))
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
@@ -190,7 +324,7 @@ class LiveService : Service() {
         runCatching { manager.notify(id, notification) }
     }
 
-    private fun connectedNotification(): Notification {
+    private fun statusNotification(text: String): Notification {
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
@@ -203,11 +337,13 @@ class LiveService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_STATUS)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Bot Buddy is linked")
-            .setContentText("Connected to your laptop over Tailscale")
+            .setContentText(text)
             .setOngoing(true)
             .setContentIntent(pending)
             .build()
     }
+
+    private fun connectedNotification(): Notification = statusNotification("Connected to your laptop over Tailscale")
 
     private fun createChannels() {
         val manager = getSystemService(NotificationManager::class.java)
@@ -217,13 +353,18 @@ class LiveService : Service() {
             },
         )
         manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_NEEDS_YOU, "Needs you", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Tasks waiting for your input"
+            },
+        )
+        manager.createNotificationChannel(
             NotificationChannel(CHANNEL_RESULTS, "Results", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                description = "Task and routine results"
+                description = "Task and routine results while the app is in the background"
             },
         )
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_STATUS, "Connection", NotificationManager.IMPORTANCE_MIN).apply {
-                description = "Laptop link status"
+                description = "Laptop link status and working state"
             },
         )
     }
@@ -239,6 +380,7 @@ class LiveService : Service() {
     companion object {
         private const val TAG = "LiveService"
         const val CHANNEL_APPROVALS = "approvals"
+        const val CHANNEL_NEEDS_YOU = "needsyou"
         const val CHANNEL_RESULTS = "results"
         const val CHANNEL_STATUS = "connection"
         const val NOTIF_ID = 42
@@ -248,5 +390,11 @@ class LiveService : Service() {
 
         /** Pause before re-kicking after a timeout, so the teardown settles first. */
         const val RESTART_DELAY_MS = 2_000L
+
+        /** WORK-11: at most one working-state update per 10 s (plan §4.11 Link row). */
+        const val WORK_UPDATE_MIN_MS = 10_000L
+
+        /** HW-8 poll cadence: cheap request, fresh enough for the approval de-dup. */
+        const val DESKTOP_POLL_MS = 45_000L
     }
 }

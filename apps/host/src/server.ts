@@ -81,6 +81,8 @@ export class HostServer {
   private tailnetApp: FastifyInstance | null = null;
   private tailnetIp: string | null = null;
   private heartbeat: NodeJS.Timeout | null = null;
+  // HW-8: desktop window focus, updated by /internal/desktop-foreground; exposed in /state.
+  private desktopForeground = false;
 
   constructor(private readonly deps: HostDeps) {
     this.store = deps.store;
@@ -139,7 +141,23 @@ export class HostServer {
     this.registerApiRoutes(this.app);
     this.registerEvents();
     this.pairing = new PairingBroker(this.store);
+    // Sprint-7 ISSUE-3: a spawned CLI that dies without a final event leaves its run row
+    // `running` forever — the phone then shows Stop for a dead run. Sweep dead pids.
+    this.pidSweep = setInterval(() => {
+      try {
+        const done = this.store.sweepDeadPidRuns();
+        for (const runId of done) {
+          const run = this.store.getRun(runId);
+          if (run) this.broadcast('run.finished', { runId, sessionId: run.session_id, status: 'cancelled' });
+        }
+      } catch {
+        // the sweep must never take the host down — next tick retries
+      }
+    }, 60_000);
+    this.pidSweep.unref?.();
   }
+
+  private pidSweep?: ReturnType<typeof setInterval>;
 
   private registerAuth(): void {
     this.app.addHook('onRequest', async (req, reply) => {
@@ -379,6 +397,8 @@ export class HostServer {
       version,
       bots: this.store.listBots(),
       pendingApprovals: this.approvals.pendingCount(),
+      // HW-8: whether the desktop app's window is in the foreground right now.
+      desktopForeground: this.desktopForeground,
     }));
 
     api.get('/bots', async () => this.store.listBots());
@@ -1584,6 +1604,17 @@ export class HostServer {
       pending: this.approvals.pendingCount(),
       hostFile: existsSync(hostFile),
     }));
+
+    // HW-8: the desktop Electron app reports its window focus/blur here (fire-and-forget
+    // from the main process). The phone reads the flag from GET /state so it can keep
+    // its approval notification quiet while the desktop card/toast is already in front
+    // of the owner (NTF-07 de-dup). Not a secret; loopback-only — the tailnet listener
+    // hard-404s every /internal/* route (tailnet.ts), so device clients can never touch it.
+    api.post('/internal/desktop-foreground', async (req) => {
+      const body = (req.body ?? {}) as { value?: boolean };
+      this.desktopForeground = Boolean(body.value);
+      return { ok: true, desktopForeground: this.desktopForeground };
+    });
   }
 
   private pathExists(input: Record<string, unknown>): boolean | undefined {

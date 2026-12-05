@@ -449,6 +449,58 @@ export class Store {
     ).map((row) => row.id);
   }
 
+  /**
+   * Finalise runs stuck in `running` (sprint-7 ISSUE-3: a killed/cancelled runner could
+   * leave the row un-finalised, and the phone then shows Stop for a dead run). Called at
+   * host start — no child process can survive a restart — and usable as a sweep.
+   * Returns the ids it finalised.
+   */
+  failStaleRunningRuns(reason = 'Run was interrupted (host restarted or the process was lost)'): string[] {
+    const now = new Date().toISOString();
+    const stuck = this.db
+      .prepare("SELECT id FROM runs WHERE status = 'running' AND ended_at IS NULL")
+      .all() as Array<{ id: string }>;
+    for (const { id } of stuck) {
+      this.db
+        .prepare(
+          "UPDATE runs SET status = 'failed', ended_at = ?, error_code = 'interrupted', error_text = ? WHERE id = ?",
+        )
+        .run(now, reason, id);
+    }
+    return stuck.map((row) => row.id);
+  }
+
+  /** Running rows that carry a spawned pid — the ones a lost process can strand. */
+  listRunningRunsWithPid(): Array<{ id: string; session_id: string; pid: number }> {
+    return this.db
+      .prepare("SELECT id, session_id, pid FROM runs WHERE status = 'running' AND pid IS NOT NULL")
+      .all() as Array<{ id: string; session_id: string; pid: number }>;
+  }
+
+  /**
+   * Sprint-7 ISSUE-3: when a spawned CLI dies without a final event (killed wrapper,
+   * orphaned child holding the pipes), its run row stays `running` forever and the phone
+   * shows Stop for a dead run. A pid is probed — ESRCH means the process is gone and the
+   * row is finalised as cancelled; EPERM means it is alive under another user and left alone.
+   * Returns the ids it finalised.
+   */
+  sweepDeadPidRuns(): string[] {
+    const done: string[] = [];
+    for (const run of this.listRunningRunsWithPid()) {
+      try {
+        process.kill(run.pid, 0);
+      } catch {
+        this.db
+          .prepare(
+            "UPDATE runs SET status = 'cancelled', ended_at = ?, error_code = 'process_lost', error_text = 'The run process ended without reporting' WHERE id = ?",
+          )
+          .run(new Date().toISOString(), run.id);
+        done.push(run.id);
+      }
+    }
+    return done;
+  }
+
   /** Consistent on-disk backup (includes WAL content). Caller handles rotation. */
   backupTo(file: string): void {
     this.db.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);

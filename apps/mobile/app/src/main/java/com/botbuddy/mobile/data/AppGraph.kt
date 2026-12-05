@@ -4,6 +4,7 @@ import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -27,6 +28,13 @@ object AppGraph {
         private set
     lateinit var live: LiveConnection
         private set
+
+    /**
+     * R2-06 (HW-8, NTF-03): is THIS app on screen? Wired from ProcessLifecycleOwner in
+     * MainActivity; read by LiveService to keep finish/routine notifications off while
+     * the owner is already looking at the app. False until the first resume.
+     */
+    val appInForeground = MutableStateFlow(false)
 
     @Synchronized
     fun init(context: Context) {
@@ -53,6 +61,7 @@ object AppGraph {
         // state is re-read from `GET /runs/:id` so steps/status resume after a link drop
         // (or a process restart, where only /messages' pending rows remember the run).
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        ioScope = scope
         live.onReconnected = {
             scope.launch {
                 val session = chat.sessionId.value
@@ -62,7 +71,50 @@ object AppGraph {
                 }.isSuccess
                 if (refreshed) chat.settleSendAfterReconnect()
                 if (session.isNotEmpty()) reconcileRun(session)
+                refreshAutonomy()
+                refreshApprovals()
             }
+        }
+    }
+
+    /**
+     * Sprint-7 ISSUE-2: the Needs-you pill must be right from the moment the link is up,
+     * not only after the Approvals tab has been visited — the host's pending list is the
+     * source of truth and SSE only carries changes from now on.
+     */
+    fun refreshApprovals() {
+        ioScope.launch {
+            runCatching {
+                approvals.load(api.request("/approvals"))
+            }
+        }
+    }
+
+    /** The app graph's one IO scope (reconnect reconcile, autonomy refresh, pause calls). */
+    private lateinit var ioScope: CoroutineScope
+
+    /**
+     * R2-05 (STAT-02): the autonomy pause is laptop-wide state the phone only learns
+     * through `autonomy.changed` — which fires on CHANGES, never on connect. Re-read
+     * `GET /autonomy` whenever the link (re)establishes so the red banner reflects
+     * reality instead of a possibly pre-connection guess.
+     */
+    fun refreshAutonomy() {
+        ioScope.launch {
+            runCatching {
+                val body = api.request("/autonomy")
+                chat.autonomyPaused.value = JSONObject(body).optBoolean("paused", false)
+            }
+        }
+    }
+
+    /** POST /autonomy/pause — the same route the desktop tray uses. */
+    fun setAutonomyPaused(paused: Boolean) {
+        ioScope.launch {
+            runCatching {
+                api.request("/autonomy/pause", "POST", JSONObject().put("paused", paused))
+            }
+            chat.autonomyPaused.value = paused
         }
     }
 

@@ -20,8 +20,8 @@ android {
         applicationId = "com.botbuddy.mobile"
         minSdk = 34
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.6.1"
+        versionCode = 12
+        versionName = "0.7.0"
     }
 
     signingConfigs {
@@ -66,6 +66,9 @@ dependencies {
     // CollectAsState for the app's lifecycle: the mascot animates only while the app is
     // resumed (plan §5.4 animation rules; the plan's own dependency list, R0–R3).
     implementation(libs.androidx.lifecycle.runtime.compose)
+    // R2-06 (HW-8 phone side): ProcessLifecycleOwner drives the app-foreground flag the
+    // notification rules read — result notifications only fire while the app is away.
+    implementation(libs.androidx.lifecycle.process)
     implementation(libs.okhttp)
     implementation(libs.coil.compose)
     implementation(libs.multiplatform.markdown.renderer)

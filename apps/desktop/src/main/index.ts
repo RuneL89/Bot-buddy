@@ -455,6 +455,18 @@ function createWindow(): void {
   });
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
 
+  // HW-8: report this window's foreground state to the host (fire-and-forget from the
+  // main process). The phone reads it from GET /state and keeps its approval
+  // notification quiet while the desktop card/toast is already in front of the owner
+  // (NTF-07 de-dup). Never surfaced as an error: a missed report only delays the de-dup.
+  const reportForeground = (value: boolean): void => {
+    void hostApi('/internal/desktop-foreground', 'POST', { value }).catch(() => undefined);
+  };
+  mainWindow.on('focus', () => reportForeground(true));
+  mainWindow.on('blur', () => reportForeground(false));
+  // Hide-to-tray blurs only when the window had focus; report it explicitly either way.
+  mainWindow.on('hide', () => reportForeground(false));
+
   if (process.env.ELECTRON_RENDERER_URL) {
     void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
   } else {

@@ -80,6 +80,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
@@ -290,6 +291,32 @@ fun ChatScreen(
     // everything while Buddy works (plan §4.2).
     val runStates by runs.states.collectAsState()
     val runCard = remember(runStates, sessionId) { runs.cardFor(sessionId) }
+    // R2-04 (APPR-02): approvals that belong to THIS chat surface above the composer.
+    // A card belongs here when its run matches the open session's run (kept even after
+    // the card finished — the 80-second window outlives the run row) or when its
+    // provenance is unknown (blank run id — desktop-origin asks still deserve a decision
+    // surface; everything else stays reachable via the Needs-you pill and the tab).
+    val sessionRunId = runStates[sessionId]?.runId.orEmpty()
+    val sessionCards = remember(pendingCards, sessionRunId) {
+        pendingCards.filter { it.runId.isBlank() || it.runId == sessionRunId }
+    }
+    // The decision sheet behind the Needs-you pill lists EVERY pending card, not just
+    // this session's (plan §3.3: one place with all of them).
+    var decisionsOpen by remember { mutableStateOf(false) }
+    var alwaysTarget by remember { mutableStateOf<ApprovalUi?>(null) }
+    var pauseMenuOpen by remember { mutableStateOf(false) }
+    var pauseConfirmOpen by remember { mutableStateOf(false) }
+    // One chat-side decision in flight at a time — a double tap must not post twice
+    // (same rule as the Approvals tab's `deciding` guard); buttons disable while true.
+    var decidingChat by remember { mutableStateOf(false) }
+    // The compact card's countdown + 80-second wording need a clock that ticks.
+    var approvalNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000)
+            approvalNowMs = System.currentTimeMillis()
+        }
+    }
 
     // Follow the end of the transcript only while the owner is at the end. Stop following when
     // they scroll up to read; resume when they return. Evaluated when a scroll settles, so a
@@ -507,8 +534,54 @@ fun ChatScreen(
         postMessage(text, interrupt = false)
     }
 
+    /**
+     * R2-04: deciding from the chat (compact card, decision sheet) posts the same
+     * decision the Approvals tab does, and mirrors it into the store's trail right
+     * away — the SSE `approval.decided` that follows is merged, not duplicated.
+     */
+    fun decideFromChat(id: String, decision: String, scopeValue: String = "once") {
+        if (decidingChat) return
+        decidingChat = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    api.request(
+                        "/approvals/$id/decide",
+                        "POST",
+                        JSONObject().put("decision", decision).put("scope", scopeValue),
+                    )
+                }
+                approvals.onDecidedLocally(id, decision)
+                onToast(if (decision == "allow") "Allowed ($scopeValue)" else "Denied")
+            } catch (throwable: Exception) {
+                onToast(throwable.message ?: "decision failed")
+            } finally {
+                decidingChat = false
+            }
+        }
+    }
+
+    /** R2-05 (STAT-02): the phone's equivalent of the desktop kill switch. */
+    fun pauseEverything() {
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    api.request("/runs/cancel-all", "POST")
+                    api.request("/autonomy/pause", "POST", JSONObject().put("paused", true))
+                }
+                chat.autonomyPaused.value = true
+                onToast("Everything paused on the laptop")
+            } catch (throwable: Exception) {
+                onToast(throwable.message ?: "pause failed")
+            }
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
         // Session bar — the chevron keeps the title from reading like a user message (SESS-05).
+        // One row with the plan's pill slot: Needs-you pill (R2-04) + the ⋮ overflow
+        // (R2-05 "Pause everything", the phone's kill-switch equivalent).
+        val view = LocalView.current
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = { sessionsOpen = true }) {
                 Text(
@@ -517,14 +590,31 @@ fun ChatScreen(
                 )
             }
             Spacer(Modifier.weight(1f))
+            NeedsYouPill(pendingCards, onOpen = { decisionsOpen = true })
             if (running) {
                 OutlinedButton(onClick = {
+                    view.hapticStopFirm()
                     scope.launch {
                         runCatching { withContext(Dispatchers.IO) { api.request("/runs/cancel-all", "POST") } }
                         chat.stopLocalRun()
                         runs.onStoppedLocally(sessionId)
                     }
                 }) { Text("Stop", color = MaterialTheme.colorScheme.error) }
+            }
+            Box {
+                TextButton(
+                    onClick = { pauseMenuOpen = true },
+                    modifier = Modifier.semantics { contentDescription = "More options" },
+                ) { Text("⋮") }
+                DropdownMenu(expanded = pauseMenuOpen, onDismissRequest = { pauseMenuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Pause everything") },
+                        onClick = {
+                            pauseMenuOpen = false
+                            pauseConfirmOpen = true
+                        },
+                    )
+                }
             }
         }
 
@@ -643,6 +733,21 @@ fun ChatScreen(
             }
         }
 
+        // R2-04 (APPR-02): the decision surface inside the chat — a compact card for the
+        // open conversation's pending approval, right above the composer, so a run
+        // blocked on a decision never looks hung. `details ▸` opens the full decision
+        // sheet (every pending card, full facts, raw arguments, always-flow).
+        if (sessionCards.isNotEmpty()) {
+            CompactApprovalCard(
+                approval = sessionCards.first(),
+                enabled = !decidingChat,
+                nowMs = approvalNowMs,
+                onAllow = { decideFromChat(sessionCards.first().id, "allow") },
+                onDeny = { decideFromChat(sessionCards.first().id, "deny") },
+                onDetails = { decisionsOpen = true },
+            )
+        }
+
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.padding(8.dp)) {
             Column(modifier = Modifier.padding(8.dp)) {
                 if (attachments.isNotEmpty()) {
@@ -679,6 +784,7 @@ fun ChatScreen(
                     if (running && composer.isBlank()) {
                         OutlinedButton(
                             onClick = {
+                                view.hapticStopFirm()
                                 scope.launch { runCatching { withContext(Dispatchers.IO) { api.request("/runs/cancel-all", "POST") } }; chat.stopLocalRun() }
                             },
                             modifier = Modifier.size(52.dp).semantics { contentDescription = "Stop the run" },
@@ -688,7 +794,10 @@ fun ChatScreen(
                         }
                     } else {
                         Button(
-                            onClick = { doSend(interrupt = false) },
+                            onClick = {
+                                view.hapticSendTick()
+                                doSend(interrupt = false)
+                            },
                             enabled = composer.isNotBlank() && !sending,
                             modifier = Modifier.size(52.dp).semantics {
                                 contentDescription = if (running) "Queue message" else "Send message"
@@ -806,6 +915,53 @@ fun ChatScreen(
                 onPick = { chat.modelRef.value = it; modelsOpen = false },
                 onRetry = { fetchModels() },
                 onDismiss = { modelsOpen = false },
+            )
+        }
+
+        // The decision sheet (R2-04, plan §4.4 route 2): every pending card with full
+        // actions inline; the always-flow opens the hold-to-confirm dialog from here.
+        if (decisionsOpen) {
+            DecisionSheet(
+                pending = pendingCards,
+                enabled = !decidingChat,
+                nowMs = approvalNowMs,
+                onAllow = { approval -> decideFromChat(approval.id, "allow") },
+                onDeny = { approval -> decideFromChat(approval.id, "deny") },
+                onAlways = { approval ->
+                    decisionsOpen = false
+                    alwaysTarget = approval
+                },
+                onDismiss = { decisionsOpen = false },
+            )
+        }
+
+        // "Always allow" stays a deliberate 600 ms hold no matter which surface opened it.
+        alwaysTarget?.let { approval ->
+            AlwaysAllowDialogV2(
+                approval = approval,
+                onHoldConfirmed = {
+                    alwaysTarget = null
+                    decideFromChat(approval.id, "allow", "always")
+                },
+                onDismiss = { alwaysTarget = null },
+            )
+        }
+
+        // R2-05 (STAT-02): the pause confirmation states exactly what will stop.
+        if (pauseConfirmOpen) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { pauseConfirmOpen = false },
+                title = { Text("Pause everything?") },
+                text = { Text("Stops all runs and pauses autonomy on the laptop. Nothing new starts until you resume.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        pauseConfirmOpen = false
+                        pauseEverything()
+                    }) { Text("Pause", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pauseConfirmOpen = false }) { Text("Cancel") }
+                },
             )
         }
 

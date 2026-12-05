@@ -86,6 +86,20 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         AppGraph.init(this)
+        // R2-06 (HW-8 phone side): ProcessLifecycleOwner fires for the whole process, so
+        // both the activity UI and the background LiveService share one foreground flag.
+        // onResume/onPause (not onStart/onStop) — a screen the owner can see and act on.
+        androidx.lifecycle.ProcessLifecycleOwner.get().lifecycle.addObserver(
+            object : androidx.lifecycle.DefaultLifecycleObserver {
+                override fun onResume(owner: androidx.lifecycle.LifecycleOwner) {
+                    AppGraph.appInForeground.value = true
+                }
+
+                override fun onPause(owner: androidx.lifecycle.LifecycleOwner) {
+                    AppGraph.appInForeground.value = false
+                }
+            },
+        )
 
         val requested = navTarget(intent)
         // Consume it: a later recreation (rotation, process restore) must not replay the jump.
@@ -177,6 +191,19 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
     var focusId by remember { mutableStateOf<String?>(null) }
     val conn by AppGraph.live.conn.collectAsState()
     val pending by AppGraph.approvals.pending.collectAsState()
+    // R2-05 (STAT-02): the laptop-wide autonomy pause, banner on every tab.
+    val autonomyPaused by AppGraph.chat.autonomyPaused.collectAsState()
+
+    // The pause flag only reaches the phone as an SSE change; re-read GET /autonomy each
+    // time the link comes up so the banner is right from the first connect, not just
+    // after the next change. The pending-approval list gets the same treatment — the
+    // Needs-you pill must be correct from the first connect (sprint-7 ISSUE-2).
+    androidx.compose.runtime.LaunchedEffect(conn.live) {
+        if (conn.live) {
+            AppGraph.refreshAutonomy()
+            AppGraph.refreshApprovals()
+        }
+    }
 
     // Back never exits the app (NAV-02): from a More sub-screen it returns to More; from a
     // bottom tab the event is consumed and nothing happens.
@@ -272,6 +299,9 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
             // state, so no screen can forget it. It persists until the link is live again;
             // there is no fake dismiss (reconnection is automatic, Status has the controls).
             if (!conn.live) OfflineBanner(detail = conn.detail)
+            // R2-05 (STAT-02, plan §3.3): autonomy paused is a red banner on every screen,
+            // with the one action that fixes it.
+            if (autonomyPaused) AutonomyBanner(onResume = { AppGraph.setAutonomyPaused(false) })
             androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
                 // Each tab renders inside the state holder: rememberSaveable state (scroll
                 // positions, picker selections) survives switching, and the current tab's state
@@ -354,5 +384,36 @@ private fun OfflineBanner(detail: String) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+/**
+ * R2-05 (STAT-02): the laptop paused autonomy — triggers stop and writes refuse there.
+ * Red, shell-owned like the offline banner (visible on every tab), with Resume posting
+ * `/autonomy/pause {paused:false}` (the route the desktop tray uses). Not dismissible:
+ * the pause itself does not go away by hiding it.
+ */
+@Composable
+private fun AutonomyBanner(onResume: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.error)
+            .semantics { contentDescription = "Autonomy is paused on the laptop" }
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            "Autonomy is paused on the laptop",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onError,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        androidx.compose.material3.TextButton(onClick = onResume) {
+            Text("Resume", color = MaterialTheme.colorScheme.onError)
+        }
     }
 }

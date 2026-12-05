@@ -237,11 +237,15 @@ fun RunCardView(
         ) {
             Spacer(Modifier.width(42.dp))
             Spacer(Modifier.weight(1f))
+            val stopView = androidx.compose.ui.platform.LocalView.current
             Box(
                 modifier = Modifier
                     .size(48.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onStop)
+                    .clickable {
+                        stopView.hapticStopFirm()
+                        onStop()
+                    }
                     .semantics { contentDescription = "Stop the run" },
                 contentAlignment = Alignment.Center,
             ) {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { MemoMarkdown } from './components/Markdown';
+import { classInWords, factsFor } from './components/approvalFacts';
 
 const isRichContent = (text: string) =>
   text.includes('```bb-widget') || /(^|\n)\s*\|[^|]*\|/.test(text);
@@ -32,6 +33,10 @@ interface Approval {
   status: string;
   expires_at?: string;
   created_at: string;
+  /** HW-7: the host's human title; the card uses it as the verb-phrase row. */
+  title?: string;
+  /** R2-04 (desktop follow-up): the already-redacted arguments behind the key facts. */
+  args_redacted_json?: string;
 }
 
 interface ActivityItem {
@@ -150,6 +155,10 @@ function ApprovalCard({
   onDecide: (id: string, decision: 'allow' | 'deny', scope: 'once' | 'always' | 'task') => void;
 }) {
   const [busy, setBusy] = useState(false);
+  // R2-04 desktop follow-up: key facts from the redacted arguments + the raw view behind
+  // "Show exactly what runs" — the same reading the phone's decision card v2 gives.
+  const [showRaw, setShowRaw] = useState(false);
+  const facts = useMemo(() => factsFor(approval.tool_name, approval.args_redacted_json ?? ''), [approval.tool_name, approval.args_redacted_json]);
   const act = async (decision: 'allow' | 'deny', scope: 'once' | 'always' | 'task') => {
     setBusy(true);
     try {
@@ -159,15 +168,39 @@ function ApprovalCard({
     }
   };
   const tone = approval.action_class === 'A5' ? 'danger' : approval.action_class === 'A4' ? 'warn' : 'cyan';
+  let rawText = approval.args_redacted_json ?? '';
+  try {
+    rawText = rawText ? JSON.stringify(JSON.parse(rawText), null, 2) : '';
+  } catch {
+    /* keep the raw string — never hide the arguments behind a parse failure */
+  }
   return (
     <div className={`approval-card tone-${tone}`}>
       <div className="approval-top">
         <div>
-          <div className="approval-title">Needs your approval</div>
+          <div className="approval-title">{approval.title || 'Needs your approval'}</div>
           <div className="approval-risk">{approval.risk_summary}</div>
         </div>
-        <Badge tone={tone}>{approval.action_class}</Badge>
+        <Badge tone={tone}>{classInWords(approval.action_class)}</Badge>
       </div>
+      {facts.length > 0 ? (
+        <div className="approval-facts">
+          {facts.map(([label, value]) => (
+            <div key={label} className="approval-fact">
+              <span className="approval-fact-label">{label}</span>
+              <span className="approval-fact-value">{value}</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+      {rawText ? (
+        <div className="approval-raw">
+          <button className="btn ghost link" onClick={() => setShowRaw((value) => !value)}>
+            {showRaw ? '▾ Hide exactly what runs' : '▸ Show exactly what runs'}
+          </button>
+          {showRaw ? <pre className="approval-raw-json">{rawText}</pre> : null}
+        </div>
+      ) : null}
       <div className="approval-meta">
         <Badge tone="neutral">{approval.origin === 'chat' ? 'Chat' : approval.origin}</Badge>
         {approval.expires_at ? <span className="muted">expires {time(approval.expires_at)}</span> : <span className="muted">waits for you</span>}
