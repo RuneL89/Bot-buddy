@@ -580,9 +580,13 @@ fun ChatScreen(
     Column(modifier = Modifier.fillMaxSize()) {
         // Session bar — the chevron keeps the title from reading like a user message (SESS-05).
         // One row with the plan's pill slot: Needs-you pill (R2-04) + the ⋮ overflow
-        // (R2-05 "Pause everything", the phone's kill-switch equivalent).
+        // (R2-05 "Pause everything", the phone's kill-switch equivalent). Sprint 8 (R3-01,
+        // plan §5.4) adds Buddy in the 20 dp top-bar slot — a still frame wearing the
+        // chat's live mood; the one ANIMATED mascot stays the group avatar / run card.
         val view = LocalView.current
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            BuddyMascot(mood = liveMood, size = 20.dp, animated = false)
+            Spacer(Modifier.width(8.dp))
             TextButton(onClick = { sessionsOpen = true }) {
                 Text(
                     (sessions.firstOrNull { it.id == sessionId }?.title?.ifBlank { "This chat" } ?: "New chat") + " ⌄",

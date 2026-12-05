@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -35,26 +36,33 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.botbuddy.mobile.data.AppGraph
+import com.botbuddy.mobile.data.ApprovalUi
+import com.botbuddy.mobile.ui.AboutScreen
 import com.botbuddy.mobile.ui.ActivityScreen
+import com.botbuddy.mobile.ui.AlwaysAllowDialogV2
 import com.botbuddy.mobile.ui.ApprovalsScreen
 import com.botbuddy.mobile.ui.ChatScreen
 import com.botbuddy.mobile.ui.CodingScreen
-import com.botbuddy.mobile.ui.MoreScreen
+import com.botbuddy.mobile.ui.DecisionSheet
+import com.botbuddy.mobile.ui.HubScreen
+import com.botbuddy.mobile.ui.HubSettingsScreen
+import com.botbuddy.mobile.ui.LaptopScreen
 import com.botbuddy.mobile.ui.PairScreen
 import com.botbuddy.mobile.ui.RemoteScreen
 import com.botbuddy.mobile.ui.RoutinesScreen
@@ -62,11 +70,12 @@ import com.botbuddy.mobile.ui.StatusScreen
 import com.botbuddy.mobile.ui.TasksScreen
 import com.botbuddy.mobile.ui.theme.BotBuddyTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
  * Bot Buddy mobile: a thin remote client for the laptop host. Nothing runs here —
- * pairing, then chat / approvals / activity and the rest, all mirroring the laptop.
+ * pairing, then chat / tasks / hub and the rest, all mirroring the laptop.
  * A foreground service keeps the live link (and notifications) alive in background.
  */
 class MainActivity : ComponentActivity() {
@@ -172,20 +181,24 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-// Destination indexes: 0-3 bottom nav; 10+ secondary surfaces behind "More".
-private const val TAB_TASKS = 10
-private const val TAB_ROUTINES = 11
-private const val TAB_CODING = 12
-private const val TAB_STATUS = 13
-private const val TAB_REMOTE = 14
+/**
+ * One bottom destination: a [Destinations] index, its always-visible label, and a real
+ * vector icon (NAV-01/NAV-08/A11Y-03 — the letter placeholders are gone; the icon is
+ * decorative for TalkBack, which reads the label).
+ */
+private data class BottomDest(val tab: Int, val label: String, val icon: Int)
 
-private val NAV = listOf("Chat", "Approvals", "Activity", "More")
+private val NAV = listOf(
+    BottomDest(Destinations.CHAT, "Chat", R.drawable.ic_nav_chat),
+    BottomDest(Destinations.TASKS, "Tasks", R.drawable.ic_nav_tasks),
+    BottomDest(Destinations.HUB, "Hub", R.drawable.ic_nav_hub),
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () -> Unit) {
     // Saveable: a rotation or process restore lands back where the owner was.
-    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var tab by rememberSaveable { androidx.compose.runtime.mutableIntStateOf(Destinations.CHAT) }
     var toast by remember { mutableStateOf("") }
     // R0-03: the id a deep link wants emphasized in Tasks/Routines (not a detail view).
     var focusId by remember { mutableStateOf<String?>(null) }
@@ -193,6 +206,8 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
     val pending by AppGraph.approvals.pending.collectAsState()
     // R2-05 (STAT-02): the laptop-wide autonomy pause, banner on every tab.
     val autonomyPaused by AppGraph.chat.autonomyPaused.collectAsState()
+    // NAV-06 badge source: how many activity entries the laptop has reported.
+    val activityItems by AppGraph.activity.items.collectAsState()
 
     // The pause flag only reaches the phone as an SSE change; re-read GET /autonomy each
     // time the link comes up so the banner is right from the first connect, not just
@@ -205,10 +220,49 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
         }
     }
 
-    // Back never exits the app (NAV-02): from a More sub-screen it returns to More; from a
-    // bottom tab the event is consumed and nothing happens.
+    // Back never exits the app (NAV-02): from a Hub sub-screen it returns to the Hub; from
+    // a bottom tab the event is consumed and nothing happens.
     BackHandler {
-        if (tab >= 10) tab = 3
+        tab = Destinations.backTarget(tab)
+    }
+
+    // The decision sheet the shell owns (sprint 8): every screen's Needs-you pill opens
+    // THIS sheet — "opens the decision sheet in two taps from anywhere". Chat keeps its
+    // own in-chat sheet behind its session-bar pill (sprint 7 behaviour, unchanged).
+    var decisionsOpen by remember { mutableStateOf(false) }
+    var alwaysTarget by remember { mutableStateOf<ApprovalUi?>(null) }
+    var decidingShell by remember { mutableStateOf(false) }
+    // The sheet's cards show relative expiry ("in 24m") — same 30 s tick the chat sheet uses.
+    var shellNowMs by remember { androidx.compose.runtime.mutableLongStateOf(System.currentTimeMillis()) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(30_000)
+            shellNowMs = System.currentTimeMillis()
+        }
+    }
+    val scope = rememberCoroutineScope()
+
+    /** The one decide path behind the shell's sheet — same policy as the Approvals screen. */
+    fun decideFromShell(id: String, decision: String, scopeValue: String) {
+        if (decidingShell) return
+        decidingShell = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    AppGraph.api.request(
+                        "/approvals/$id/decide",
+                        "POST",
+                        org.json.JSONObject().put("decision", decision).put("scope", scopeValue),
+                    )
+                }
+                AppGraph.approvals.onDecidedLocally(id, decision)
+                toast = if (decision == "allow") "Allowed ($scopeValue)" else "Denied"
+            } catch (throwable: Exception) {
+                toast = throwable.message ?: "decision failed"
+            } finally {
+                decidingShell = false
+            }
+        }
     }
 
     LaunchedEffect(navRequest.value) {
@@ -218,7 +272,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
         tab = when {
             target == NavTargets.ACTION_NEW_CHAT -> {
                 AppGraph.chat.newChat()
-                0
+                Destinations.CHAT
             }
             target.startsWith(NavTargets.SESSION_PREFIX) -> {
                 val id = target.removePrefix(NavTargets.SESSION_PREFIX)
@@ -232,21 +286,19 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                         AppGraph.chat.loadMessages(id, body)
                     }
                 }
-                0
+                Destinations.CHAT
             }
             target.startsWith(NavTargets.TASK_PREFIX) -> {
                 focusId = target.removePrefix(NavTargets.TASK_PREFIX)
-                TAB_TASKS
+                Destinations.TASKS
             }
             target.startsWith(NavTargets.ROUTINE_PREFIX) -> {
                 focusId = target.removePrefix(NavTargets.ROUTINE_PREFIX)
-                TAB_ROUTINES
+                Destinations.ROUTINES
             }
-            target == NavTargets.TAB_APPROVALS -> 1
-            target == NavTargets.TAB_ACTIVITY -> 2
-            target == NavTargets.TAB_TASKS -> TAB_TASKS
-            target == NavTargets.TAB_ROUTINES -> TAB_ROUTINES
-            else -> 0
+            // Bare tab names ("approvals", "activity", …) resolve through the pure map —
+            // the deep-link strings keep working across the IA change (R3-01).
+            else -> Destinations.resolveTarget(target)
         }
         // Not cleared: the request's id makes every future delivery a distinct key, so the
         // next intent — even the same target twice — always re-triggers this effect.
@@ -270,24 +322,21 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
         bottomBar = {
             if (!imeVisible) {
                 NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                    NAV.forEachIndexed { index, label ->
+                    NAV.forEach { dest ->
+                        // A Hub sub-screen keeps the Hub item highlighted (NAV-08's old
+                        // "More stays lit" — now it reads as "you are inside the Hub").
                         NavigationBarItem(
-                            selected = tab == index || (index == 3 && tab >= 3),
-                            onClick = { tab = index },
+                            selected = tab == dest.tab ||
+                                (dest.tab == Destinations.HUB && Destinations.isHubSubScreen(tab)),
+                            onClick = { tab = dest.tab },
                             icon = {
-                                Text(
-                                    if (index == 1 && pending.isNotEmpty()) "●" else label.take(1),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (index == 1 && pending.isNotEmpty()) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                Icon(
+                                    painter = painterResource(dest.icon),
+                                    contentDescription = null, // the label carries the meaning
+                                    modifier = Modifier.size(24.dp),
                                 )
                             },
-                            label = {
-                                Text(
-                                    if (index == 1 && pending.isNotEmpty()) "Approvals (${pending.size})" else label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                )
-                            },
+                            label = { Text(dest.label, style = MaterialTheme.typography.labelSmall) },
                         )
                     }
                 }
@@ -297,7 +346,8 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
         androidx.compose.foundation.layout.Column(modifier = Modifier.padding(padding).fillMaxSize()) {
             // STAT-01: offline is visible on every tab and sub-screen — the shell owns the
             // state, so no screen can forget it. It persists until the link is live again;
-            // there is no fake dismiss (reconnection is automatic, Status has the controls).
+            // there is no fake dismiss (reconnection is automatic, the Hub's Laptop section
+            // has the controls).
             if (!conn.live) OfflineBanner(detail = conn.detail)
             // R2-05 (STAT-02, plan §3.3): autonomy paused is a red banner on every screen,
             // with the one action that fixes it.
@@ -309,7 +359,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                 val stateHolder = rememberSaveableStateHolder()
                 stateHolder.SaveableStateProvider(tab) {
                     when (tab) {
-                        0 -> ChatScreen(
+                        Destinations.CHAT -> ChatScreen(
                             api = AppGraph.api,
                             chat = AppGraph.chat,
                             runs = AppGraph.runs,
@@ -317,23 +367,87 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             conn = conn,
                             approvals = AppGraph.approvals,
                             onToast = { toast = it },
-                            // The alert mascot's line opens the Approvals tab (plan §4.1).
-                            onOpenApprovals = { tab = 1 },
+                            // The alert mascot's line opens Approvals (plan §4.1) — a Hub
+                            // sub-screen since the IA change, still one tap from chat.
+                            onOpenApprovals = { tab = Destinations.APPROVALS },
                         )
-                        1 -> ApprovalsScreen(api = AppGraph.api, approvals = AppGraph.approvals, activity = AppGraph.activity, onToast = { toast = it })
-                        2 -> ActivityScreen(store = AppGraph.store, api = AppGraph.api, activity = AppGraph.activity)
-                        TAB_TASKS -> TasksScreen(api = AppGraph.api, onToast = { toast = it }, focusId = focusId)
-                        TAB_ROUTINES -> RoutinesScreen(api = AppGraph.api, onToast = { toast = it }, focusId = focusId)
-                        TAB_CODING -> CodingScreen(api = AppGraph.api, onToast = { toast = it }, onStarted = { tab = 0 })
-                        TAB_REMOTE -> RemoteScreen(api = AppGraph.api, onToast = { toast = it })
-                        TAB_STATUS -> StatusScreen(
+                        Destinations.TASKS -> TasksScreen(
+                            api = AppGraph.api,
+                            onToast = { toast = it },
+                            focusId = focusId,
+                            linkLive = conn.live,
+                            pendingCount = pending.size,
+                            onOpenDecisions = { decisionsOpen = true },
+                        )
+                        Destinations.HUB -> HubScreen(
+                            linkLive = conn.live,
+                            pending = pending,
+                            activityCount = activityItems.size,
+                            onOpenDecisions = { decisionsOpen = true },
+                            onOpen = { tab = it },
+                        )
+                        Destinations.APPROVALS -> ApprovalsScreen(
+                            api = AppGraph.api,
+                            approvals = AppGraph.approvals,
+                            activity = AppGraph.activity,
+                            onToast = { toast = it },
+                            linkLive = conn.live,
+                            onOpenDecisions = { decisionsOpen = true },
+                        )
+                        Destinations.ACTIVITY -> ActivityScreen(
+                            store = AppGraph.store,
+                            api = AppGraph.api,
+                            activity = AppGraph.activity,
+                            linkLive = conn.live,
+                            pendingCount = pending.size,
+                            onOpenDecisions = { decisionsOpen = true },
+                        )
+                        Destinations.LAPTOP -> LaptopScreen(
                             store = AppGraph.store,
                             api = AppGraph.api,
                             conn = conn,
                             approvals = AppGraph.approvals,
+                            linkLive = conn.live,
+                            pending = pending,
+                            onOpenDecisions = { decisionsOpen = true },
                             onUnpair = onUnpair,
                         )
-                        else -> MoreScreen(onOpen = { tab = it })
+                        Destinations.SETTINGS -> HubSettingsScreen(
+                            api = AppGraph.api,
+                            linkLive = conn.live,
+                            pendingCount = pending.size,
+                            onOpenDecisions = { decisionsOpen = true },
+                        )
+                        Destinations.ROUTINES -> RoutinesScreen(
+                            api = AppGraph.api,
+                            onToast = { toast = it },
+                            focusId = focusId,
+                            linkLive = conn.live,
+                            pendingCount = pending.size,
+                            onOpenDecisions = { decisionsOpen = true },
+                        )
+                        Destinations.CODING -> CodingScreen(
+                            api = AppGraph.api,
+                            onToast = { toast = it },
+                            onStarted = { tab = Destinations.CHAT },
+                            linkLive = conn.live,
+                            pendingCount = pending.size,
+                            onOpenDecisions = { decisionsOpen = true },
+                        )
+                        Destinations.REMOTE -> RemoteScreen(
+                            api = AppGraph.api,
+                            onToast = { toast = it },
+                            linkLive = conn.live,
+                            pendingCount = pending.size,
+                            onOpenDecisions = { decisionsOpen = true },
+                        )
+                        Destinations.ABOUT -> AboutScreen(
+                            store = AppGraph.store,
+                            api = AppGraph.api,
+                            linkLive = conn.live,
+                            pendingCount = pending.size,
+                            onOpenDecisions = { decisionsOpen = true },
+                        )
                     }
                 }
                 if (toast.isNotEmpty()) {
@@ -350,6 +464,31 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                 }
             }
         }
+    }
+
+    // The shell's decision sheet: every pending card with full actions (identical cards,
+    // identical policy, identical haptics — the buttons own those). "Always allow" keeps
+    // its hold-to-confirm dialog (APPR-04 / D-06) even from here.
+    if (decisionsOpen) {
+        DecisionSheet(
+            pending = pending,
+            enabled = !decidingShell,
+            nowMs = shellNowMs,
+            onAllow = { decideFromShell(it.id, "allow", "once") },
+            onDeny = { decideFromShell(it.id, "deny", "once") },
+            onAlways = { alwaysTarget = it },
+            onDismiss = { decisionsOpen = false },
+        )
+    }
+    alwaysTarget?.let { approval ->
+        AlwaysAllowDialogV2(
+            approval = approval,
+            onHoldConfirmed = {
+                alwaysTarget = null
+                decideFromShell(approval.id, "allow", "always")
+            },
+            onDismiss = { alwaysTarget = null },
+        )
     }
 }
 

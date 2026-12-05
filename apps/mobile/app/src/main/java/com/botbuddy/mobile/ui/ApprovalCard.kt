@@ -384,12 +384,22 @@ fun DecisionTrailRow(decision: DecisionUi) {
 /**
  * The Needs-you pill (plan §3.3): "! 2" in amber — red when a payment or delete waits —
  * hidden when nothing pends. Sits in the top bar's pill slot; a tap opens the decision
- * sheet with every pending card.
+ * sheet with every pending card. Sprint 8 (APPR-11/A11Y-03): the count is spoken plainly
+ * ("Needs you: 2 pending") instead of only living in the visual "!".
  */
 @Composable
 fun NeedsYouPill(pending: List<ApprovalUi>, onOpen: () -> Unit) {
-    if (pending.isEmpty()) return
-    val loud = pending.any { isHighStakes(it.actionClass) }
+    NeedsYouPill(
+        pendingCount = pending.size,
+        loud = pending.any { isHighStakes(it.actionClass) },
+        onOpen = onOpen,
+    )
+}
+
+/** Count-based variant for screens that know only the shell's pending count. */
+@Composable
+fun NeedsYouPill(pendingCount: Int, onOpen: () -> Unit, loud: Boolean = false) {
+    if (pendingCount <= 0) return
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(50))
@@ -397,11 +407,11 @@ fun NeedsYouPill(pending: List<ApprovalUi>, onOpen: () -> Unit) {
             .clickable(onClick = onOpen)
             .padding(horizontal = 10.dp, vertical = 6.dp)
             .semantics {
-                contentDescription = "${pending.size} decisions need you. Open the decision sheet"
+                contentDescription = "Needs you: $pendingCount pending. Opens the decision sheet"
             },
     ) {
         Text(
-            "! ${pending.size}",
+            "! $pendingCount",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.surface,
         )

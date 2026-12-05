@@ -42,7 +42,14 @@ import org.json.JSONObject
 
 /** Tasks with timelines, Take control and Resume — same data the desktop Tasks tab shows. */
 @Composable
-fun TasksScreen(api: ApiClient, onToast: (String) -> Unit, focusId: String? = null) {
+fun TasksScreen(
+    api: ApiClient,
+    onToast: (String) -> Unit,
+    focusId: String? = null,
+    linkLive: Boolean = true,
+    pendingCount: Int = 0,
+    onOpenDecisions: () -> Unit = {},
+) {
     var tasks by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var openTask by remember { mutableStateOf<JSONObject?>(null) }
     var timeline by remember { mutableStateOf<JSONObject?>(null) }
@@ -93,7 +100,8 @@ fun TasksScreen(api: ApiClient, onToast: (String) -> Unit, focusId: String? = nu
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Tasks", style = MaterialTheme.typography.titleLarge)
+        // Shared shell header (sprint 8): Tasks is a bottom tab; the pill waits above it.
+        ShellTopBar(title = "Tasks", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions)
         when {
             loadError != null -> {
                 Text(

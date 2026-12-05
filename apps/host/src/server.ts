@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import os, { hostname } from 'node:os';
 import path from 'node:path';
 import { Cron } from 'croner';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -17,6 +18,7 @@ import { listModels, parseModelRef } from './models.js';
 import { PageWaitPoller, type PageProbe } from './page-watch.js';
 import { PaymentTokenVault, type PaymentGrant } from './payments.js';
 import { MessageSegmenter } from './segments.js';
+import { readPowerAndLock } from './system-info.js';
 import { PolicyEngine, type PolicyInput } from './policy.js';
 import { ZcodeRunner } from './runner.js';
 import { MESSAGE_PLACEHOLDER_TEXT, type Store } from './store.js';
@@ -710,6 +712,26 @@ export class HostServer {
     });
 
     api.get('/autonomy', async () => ({ paused: this.store.getSetting<boolean>('autonomyPaused', false) === true }));
+
+    // HW-1 (sprint 8): laptop state for the phone's Hub ▸ Laptop screen — power/lock (the
+    // PowerShell probe, cached), the remote-control and autonomy gates, and how many runs
+    // are live right now. Read-only by construction; the tailnet allowlist admits it for
+    // device clients (HW-4).
+    api.get('/system', async () => {
+      const power = await readPowerAndLock();
+      return {
+        ok: true,
+        batteryPercent: power.batteryPercent,
+        charging: power.charging,
+        sessionLocked: power.sessionLocked,
+        remoteControlEnabled: this.store.getSetting<boolean>('remoteControl.enabled', true) === true,
+        autonomyPaused: this.store.getSetting<boolean>('autonomyPaused', false) === true,
+        runningRuns: this.store.listRunningRunIds().length,
+        hostVersion: version,
+        uptimeSeconds: Math.round(process.uptime()),
+        deviceName: hostname(),
+      };
+    });
 
     // ---- Plugins & MCP servers (ZCode CLI config management) ----
 

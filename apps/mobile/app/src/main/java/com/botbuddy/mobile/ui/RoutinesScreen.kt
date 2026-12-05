@@ -41,7 +41,14 @@ import org.json.JSONObject
 
 /** Routines: list, enable/pause, run now, and the two 08:00 presets. */
 @Composable
-fun RoutinesScreen(api: ApiClient, onToast: (String) -> Unit, focusId: String? = null) {
+fun RoutinesScreen(
+    api: ApiClient,
+    onToast: (String) -> Unit,
+    focusId: String? = null,
+    linkLive: Boolean = true,
+    pendingCount: Int = 0,
+    onOpenDecisions: () -> Unit = {},
+) {
     var routines by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     // TASK-06: same honest states as Tasks — a failed fetch shows its error with Retry,
     // never the empty-state line.
@@ -87,7 +94,8 @@ fun RoutinesScreen(api: ApiClient, onToast: (String) -> Unit, focusId: String? =
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Routines", style = MaterialTheme.typography.titleLarge)
+        // Shared shell header (sprint 8) — Routines is a Hub sub-screen now.
+        ShellTopBar(title = "Routines", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions)
         Text("Scheduled work that runs on the laptop", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         when {
             loadError != null -> {

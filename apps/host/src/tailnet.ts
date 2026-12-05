@@ -65,6 +65,14 @@ const ALLOWED: Array<{ m: string; re: RegExp }> = [
   { m: 'GET', re: /^\/activity$/ },
   { m: 'GET', re: /^\/screenshots\/[\w.-]+\.(png|jpg)$/ },
   { m: 'GET', re: /^\/autonomy$/ },
+  // HW-1/HW-4 (sprint 8, owner-review list): laptop state for Hub ▸ Laptop; the approval
+  // mode setting is readable via its EXACT key only — /settings/* stays desktop-only, and
+  // there is still no device write to any setting. tool-permissions likewise read-only.
+  // POST /addresses pre-admits the places widget's "Save address" (it returns later).
+  { m: 'GET', re: /^\/system$/ },
+  { m: 'GET', re: /^\/settings\/approvalMode$/ },
+  { m: 'GET', re: /^\/tool-permissions$/ },
+  { m: 'POST', re: /^\/addresses$/ },
   { m: 'GET', re: /^\/audit$/ },
   { m: 'GET', re: /^\/memory$/ },
   { m: 'GET', re: /^\/routines$/ },

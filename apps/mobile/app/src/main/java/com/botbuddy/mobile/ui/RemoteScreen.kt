@@ -53,7 +53,13 @@ import org.json.JSONObject
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-fun RemoteScreen(api: ApiClient, onToast: (String) -> Unit) {
+fun RemoteScreen(
+    api: ApiClient,
+    onToast: (String) -> Unit,
+    linkLive: Boolean = true,
+    pendingCount: Int = 0,
+    onOpenDecisions: () -> Unit = {},
+) {
     var frame by remember { mutableStateOf<Pair<Int, android.graphics.Bitmap>?>(null) }
     var error by remember { mutableStateOf("") }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
@@ -88,8 +94,13 @@ fun RemoteScreen(api: ApiClient, onToast: (String) -> Unit) {
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Remote", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+        // Shared shell header (sprint 8): mascot + title + pill; the stream state rides along.
+        ShellTopBar(
+            title = "Remote",
+            linkLive = linkLive,
+            pendingCount = pendingCount,
+            onOpenDecisions = onOpenDecisions,
+        ) {
             Text(
                 if (error.isEmpty()) "live" else error.take(40),
                 style = MaterialTheme.typography.labelSmall,

@@ -42,6 +42,8 @@ fun ApprovalsScreen(
     approvals: ApprovalsStore,
     activity: ActivityStore,
     onToast: (String) -> Unit,
+    linkLive: Boolean = true,
+    onOpenDecisions: () -> Unit = {},
 ) {
     val pending by approvals.pending.collectAsState()
     val history by approvals.history.collectAsState()
@@ -91,7 +93,9 @@ fun ApprovalsScreen(
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Approvals", style = MaterialTheme.typography.titleLarge)
+        // Shared shell header (sprint 8): the pill's count is the pending list this screen
+        // already shows — a tap opens the same decision sheet every other screen uses.
+        ShellTopBar(title = "Approvals", linkLive = linkLive, pendingCount = pending.size, onOpenDecisions = onOpenDecisions)
         Text(
             if (pending.isEmpty()) "Nothing is waiting on you." else "${pending.size} waiting on you",
             style = MaterialTheme.typography.bodySmall,

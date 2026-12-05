@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- R3-01 (NAV-01/NAV-08): real icon for the Chat destination — a rounded speech bubble
+     with a tail at the bottom-left, matching Buddy's assistant-bubble shape (plan §4.1).
+     Filled so the tint (selected=primary, unselected=onSurfaceVariant) reads as one shape. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M5,4.5 h14 a2.5,2.5 0 0 1 2.5,2.5 v8 a2.5,2.5 0 0 1 -2.5,2.5 h-6.2 l-4.2,3.6 c-0.9,0.8 -2.1,0.1 -2.1,-1 v-2.6 h-1.5 a2.5,2.5 0 0 1 -2.5,-2.5 v-8 A2.5,2.5 0 0 1 5,4.5 z" />
+</vector>

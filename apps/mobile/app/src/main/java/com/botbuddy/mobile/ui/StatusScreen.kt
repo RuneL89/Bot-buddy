@@ -47,7 +47,12 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
-/** Laptop reachability, pending approvals, bots, update check, unpair. */
+/**
+ * Connection details (sprint 8 decision): this is the Laptop screen's second section, not
+ * a screen of its own — Hub ▸ Laptop draws the shell header and the HW-1 state card above.
+ * Keeps the laptop link state, pending approvals, bots, the update check and Unpair
+ * (STAT-03 diagnostics live in the state card; the address stays here, labelled).
+ */
 @Composable
 fun StatusScreen(
     store: ConnectionStore,
@@ -120,12 +125,12 @@ fun StatusScreen(
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+    Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             BuddyMascot(mood = if (conn.live) com.botbuddy.mobile.data.Mood.IDLE else com.botbuddy.mobile.data.Mood.OFFLINE, size = 48.dp, animated = conn.live)
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text("Bot Buddy", style = MaterialTheme.typography.titleLarge)
+                Text("Connection", style = MaterialTheme.typography.titleLarge)
                 Text(
                     store.deviceName.ifBlank { "phone" },
                     style = MaterialTheme.typography.bodySmall,
@@ -138,7 +143,7 @@ fun StatusScreen(
 
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
-                Label("Laptop")
+                Label("Laptop address")
                 Text(store.baseUrl, style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
@@ -170,8 +175,10 @@ fun StatusScreen(
 
         Spacer(Modifier.height(14.dp))
         OutlinedButton(onClick = onUnpair) { Text("Unpair this phone", color = MaterialTheme.colorScheme.error) }
+        // STAT-05: plain words, no protocol nouns — what unpairing does, and the one thing
+        // it does NOT do (the laptop keeps its Paired-phones entry until removed there).
         Text(
-            "Revoking happens on the laptop (Settings ▸ Paired phones); unpairing just forgets this device's key.",
+            "Unpairing makes this phone forget your laptop. Your phone stays on the laptop's Paired-phones list until you remove it there.",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

@@ -32,14 +32,22 @@ import org.json.JSONObject
  * exactly like the desktop Coding tab. The run executes server-side; follow it in Chat.
  */
 @Composable
-fun CodingScreen(api: ApiClient, onToast: (String) -> Unit, onStarted: () -> Unit) {
+fun CodingScreen(
+    api: ApiClient,
+    onToast: (String) -> Unit,
+    onStarted: () -> Unit,
+    linkLive: Boolean = true,
+    pendingCount: Int = 0,
+    onOpenDecisions: () -> Unit = {},
+) {
     var projectPath by remember { mutableStateOf("") }
     var prompt by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Coding", style = MaterialTheme.typography.titleLarge)
+        // Shared shell header (sprint 8) — Coding is a Hub sub-screen now.
+        ShellTopBar(title = "Coding", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions)
         Text(
             "Starts a full-auto ZCode run on the laptop in the chosen project folder.",
             style = MaterialTheme.typography.bodySmall,

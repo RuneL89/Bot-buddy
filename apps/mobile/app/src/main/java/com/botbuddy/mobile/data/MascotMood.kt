@@ -38,3 +38,15 @@ fun mascotMoodFor(
     }
     else -> Mood.IDLE
 }
+
+/**
+ * The top-bar mascot's mood on every screen except Chat (plan §3.3 global status; sprint 8
+ * R3-01). Chat keeps the full [mascotMoodFor] — it knows about streaming and outcomes —
+ * while the other screens reflect exactly what the shell knows: the link state and the
+ * pending decisions. Still frame (plan §5.4: only the chat's live mascot animates).
+ */
+fun topBarMoodFor(linkLive: Boolean, pendingDecisions: Int): Mood = when {
+    !linkLive -> Mood.OFFLINE
+    pendingDecisions > 0 -> Mood.ALERT
+    else -> Mood.IDLE
+}

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hub row icon (plan §5.3): the activity log — a pulse inside a rounded frame. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.8"
+        android:fillColor="#00000000"
+        android:pathData="M6,4 h12 a1.8,1.8 0 0 1 1.8,1.8 v12.4 a1.8,1.8 0 0 1 -1.8,1.8 h-12 a1.8,1.8 0 0 1 -1.8,-1.8 v-12.4 A1.8,1.8 0 0 1 6,4 z" />
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="#00000000"
+        android:pathData="M6.5,13 h2.5 l1.5,-3.5 l2.5,5 l1.5,-2.5 h2.5" />
+</vector>

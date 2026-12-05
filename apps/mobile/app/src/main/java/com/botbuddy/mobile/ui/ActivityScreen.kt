@@ -39,7 +39,14 @@ import kotlinx.coroutines.Dispatchers
 
 /** What Buddy is doing: tool calls, results, approvals, tasks, screenshots — all laptop-side. */
 @Composable
-fun ActivityScreen(store: ConnectionStore, api: ApiClient, activity: ActivityStore) {
+fun ActivityScreen(
+    store: ConnectionStore,
+    api: ApiClient,
+    activity: ActivityStore,
+    linkLive: Boolean = true,
+    pendingCount: Int = 0,
+    onOpenDecisions: () -> Unit = {},
+) {
     val items by activity.items.collectAsState()
     var expanded by remember { mutableStateOf<String?>(null) }
 
@@ -50,7 +57,8 @@ fun ActivityScreen(store: ConnectionStore, api: ApiClient, activity: ActivitySto
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Activity", style = MaterialTheme.typography.titleLarge)
+        // Shared shell header (sprint 8) — Activity is a Hub sub-screen now, still full-screen.
+        ShellTopBar(title = "Activity", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions)
         Text(
             "Live from the laptop",
             style = MaterialTheme.typography.bodySmall,
