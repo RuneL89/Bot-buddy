@@ -6,7 +6,7 @@
 - **Date:** 2026-12-04 · **Applies to:** `apps/mobile` (from v0.4.0), `apps/host`, small desktop follow-ups
 - **How to read it:** sections 1–5 are the design (what the app should be); sections 6–8 are the engineering plan (how it gets there, in what order); every work item lists the audit findings it closes, so coverage is checkable
 - **Owner requirement added after the first draft:** **REQ-01** — the desktop mascot is the character the owner chats with, visible in the chat (stated 2026-12-04; specified in §4.1 and §5.4, built in work item R1-11)
-- **Delivery schedule:** the 48 work items below are sequenced into twelve sprints in [`MOBILE_SPRINT_PLAN.md`](./MOBILE_SPRINT_PLAN.md) — phases, version numbers and item IDs are unchanged
+- **Delivery schedule:** the 48 work items below are sequenced into twelve sprints in [`MOBILE_SPRINT_PLAN.md`](./MOBILE_SPRINT_PLAN.md) — phases, version numbers and item IDs are unchanged — and **Phase V** (below) is the owner-ordered full-gap verification gate that closes the run before the final report
 
 ---
 
@@ -583,6 +583,87 @@ The desktop's chat on the phone. This phase also delivers owner requirement REQ-
 **Coverage:** checked by script — all 138 audit findings are assigned to a work item above. The only exception is HOST-08 (a note for the trust model, no UI change). By phase of first closure: R0 45 findings (all 8 P0), R1 34, R2 18, R3 26, R4 10, R5 4.
 
 **Total size:** 16 S · 24 M · 7 L, plus the six owner-gated items in R5-05.
+
+### Phase V — Full-gap verification (sprint 13) → release gate
+
+Owner-ordered (2026-12-05): after R5 ships, before the final report, prove the whole plan
+landed — technically and in the emulator UI — and that it feels like top-tier mobile UI/UX.
+Two questions, both must end 100 % YES; every NO triggers root-cause → fix plan → fix rounds
+through the canon loop (implementer → verifier until `ISSUES: none`).
+
+**Model assignment (owner-ordered, THIS SPRINT ONLY):** the investigation and fix-plan
+writing run on **GLM-5.4** (the `canon-analyst` role); fixes run on **glm-5.3-flash**
+(`canon-implementer`); verification stays with `canon-verifier`. Exclusive to sprint 13 —
+the analyst role retires when this phase closes.
+
+**V-1 — Finding-by-finding cross-check (1 : 1 against the audit).**
+
+Instructions:
+
+1. Generate the gap matrix by script, not by hand: every finding ID in
+   `docs/MOBILE_UX_AUDIT.md` (all 138 + REQ-01) becomes a row with columns
+   `finding · phase · shipped evidence · verdict (YES / PARTIAL / NO)`. Pre-fill the
+   evidence column from the sprint verification records (`.state/sprint-*-verification.md`)
+   and the codebase (file:line), then re-open the app and confirm each YES live where the
+   finding is user-visible.
+2. Walk every screen on the emulator (Chat, Tasks, Hub + each Hub sub-screen, decision
+   sheet, run card during a real browsing run, Remote, notifications shade) at 1.0× and
+   1.3× font scale, plus one 320 dp pass, confirming the visible findings live.
+3. Re-check every **named partial / deferred / carried** item recorded across the
+   verification files (e.g. places save-button pending HW-4, alert partials pending a real
+   card, NTF-05 in-app toggles, summary-chip steps/asks): each must now be YES, or carry an
+   explicit owner-signed deferral with its reason.
+4. Technical leg: for each finding, one file:line proof or test name. The audit's own
+   evidence pointers (e.g. `ChatScreen:450`) must not match the old defect any more.
+
+Acceptance:
+
+- 138/138 findings + REQ-01 verdict YES with evidence paths; zero PARTIAL, zero NO — or the
+  NOs are fixed in this phase and re-verified to YES.
+- HOST-08 (trust-model note) is the only allowed exception, as declared in the audit.
+- The gap matrix is committed to `.state/` with the run's evidence.
+
+**V-2 — Top-UI/UX quality pass ("does it look and feel top-tier?").**
+
+Instructions — judge the shipped app against the plan's own design system (§4–5) and the
+benchmark behaviour (§7), screen by screen, not against good intentions:
+
+1. **Design-system conformance**: colours/roles, radii, tails, type scale, chips, cards and
+   sheets match §5 token-for-token on every screen (screenshot diff against the wireframes
+   in §4); no raw-colour leftovers, no mixed styles.
+2. **Motion and feedback**: every tap gives feedback ≤ 150 ms; the mascot obeys the
+   one-animated-mascot rule; animations stop off-screen/background; haptics fire on send,
+   stop, approve, deny and hold.
+3. **Empty, error and edge states**: every screen has a designed empty state, an error
+   state with Retry, and sane behaviour offline (banner) — no dead ends at any font scale
+   or width.
+4. **Consistency**: same gesture means the same thing everywhere; no screen invents a
+   pattern another screen doesn't use; wording follows one voice (Buddy first-person for
+   status lines).
+5. **Benchmark spot-checks**: the run card narrates in words; decisions state what, where,
+   how much before approval; results are readable at a glance; nothing requires leaving the
+   app for a core flow.
+6. **Performance and smoothness**: `gfxinfo` clean during a 2 000-token reply and a
+   1 200-message transcript fling; cold start under 1.5 s; no jank from the mascot.
+
+Acceptance:
+
+- Every screen passes a written screen-by-screen checklist (kept in `.state/`) with zero
+  open MEDIUM+ UX findings; LOW findings are fixed or owner-waived with a reason.
+- Two independent passes agree: the verifier's live walkthrough AND one fresh cold-read of
+  the screens against this checklist (no self-grading).
+- The known benchmark comparisons (Grok Bot / Muse patterns in audit §7.2) are each either
+  met or recorded as owner-deferred.
+
+**V-3 — Process and deliverables.**
+
+- Fix rounds follow the standing loop: gap/UX findings → implementer → verifier until
+  `ISSUES: none`; each round recorded in `.state/sprint-13-verification.md`.
+- A regression sweep runs after every fix round (the sprint 1–12 acceptance nets).
+- Deliverables before the final report: the gap matrix, the UX checklist, the updated
+  fix-status block in `docs/MOBILE_UX_AUDIT.md`, and release notes covering R0 → V.
+- Duration guidance: the cross-check leg is ~1 day, the UX pass ~1 day; fix rounds are
+  unbounded until both acceptances are 100 % YES.
 
 ---
 

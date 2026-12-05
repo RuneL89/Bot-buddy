@@ -20,8 +20,8 @@ android {
         applicationId = "com.botbuddy.mobile"
         minSdk = 34
         targetSdk = 35
-        versionCode = 13
-        versionName = "0.7.1"
+        versionCode = 14
+        versionName = "0.7.2"
     }
 
     signingConfigs {

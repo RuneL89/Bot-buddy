@@ -1,6 +1,6 @@
 # Bot Buddy Mobile — Sprint Implementation Plan
 
-**What this is:** the redesign roadmap (`MOBILE_UX_PLAN.md` §8) cut into twelve bounded sprints, each with a goal, concrete work items, acceptance checks and something to try at the end. The audit and the plan stay the reference of record — findings keep their `R0`–`R5` labels and phases keep their version numbers — this document only sequences the work inside the phases.
+**What this is:** the redesign roadmap (`MOBILE_UX_PLAN.md` §8) cut into twelve bounded sprints, each with a goal, concrete work items, acceptance checks and something to try at the end — plus **sprint 13**, the owner-ordered full-gap verification gate (Phase V) that closes the run before the final report. The audit and the plan stay the reference of record — findings keep their `R0`–`R5` labels and phases keep their version numbers — this document only sequences the work inside the phases.
 
 - **Inputs:** [`MOBILE_UX_AUDIT.md`](./MOBILE_UX_AUDIT.md) (138 findings, REQ-01) · [`MOBILE_UX_PLAN.md`](./MOBILE_UX_PLAN.md) (48 work items, host changes HW-1…HW-8, decisions D-01…D-08)
 - **Date:** 2026-12-04 · **Applies to:** `apps/mobile`, `apps/host`, three small desktop follow-ups
@@ -19,8 +19,9 @@
 8. [Sprints 8–10 — R3, to v0.8.0](#8-sprints-810--r3-to-v080)
 9. [Sprint 11 — R4, to v0.9.0](#9-sprint-11--r4-to-v090)
 10. [Sprint 12 — R5, to v1.0.0](#10-sprint-12--r5-to-v100)
-11. [Decisions and gates](#11-decisions-and-gates)
-12. [Definition of done for every sprint](#12-definition-of-done-for-every-sprint)
+11. [Sprint 13 — Phase V: full-gap verification](#11-sprint-13--phase-v-full-gap-verification-owner-ordered-release-gate)
+12. [Decisions and gates](#12-decisions-and-gates)
+13. [Definition of done for every sprint](#13-definition-of-done-for-every-sprint)
 
 ---
 
@@ -358,7 +359,38 @@ Shipped 2026-12-04 and verified live on the emulator against the real host. Reco
 
 ---
 
-## 11. Decisions and gates
+## 11. Sprint 13 — Phase V: full-gap verification (owner-ordered release gate)
+
+**Goal:** prove the whole plan landed — technically and in the emulator UI — and that the result looks and feels like top-tier mobile UI/UX. Owner order (2026-12-05): between the end of sprint 12 and the final report, both of these must be 100 % YES; anything less goes through fix rounds (implementer → verifier until `ISSUES: none`) before the report. The design-level detail lives in the plan's **Phase V** section; this is the sprint-level operating spec.
+
+**Model assignment (owner-ordered, THIS SPRINT ONLY):** sprint 13's investigation and plan writing run on **GLM-5.4** via the `canon-analyst` role; fix implementation runs on **glm-5.3-flash** via `canon-implementer`; verification stays with `canon-verifier`. This assignment is exclusive to sprint 13 — no other sprint, loop, or task uses the analyst role or this split, and the role retires when sprint 13 closes.
+
+**Inputs:** `docs/MOBILE_UX_AUDIT.md` (all 138 findings + REQ-01), the plan's Phase V section, every `.state/sprint-*-verification.md` record (round findings, named partials, deferred items, watch items), the current build on the emulator.
+
+**Work items**
+
+| Item | Size | Delivers |
+|---|---|---|
+| S13-1 | M | **Gap matrix by script**: every audit finding (138 + REQ-01) → `finding · phase · shipped evidence (file:line or test) · live-confirmed? · verdict (YES/PARTIAL/NO)`. Evidence seeded from `.state/sprint-*-verification.md` + the codebase, then confirmed live in the app for user-visible findings |
+| S13-2 | M | **Named-partials sweep**: every partial/deferred/carried item recorded across the verification files (places save-button, alert partials, NTF-05 toggles, summary-chip steps/asks, watch items…) — each closed to YES or owner-signed deferral |
+| S13-3 | M | **Emulator UI walkthrough**: every screen (Chat, Tasks, Hub + all Hub sub-screens, decision sheet, run card during a browsing run, Remote, notification shade) at 1.0× and 1.3× font scale plus one 320 dp pass — confirming the visible findings live, not just in code |
+| S13-4 | M | **Top-UI/UX quality pass**: screen-by-screen checklist judging the shipped app against the plan's design system (§4–5), motion/feedback rules, empty/error/offline states, gesture and voice consistency, benchmark behaviours (audit §7.2: run card narrates, decisions state what/where/how much, no app-exits for core flows), performance (gfxinfo during a 2 000-token reply, 1 200-message transcript fling, cold start) |
+| S13-5 | M | **Fix rounds**: every NO/PARTIAL and every MEDIUM+ UX finding → root cause → fix → verifier re-check, until both acceptances are 100 % YES (LOWs fixed or owner-waived with a reason) |
+
+**Acceptance criteria — both must be 100 % YES**
+
+1. **Completeness**: 138/138 findings + REQ-01 verdict YES with evidence paths; zero PARTIAL, zero NO; HOST-08 (trust-model note) is the only declared exception. Every named partial is either closed, or an owner-signed deferral with its reason is on record.
+2. **Quality**: the screen-by-screen UX checklist passes with zero open MEDIUM+ findings (LOWs fixed or owner-waived); two independent passes agree — the verifier's live walkthrough AND one fresh cold-read against the checklist (no self-grading).
+3. **Regression**: the sprint 1–12 acceptance nets still pass after every fix round; zero `FATAL EXCEPTION`s; host/host-adjacent gates stay green.
+4. **Deliverables**: the gap matrix + UX checklist in `.state/`, the fix-status block in `docs/MOBILE_UX_AUDIT.md` updated to final, release notes covering R0 → V.
+
+**Gates:** none new — D-01…D-08 were resolved by their defaults in earlier sprints; any new question discovered during the gap analysis goes to the owner in the final report.
+
+**Exit:** both acceptances 100 % YES → the final owner report (which every sprint's UAT checklist feeds), then the run closes.
+
+---
+
+## 12. Decisions and gates
 
 | Decision | Question | Needed before | Default if no answer |
 |---|---|---|---|
@@ -368,7 +400,7 @@ Shipped 2026-12-04 and verified live on the emulator against the real host. Reco
 | **D-01…D-05** | Voice, share-in, widget, inline actions, offline cache | Sprint 12 | Ship without the gated extras |
 | — | Mascot (REQ-01) earlier than sprint 3 | Sprint 2 | Keep it in sprint 3 |
 
-## 12. Definition of done for every sprint
+## 13. Definition of done for every sprint
 
 1. **Host tests green** (`pnpm --filter @botbuddy/host test`); any host change in the sprint adds its own tests.
 2. **Acceptance checks of the sprint pass on the emulator against the real host**, and the audit §6 reproductions still pass (regression set).

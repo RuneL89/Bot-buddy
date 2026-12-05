@@ -26,6 +26,8 @@ object AppGraph {
         private set
     lateinit var runs: RunStore
         private set
+    lateinit var tasks: TasksStore
+        private set
     lateinit var live: LiveConnection
         private set
 
@@ -46,7 +48,8 @@ object AppGraph {
         approvals = ApprovalsStore()
         activity = ActivityStore()
         runs = RunStore()
-        live = LiveConnection(store, chat, approvals, activity, runs)
+        tasks = TasksStore()
+        live = LiveConnection(store, chat, approvals, activity, runs, tasks)
         // Remember the last open chat (an id, not content) so a restart reopens it, and
         // keep the run card pointed at the open chat — the card is keyed per session.
         chat.onSessionChanged = {
@@ -108,14 +111,31 @@ object AppGraph {
         }
     }
 
-    /** POST /autonomy/pause — the same route the desktop tray uses. */
+    /**
+     * POST /autonomy/pause — the same route the desktop tray uses. Fire-and-forget for the
+     * caller, but NO longer optimistic (sprint-8 verifier observation): the flag is set
+     * from what the laptop answers, not from what we hoped. Await the POST, then re-probe
+     * `GET /autonomy` with a 2 s timeout and adopt the truth — if the pause request was
+     * lost or the host refused, the red banner stays honest instead of vanishing on faith.
+     */
     fun setAutonomyPaused(paused: Boolean) {
-        ioScope.launch {
-            runCatching {
-                api.request("/autonomy/pause", "POST", JSONObject().put("paused", paused))
+        ioScope.launch { setAutonomyPausedVerified(paused) }
+    }
+
+    /** The await-POST-then-verify body, split out so the JVM tests can pin the contract. */
+    suspend fun setAutonomyPausedVerified(paused: Boolean): Boolean {
+        val posted = runCatching {
+            api.request("/autonomy/pause", "POST", JSONObject().put("paused", paused))
+        }.isSuccess
+        val truth = runCatching {
+            kotlinx.coroutines.withTimeout(2_000L) {
+                JSONObject(api.request("/autonomy")).optBoolean("paused", paused)
             }
-            chat.autonomyPaused.value = paused
-        }
+        }.getOrNull()
+        // No answer at all: keep the caller's value rather than flapping the banner, but
+        // the refresh on reconnect (`refreshAutonomy`) settles it from the laptop next.
+        chat.autonomyPaused.value = truth ?: paused
+        return posted && truth == paused
     }
 
     /**

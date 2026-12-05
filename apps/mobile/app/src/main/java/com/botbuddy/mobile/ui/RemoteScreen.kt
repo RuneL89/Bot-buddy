@@ -23,6 +23,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -37,9 +38,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
+import com.botbuddy.mobile.data.TasksStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -55,6 +59,7 @@ import org.json.JSONObject
 @Composable
 fun RemoteScreen(
     api: ApiClient,
+    tasks: TasksStore,
     onToast: (String) -> Unit,
     linkLive: Boolean = true,
     pendingCount: Int = 0,
@@ -66,6 +71,14 @@ fun RemoteScreen(
     var keyboardOpen by remember { mutableStateOf(false) }
     var typed by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
+
+    // TASK-03, the round trip's far side: a task card sent the owner here. The banner
+    // says WHICH task while control lasts; leaving this screen (Back → Hub → Tasks) is
+    // the hand-back — the store records "You took control" on that task's timeline.
+    val handoff by tasks.handoff.collectAsState()
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { tasks.handbackFromRemote() }
+    }
 
     LaunchedEffect(Unit) {
         while (isActive) {
@@ -112,6 +125,22 @@ fun RemoteScreen(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        handoff?.let { active ->
+            Spacer(Modifier.height(6.dp))
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics { contentDescription = "Taking control of ${active.title}" },
+            ) {
+                Text(
+                    "Taking control of: ${active.title}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(10.dp),
+                )
+            }
+        }
         Spacer(Modifier.height(6.dp))
 
         val bitmap = frame?.second

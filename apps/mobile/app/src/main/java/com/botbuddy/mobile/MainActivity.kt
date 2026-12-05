@@ -373,11 +373,14 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                         )
                         Destinations.TASKS -> TasksScreen(
                             api = AppGraph.api,
+                            tasksStore = AppGraph.tasks,
                             onToast = { toast = it },
                             focusId = focusId,
                             linkLive = conn.live,
                             pendingCount = pending.size,
                             onOpenDecisions = { decisionsOpen = true },
+                            // TASK-03: Take control navigates here — the round trip's far side.
+                            onOpenRemote = { tab = Destinations.REMOTE },
                         )
                         Destinations.HUB -> HubScreen(
                             linkLive = conn.live,
@@ -436,6 +439,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                         )
                         Destinations.REMOTE -> RemoteScreen(
                             api = AppGraph.api,
+                            tasks = AppGraph.tasks,
                             onToast = { toast = it },
                             linkLive = conn.live,
                             pendingCount = pending.size,

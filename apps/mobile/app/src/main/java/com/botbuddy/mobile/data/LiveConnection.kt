@@ -25,6 +25,7 @@ class LiveConnection(
     private val approvals: ApprovalsStore,
     private val activity: ActivityStore,
     private val runs: RunStore,
+    private val tasks: TasksStore,
 ) {
 
     val client = OkHttpClient.Builder()
@@ -160,10 +161,9 @@ class LiveConnection(
                 }
                 // Task/routine/gmail status reaches the phone through REST refreshes of
                 // their screens and through LiveService notifications (rawEvents above) —
-                // there is nothing to update in the chat stores for them. Listed
-                // explicitly so a renamed event or new payload shows up here, never as a
-                // silent drop (HOST-01).
-                "task.updated",
+                // listed explicitly so a renamed event or new payload shows up here, never
+                // as a silent drop (HOST-01).
+                "task.updated" -> tasks.onTaskUpdated(payload) // TASK-08: live, in place
                 "routine.started",
                 "routine.paused",
                 "routine.finished",

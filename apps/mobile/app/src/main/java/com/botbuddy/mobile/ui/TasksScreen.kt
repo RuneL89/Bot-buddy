@@ -1,7 +1,10 @@
 package com.botbuddy.mobile.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,7 +12,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -18,58 +23,119 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
+import com.botbuddy.mobile.data.TaskKind
+import com.botbuddy.mobile.data.TaskSegment
+import com.botbuddy.mobile.data.TasksStore
+import com.botbuddy.mobile.data.TasksTask
+import com.botbuddy.mobile.data.TimelineRow
+import com.botbuddy.mobile.data.TimelineRowKind
+import com.botbuddy.mobile.data.filterByKind
+import com.botbuddy.mobile.data.formatToolDuration
 import com.botbuddy.mobile.data.optText
+import com.botbuddy.mobile.data.segmentCounts
+import com.botbuddy.mobile.data.taskSegment
+import com.botbuddy.mobile.data.taskKind
+import com.botbuddy.mobile.data.tasksInSegment
+import com.botbuddy.mobile.data.timelineMark
+import com.botbuddy.mobile.ui.theme.success
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
-/** Tasks with timelines, Take control and Resume — same data the desktop Tasks tab shows. */
+/**
+ * Tasks v2 (sprint 9, R3-02): the audit trail of what Buddy did (plan §4.7). Segments
+ * Active · Waiting on you · Done with counts (TASK-02), source filters, timeline rows per
+ * task (✓/⟳/✗ + humanised step + duration, TASK-03/05), Stop on the active card
+ * (TASK-04), the Take-control round trip into Remote (TASK-03), and live updates — the
+ * `task.updated` SSE event moves tasks between segments in place (TASK-08) while a slow
+ * poll keeps ordering and counts true. Sprint-2 error honesty (TASK-06) and the R0-03
+ * deep-link focus carry over unchanged.
+ */
 @Composable
 fun TasksScreen(
     api: ApiClient,
+    tasksStore: TasksStore,
     onToast: (String) -> Unit,
     focusId: String? = null,
     linkLive: Boolean = true,
     pendingCount: Int = 0,
     onOpenDecisions: () -> Unit = {},
+    onOpenRemote: () -> Unit = {},
 ) {
-    var tasks by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
-    var openTask by remember { mutableStateOf<JSONObject?>(null) }
-    var timeline by remember { mutableStateOf<JSONObject?>(null) }
+    val tasks by tasksStore.tasks.collectAsState()
+    val timelines by tasksStore.timelines.collectAsState()
+    val activity by tasksStore.activity.collectAsState()
+    val handbacks by tasksStore.handbacks.collectAsState()
+
+    var openTaskId by remember { mutableStateOf<String?>(null) }
     // TASK-06: the fetch failure is a state, not a swallowed exception — an unreachable
     // laptop must never read as "No tasks yet."
     var loadError by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var retryTrigger by remember { mutableIntStateOf(0) }
+    var segment by remember { mutableStateOf(TaskSegment.ACTIVE) }
+    var kindFilter by remember { mutableStateOf<TaskKind?>(null) }
+    // Elapsed durations are presentation: a 30 s tick re-derives them without polling.
+    var tickMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+
+    val counts = remember(tasks) { segmentCounts(tasks) }
+    val visible = remember(tasks, segment, kindFilter) {
+        filterByKind(tasksInSegment(tasks, segment), kindFilter)
+    }
+
+    /** Timelines for the live tasks plus the open one; the feed is shared across cards. */
+    suspend fun fetchTimelines() = withContext(Dispatchers.IO) {
+        try {
+            val live = tasksStore.tasks.value.filter { taskSegment(it) != TaskSegment.DONE }
+            val open = tasksStore.tasks.value.firstOrNull { it.id == openTaskId }
+            for (task in (live + listOfNotNull(open)).distinctBy { it.id }.take(7)) {
+                tasksStore.putTimeline(task.id, api.request("/tasks/${task.id}/timeline"))
+            }
+            tasksStore.putActivity(api.request("/activity?limit=300"))
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Timeline detail is best-effort: the list itself already loaded, and the next
+            // poll retries. A missed feed must not wipe the tasks (TASK-06 lesson).
+        }
+    }
 
     suspend fun refresh() = withContext(Dispatchers.IO) {
         loading = true
         try {
-            val array = JSONArray(api.request("/tasks"))
-            tasks = (0 until array.length()).map { array.getJSONObject(it) }
-            openTask?.let { task ->
-                timeline = JSONObject(api.request("/tasks/${task.optText("id")}/timeline"))
-            }
+            tasksStore.load(api.request("/tasks"))
             loadError = null
+            fetchTimelines()
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (throwable: Exception) {
@@ -79,13 +145,36 @@ fun TasksScreen(
         }
     }
 
-    // Fetch on entry; Retry bumps the key so the same effect re-runs the fetch.
-    LaunchedEffect(retryTrigger) { refresh() }
+    // Fetch on entry, on Retry, and on every reconnect; then a slow poll while anything is
+    // live (or a card is open) so durations, steps and ordering stay true. `task.updated`
+    // moves statuses in place instantly — the poll exists for the rest, not as a crutch.
+    LaunchedEffect(retryTrigger, linkLive) {
+        refresh()
+        while (isActive && linkLive) {
+            delay(5_000)
+            val anythingLive = tasksStore.tasks.value.any { taskSegment(it) != TaskSegment.DONE }
+            if (anythingLive || openTaskId != null) refresh()
+        }
+    }
 
-    // R0-03: a deep link lands here with an id — scroll to that task and mark it.
-    LaunchedEffect(focusId, tasks) {
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            delay(30_000)
+            tickMs = System.currentTimeMillis()
+        }
+    }
+
+    // R0-03: a deep link lands here with an id — the linked card must be VISIBLE (a
+    // "needs you" notification points at a waiting task even while Active is selected),
+    // then scrolled to and marked with the coral focus highlight.
+    LaunchedEffect(focusId, visible) {
         if (focusId == null) return@LaunchedEffect
-        val index = tasks.indexOfFirst { it.optText("id") == focusId }
+        val focusedTask = tasks.firstOrNull { it.id == focusId } ?: return@LaunchedEffect
+        if (visible.none { it.id == focusId }) {
+            segment = taskSegment(focusedTask)
+            if (kindFilter != null && taskKind(focusedTask) != kindFilter) kindFilter = null
+        }
+        val index = visible.indexOfFirst { it.id == focusId }
         if (index >= 0) listState.animateScrollToItem(index)
     }
 
@@ -99,9 +188,67 @@ fun TasksScreen(
         }
     }
 
+    /** TASK-04: stop ONE run. The run id comes from the task's timeline (cached or fresh). */
+    fun stopTask(task: TasksTask) {
+        scope.launch {
+            val runId = withContext(Dispatchers.IO) {
+                runningRunId(tasksStore.timelines.value[task.id])
+                    ?: runCatching {
+                        val body = api.request("/tasks/${task.id}/timeline")
+                        tasksStore.putTimeline(task.id, body)
+                        runningRunId(tasksStore.timelines.value[task.id])
+                    }.getOrNull()
+            }
+            if (runId == null) {
+                onToast("No running step to stop")
+                return@launch
+            }
+            runCatching { withContext(Dispatchers.IO) { api.request("/runs/$runId/cancel", "POST") } }
+                .onSuccess { onToast("Stopping") }
+                .onFailure { onToast(it.message ?: "failed") }
+            refresh()
+        }
+    }
+
+    /** TASK-03: the real handoff route (focuses Chrome, audited), then the Remote round trip. */
+    fun takeControl(task: TasksTask) {
+        scope.launch {
+            val ok = runCatching { withContext(Dispatchers.IO) { api.request("/tasks/${task.id}/handoff", "POST") } }
+                .isSuccess
+            if (!ok) {
+                onToast("couldn't reach the laptop")
+                return@launch
+            }
+            tasksStore.beginHandoff(task.id, task.title)
+            onOpenRemote()
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         // Shared shell header (sprint 8): Tasks is a bottom tab; the pill waits above it.
         ShellTopBar(title = "Tasks", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions)
+
+        // Segments with counts (TASK-02) — the chips ARE the counts' home.
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+            SegmentChip("Active", counts.active, segment == TaskSegment.ACTIVE) { segment = TaskSegment.ACTIVE }
+            SegmentChip("Waiting", counts.waiting, segment == TaskSegment.WAITING) { segment = TaskSegment.WAITING }
+            SegmentChip("Done", counts.done, segment == TaskSegment.DONE) { segment = TaskSegment.DONE }
+        }
+        // Source filters: All · Chats · Routines · Coding (kind derived from the host's own
+        // origin/title stamps — there is no kind column). Scrolls sideways so the fourth
+        // chip never hides behind the scrollbar (sprint-9 verifier ISSUE-2).
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .padding(top = 4.dp)
+                .horizontalScroll(rememberScrollState()),
+        ) {
+            SegmentChip("All", counts.total, kindFilter == null) { kindFilter = null }
+            SegmentChip("Chats", counts.total - countKind(tasks, TaskKind.ROUTINE) - countKind(tasks, TaskKind.CODING), kindFilter == TaskKind.CHAT) { kindFilter = TaskKind.CHAT }
+            SegmentChip("Routines", countKind(tasks, TaskKind.ROUTINE), kindFilter == TaskKind.ROUTINE) { kindFilter = TaskKind.ROUTINE }
+            SegmentChip("Coding", countKind(tasks, TaskKind.CODING), kindFilter == TaskKind.CODING) { kindFilter = TaskKind.CODING }
+        }
+
         when {
             loadError != null -> {
                 Text(
@@ -117,48 +264,204 @@ fun TasksScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            tasks.isEmpty() -> Text(
-                "No tasks yet.",
+            visible.isEmpty() -> Text(
+                when (segment) {
+                    TaskSegment.ACTIVE -> "No active tasks right now."
+                    TaskSegment.WAITING -> "Nothing is waiting on you."
+                    TaskSegment.DONE -> "No finished tasks here yet."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             else -> Text(
-                "${tasks.size} tasks",
+                "${counts.total} tasks · showing ${visible.size}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         Spacer(Modifier.height(10.dp))
         LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
-            items(tasks, key = { it.optText("id") }) { task ->
-                val id = task.optText("id")
-                val expanded = openTask?.optText("id") == id
-                val focused = focusId != null && id == focusId
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    border = BorderStroke(if (focused) 2.dp else 1.dp, if (focused) MaterialTheme.colorScheme.primary else statusColor(task.optText("status"))),
-                    onClick = {
-                        openTask = if (expanded) null else task
-                        timeline = null
-                        if (!expanded) scope.launch { refresh() }
+            items(visible, key = { it.id }) { task ->
+                TaskCard(
+                    task = task,
+                    tickMs = tickMs,
+                    focused = focusId != null && task.id == focusId,
+                    expanded = openTaskId == task.id,
+                    timeline = timelines[task.id],
+                    activity = activity,
+                    handbackAtMs = handbacks[task.id],
+                    rows = { tasksStore.rowsFor(task.id) },
+                    onToggle = {
+                        val wasOpen = openTaskId == task.id
+                        openTaskId = if (wasOpen) null else task.id
+                        if (!wasOpen) scope.launch { fetchTimelines() }
                     },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Row {
-                            StatusChip(task.optText("status"))
-                            Spacer(Modifier.width(8.dp))
-                            Text(task.optText("title"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                        }
-                        if (expanded) {
-                            Spacer(Modifier.height(8.dp))
-                            Text(task.optText("goal"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            timeline?.let { data ->
-                                Spacer(Modifier.height(10.dp))
-                                TimelineBody(data, onHandoff = { call("/tasks/$id/handoff") }, onResume = { waitId ->
-                                    call("/waits/$waitId/fire")
-                                })
-                            }
+                    onStop = { stopTask(task) },
+                    onTakeControl = { takeControl(task) },
+                    onResume = { waitId -> call("/waits/$waitId/fire") },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SegmentChip(label: String, count: Int, selected: Boolean, onClick: () -> Unit) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = { Text("$label $count", style = MaterialTheme.typography.labelSmall) },
+    )
+}
+
+/** Count of one kind in the whole list — the filter chips' badges. */
+private fun countKind(tasks: List<TasksTask>, kind: TaskKind): Int =
+    tasks.count { taskKind(it) == kind }
+
+/** The latest running run's id in a timeline body, or null. */
+private fun runningRunId(timeline: JSONObject?): String? {
+    val runs = timeline?.optJSONArray("runs") ?: return null
+    var found: String? = null
+    for (index in 0 until runs.length()) {
+        val run = runs.optJSONObject(index) ?: continue
+        if (run.optText("status") == "running") found = run.optText("id").ifEmpty { found }
+    }
+    return found
+}
+
+/** A pending owner-facing wait (not a timer) — the Take control / Resume trigger. */
+private fun pendingOwnerWait(timeline: JSONObject?): JSONObject? {
+    val waits = timeline?.optJSONArray("waits") ?: return null
+    for (index in 0 until waits.length()) {
+        val wait = waits.optJSONObject(index) ?: continue
+        if (wait.optText("status") == "pending" && wait.optText("kind") != "timer") return wait
+    }
+    return null
+}
+
+@Composable
+private fun TaskCard(
+    task: TasksTask,
+    tickMs: Long,
+    focused: Boolean,
+    expanded: Boolean,
+    timeline: JSONObject?,
+    activity: org.json.JSONArray?,
+    handbackAtMs: Long?,
+    rows: () -> List<TimelineRow>,
+    onToggle: () -> Unit,
+    onStop: () -> Unit,
+    onTakeControl: () -> Unit,
+    onResume: (String) -> Unit,
+) {
+    val active = taskSegment(task) == TaskSegment.ACTIVE
+    val wait = pendingOwnerWait(timeline)
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(
+            if (focused) 2.dp else 1.dp,
+            if (focused) MaterialTheme.colorScheme.primary else statusColor(task.status),
+        ),
+        onClick = onToggle,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                StatusChip(task.status)
+                Spacer(Modifier.width(8.dp))
+                Text(task.title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                // Right edge: how long it ran (or has been running) — the number one says.
+                val durationText = when {
+                    task.startedAtMs <= 0L -> ""
+                    active -> formatToolDuration((tickMs - task.startedAtMs).coerceAtLeast(0L))
+                    else -> formatToolDuration((task.finishedAtMs - task.startedAtMs).coerceAtLeast(0L))
+                }
+                if (durationText.isNotEmpty()) {
+                    Text(durationText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            // Source line: the filter chips' meaning, restated per card.
+            val kind = taskKind(task)
+            Text(
+                when (kind) {
+                    TaskKind.ROUTINE -> "Routine"
+                    TaskKind.CODING -> "Coding"
+                    TaskKind.CHAT -> "Chat"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            // Derived rows, recomputed when any source moves (timeline fetch, feed poll,
+            // hand-back) — the poll touches one shared array, not N cards.
+            val allRows = remember(expanded, timeline, activity, handbackAtMs) { rows() }
+            if (expanded) {
+                Spacer(Modifier.height(8.dp))
+                if (task.goal.isNotEmpty()) {
+                    Text(task.goal, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (allRows.isEmpty()) {
+                    Text(
+                        "No recorded steps yet.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    for (row in allRows.take(40)) {
+                        TimelineRowItem(row, tickMs)
+                    }
+                }
+            } else {
+                // Collapsed: last step + count (plan §4.7). Only when a timeline is known —
+                // an empty line would read as "no work", which we cannot claim yet.
+                val steps = allRows.filter { it.kind == TimelineRowKind.STEP }
+                if (steps.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    val last = steps.last()
+                    Text(
+                        "${steps.size} ${if (steps.size == 1) "step" else "steps"} · ${timelineMark(last)} ${last.title}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+            }
+            // Actions: Stop lives on every active card (TASK-04, 48 dp like the run card);
+            // Take control opens the Remote round trip (TASK-03) — on waiting cards it
+            // rides the pending owner wait next to Resume (plan §4.7), and on merely
+            // active cards it stands alone (the owner may step in mid-run).
+            if (active || wait != null) {
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Button(onClick = onTakeControl, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("Take control")
+                    }
+                    if (wait != null) {
+                        OutlinedButton(
+                            onClick = { onResume(wait.optText("id")) },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) { Text("Resume") }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (active) {
+                        val view = LocalView.current
+                        androidx.compose.foundation.layout.Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    view.hapticStopFirm()
+                                    onStop()
+                                }
+                                .semantics { contentDescription = "Stop the run" },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            androidx.compose.foundation.layout.Box(
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(MaterialTheme.colorScheme.error),
+                            )
                         }
                     }
                 }
@@ -167,20 +470,58 @@ fun TasksScreen(
     }
 }
 
+/** One timeline row: mark + human title + small detail + duration/time on the right. */
 @Composable
-private fun TimelineBody(data: JSONObject, onHandoff: () -> Unit, onResume: (String) -> Unit) {
-    val waits = data.optJSONArray("waits") ?: JSONArray()
-    val runs = data.optJSONArray("runs") ?: JSONArray()
-    Text("Runs: ${runs.length()} · Waits: ${waits.length()}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    for (index in 0 until waits.length()) {
-        val wait = waits.optJSONObject(index) ?: continue
-        if (wait.optString("status") == "pending" && wait.optText("kind") != "timer") {
-            Spacer(Modifier.height(8.dp))
-            Text("Waiting on you (${wait.optText("kind")})", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.tertiary)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 6.dp)) {
-                Button(onClick = onHandoff) { Text("Take control") }
-                OutlinedButton(onClick = { onResume(wait.optText("id")) }) { Text("Resume") }
+private fun TimelineRowItem(row: TimelineRow, tickMs: Long) {
+    val mark = timelineMark(row)
+    val markColor = when {
+        row.kind == TimelineRowKind.STEP && row.isOpen -> MaterialTheme.colorScheme.primary
+        row.kind == TimelineRowKind.STEP && row.ok -> MaterialTheme.colorScheme.success
+        row.kind == TimelineRowKind.STEP -> MaterialTheme.colorScheme.error
+        else -> statusColor(row.status)
+    }
+    val time = when {
+        row.kind == TimelineRowKind.HAND_BACK && row.startedAtMs > 0 ->
+            DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(row.startedAtMs))
+        row.isOpen && row.startedAtMs > 0 && row.kind == TimelineRowKind.STEP ->
+            formatToolDuration((tickMs - row.startedAtMs).coerceAtLeast(0L))
+        row.endedAtMs > row.startedAtMs && row.startedAtMs > 0 ->
+            formatToolDuration(row.endedAtMs - row.startedAtMs)
+        else -> ""
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+            .semantics {
+                // A11Y: the mark is decoration; TalkBack gets the verdict in words.
+                contentDescription = when {
+                    row.kind == TimelineRowKind.STEP && row.isOpen -> "Running: ${row.title}"
+                    row.kind == TimelineRowKind.STEP && row.ok -> "Done: ${row.title}"
+                    row.kind == TimelineRowKind.STEP -> "Failed: ${row.title}"
+                    else -> row.title
+                }
+            },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            mark.ifEmpty { "·" },
+            style = MaterialTheme.typography.labelMedium,
+            color = markColor,
+            modifier = Modifier.width(20.dp),
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(row.title, style = MaterialTheme.typography.labelMedium)
+            if (row.detail.isNotEmpty()) {
+                Text(
+                    row.detail,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
+        }
+        if (time.isNotEmpty()) {
+            Text(time, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

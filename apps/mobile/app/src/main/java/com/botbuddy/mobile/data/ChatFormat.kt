@@ -58,7 +58,10 @@ fun humaniseToolName(name: String): String {
         val split = cleaned.lastIndexOf("__")
         if (split >= 0) cleaned = cleaned.substring(split + 2)
     }
-    val words = cleaned.split(Regex("[_\\-. ]+")).filter { it.isNotBlank() }
+    val words = cleaned
+        .split(Regex("[_\\-. ]+"))
+        .flatMap { it.split(Regex("(?<=[a-z])(?=[A-Z])")) } // WaitForMcpServers -> Wait For Mcp Servers
+        .filter { it.isNotBlank() }
     if (words.isEmpty()) return "Tool"
     return words.joinToString(" ") { it.lowercase() }.replaceFirstChar { it.uppercase() }
 }
