@@ -77,6 +77,14 @@ fun filterSessions(sessions: List<SessionUi>, query: String): List<SessionUi> {
 }
 
 /**
+ * R3-07 bot switcher: which bot id drives this phone. The stored choice wins while that
+ * bot still exists; anything else (fresh pairing, bot removed, first launch) resolves to
+ * the laptop's first bot, and an empty laptop list resolves to "" (nothing to drive yet).
+ */
+fun resolveActiveBotId(botIds: List<String>, stored: String): String =
+    if (stored.isNotEmpty() && botIds.contains(stored)) stored else botIds.firstOrNull().orEmpty()
+
+/**
  * Row timestamp for a chat (SESS-01): clock time today, "Yesterday", the weekday
  * within the week, "d MMM" beyond — "" when the stamp is unreadable.
  */

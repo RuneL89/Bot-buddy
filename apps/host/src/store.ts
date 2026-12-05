@@ -264,6 +264,10 @@ export class Store {
     this.db
       .prepare("UPDATE tasks SET status = 'interrupted', updated_at = ? WHERE status = 'running'")
       .run(ts);
+    // HW-6 safety net: elevation is scoped to a live run ("for the next message only").
+    // A crash mid-run must never leave a standing bypass behind — every run dies with the
+    // host, so no elevated task can have a legitimate reason to survive the restart.
+    this.db.prepare("UPDATE tasks SET autonomy = 'auto_review', updated_at = ? WHERE autonomy = 'elevated'").run(ts);
   }
 
   // ---------- bots ----------
@@ -333,6 +337,22 @@ export class Store {
         nowIso(),
         id,
       );
+  }
+
+  /**
+   * HW-2 (sprint 10): owner-initiated chat delete from the phone. Cascade = the session's
+   * MESSAGES plus the session row itself. Run rows are deliberately KEPT with their
+   * now-dangling session_id: runs are the laptop's activity/audit history (the phone's
+   * run cards and the run-sweep logic reference them), and no UI keys off
+   * run.session_id resolving to a live session, so the dangling id is tolerated by
+   * design. Returns false when the session did not exist.
+   */
+  deleteSession(id: string): boolean {
+    const session = this.getSession(id);
+    if (!session) return false;
+    this.db.prepare('DELETE FROM messages WHERE session_id = ?').run(id);
+    this.db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
+    return true;
   }
 
   insertMessage(input: {
@@ -1230,6 +1250,35 @@ export class Store {
     return this.db
       .prepare('SELECT * FROM routine_runs WHERE routine_id = ? ORDER BY started_at DESC LIMIT 30')
       .all(routineId);
+  }
+
+  /**
+   * HW-2 (sprint 10): owner-initiated routine delete. Removes the routine row, its
+   * trigger (cron/webhook/email — the token hash dies with it) and its run history.
+   * Pending waits on the routine's past-run tasks are expired so a deleted routine can
+   * never fire a resume; already-running runs of those tasks are left alone (deleting a
+   * routine is not a kill switch — /runs/:id/cancel stays the explicit stop). Returns
+   * false when the routine did not exist.
+   */
+  deleteRoutine(id: string): boolean {
+    const routine = this.getRoutine(id);
+    if (!routine) return false;
+    for (const run of this.listRoutineRuns(id) as any[]) {
+      if (!run.task_id) continue;
+      const pending = this.db
+        .prepare("SELECT id FROM waits WHERE task_id = ? AND status = 'pending'")
+        .all(run.task_id) as Array<{ id: string }>;
+      for (const wait of pending) this.expireWait(wait.id);
+    }
+    if (routine.trigger_id) this.db.prepare('DELETE FROM triggers WHERE id = ?').run(routine.trigger_id);
+    this.db.prepare('DELETE FROM routine_runs WHERE routine_id = ?').run(id);
+    this.db.prepare('DELETE FROM routines WHERE id = ?').run(id);
+    return true;
+  }
+
+  /** HW-2 edit support: rename only — instructions stay edited on the desktop for now. */
+  renameRoutine(id: string, name: string): void {
+    this.db.prepare('UPDATE routines SET name = ? WHERE id = ?').run(name, id);
   }
 
   /** Marks a wait fired; returns false when someone else already fired/expired it (idempotent). */

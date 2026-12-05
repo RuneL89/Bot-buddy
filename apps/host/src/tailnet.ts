@@ -56,6 +56,15 @@ const ALLOWED: Array<{ m: string; re: RegExp }> = [
   { m: 'GET', re: /^\/bots$/ },
   { m: 'GET', re: /^\/models$/ },
   { m: 'GET', re: /^\/sessions$/ },
+  // HW-2/HW-3 (sprint 10, owner-review list): the chats drawer's rename/delete, the
+  // routines list's delete, and the coding project picker's bounded folder browser.
+  // DELETEs are destructive but owner-intentional (a confirm dialog sits in front of
+  // each on the phone) and every one appends an audit entry; /folders is read-only and
+  // root-bounded server-side (folders.ts rejects every path outside the coding roots).
+  { m: 'PATCH', re: /^\/sessions\/[\w-]+$/ },
+  { m: 'DELETE', re: /^\/sessions\/[\w-]+$/ },
+  { m: 'DELETE', re: /^\/routines\/[\w-]+$/ },
+  { m: 'GET', re: /^\/folders$/ },
   { m: 'GET', re: /^\/messages$/ },
   { m: 'GET', re: /^\/runs\/[\w-]+$/ },
   { m: 'GET', re: /^\/approvals$/ },

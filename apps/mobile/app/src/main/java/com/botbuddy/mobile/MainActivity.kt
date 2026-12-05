@@ -432,7 +432,12 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                         Destinations.CODING -> CodingScreen(
                             api = AppGraph.api,
                             onToast = { toast = it },
-                            onStarted = { tab = Destinations.CHAT },
+                            // R3-05: after start the run card lives in Tasks — the screen
+                            // links there with the run's task id focused.
+                            onOpenTasks = { taskId ->
+                                focusId = taskId
+                                tab = Destinations.TASKS
+                            },
                             linkLive = conn.live,
                             pendingCount = pending.size,
                             onOpenDecisions = { decisionsOpen = true },

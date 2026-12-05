@@ -11,11 +11,18 @@ data class ActivityUi(
     val detail: String,
     val ok: Boolean,
     val file: String,
+    /** The run this row belongs to (R3-03 grouping); blank for non-run rows. */
+    val runId: String = "",
+    /** The raw tool name (R3-03 humanised phrases); blank for non-tool rows. */
+    val tool: String = "",
+    /** The full args JSON behind the details toggle (TASK-05); blank when none. */
+    val args: String = "",
 )
 
 /**
  * Activity feed: GET /activity on entry (merged, persisted on the laptop) plus live
  * run events from SSE on top. Screenshots render inline from /screenshots/<file>.
+ * Rendering groups by run through [groupActivityByRun] (ActivityGroups.kt).
  */
 class ActivityStore {
 
@@ -32,6 +39,9 @@ class ActivityStore {
                 detail = row.optText("detail"),
                 ok = row.optBoolean("ok", true),
                 file = row.optText("file"),
+                runId = row.optText("runId"),
+                tool = row.optText("tool"),
+                args = row.optText("args"),
             )
         }
     }
@@ -39,17 +49,30 @@ class ActivityStore {
     fun onRunEvent(payload: JSONObject) {
         val type = payload.optText("type")
         val now = java.time.Instant.now().toString()
+        val tool = payload.optText("name")
         val item = when (type) {
-            "tool.use" -> ActivityUi(now, "tool", "Tool: ${payload.optText("name")}", payload.optJSONObject("input")?.toString()?.take(160) ?: "", true, "")
+            "tool.use" -> ActivityUi(
+                ts = now,
+                kind = "tool",
+                title = "Tool: $tool",
+                detail = payload.optJSONObject("input")?.toString()?.take(160) ?: "",
+                ok = true,
+                file = "",
+                runId = payload.optText("runId"),
+                tool = tool,
+                args = payload.optJSONObject("input")?.toString() ?: "",
+            )
             "tool.result" -> ActivityUi(
                 now,
                 if (payload.optBoolean("ok", true)) "result" else "error",
-                "Result: ${payload.optText("name")}",
+                "Result: $tool",
                 payload.optText("summary").take(240),
                 payload.optBoolean("ok", true),
                 "",
+                runId = payload.optText("runId"),
+                tool = tool,
             )
-            "error" -> ActivityUi(now, "error", "Run error", payload.optText("message").take(240), false, "")
+            "error" -> ActivityUi(now, "error", "Run error", payload.optText("message").take(240), false, "", runId = payload.optText("runId"))
             else -> return
         }
         items.value = (listOf(item) + items.value).take(150)

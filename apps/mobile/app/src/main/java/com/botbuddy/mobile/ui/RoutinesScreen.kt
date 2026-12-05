@@ -1,6 +1,7 @@
 package com.botbuddy.mobile.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,10 +14,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -24,22 +27,33 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.optText
+import com.botbuddy.mobile.data.lastAssistantBriefing
+import com.botbuddy.mobile.data.parseRoutineSpec
+import com.botbuddy.mobile.data.routineRunLine
+import com.botbuddy.mobile.data.routineScheduleText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Routines: list, enable/pause, run now, and the two 08:00 presets. */
+/**
+ * Routines v2 (R3-04, AUTO-01/02/03): the preset list gains a real record and real
+ * management — per-routine last-run line, a detail view with past runs and the last
+ * briefing rendered as markdown, Run now, Edit (name + schedule via the host's HW-2
+ * PATCH), and Delete (host cascade). TASK-06 honest states are kept from sprint 5.
+ */
 @Composable
 fun RoutinesScreen(
     api: ApiClient,
@@ -55,6 +69,8 @@ fun RoutinesScreen(
     var loadError by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var retryTrigger by remember { mutableIntStateOf(0) }
+    // Non-null = the detail view replaces the list.
+    var selectedId by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
@@ -78,9 +94,10 @@ fun RoutinesScreen(
 
     // R0-03: a routine notification deep link lands here — scroll to it and mark it.
     LaunchedEffect(focusId, routines) {
-        if (focusId == null) return@LaunchedEffect
-        val index = routines.indexOfFirst { it.optText("id") == focusId }
-        if (index >= 0) listState.animateScrollToItem(index)
+        if (focusId == null || selectedId != null) return@LaunchedEffect
+        if (routines.any { it.optText("id") == focusId }) listState.animateScrollToItem(
+            routines.indexOfFirst { it.optText("id") == focusId },
+        )
     }
 
     fun call(method: String, path: String, body: JSONObject? = null, done: () -> Unit = {}) {
@@ -91,6 +108,32 @@ fun RoutinesScreen(
             done()
             refresh()
         }
+    }
+
+    val selected = routines.firstOrNull { it.optText("id") == selectedId }
+
+    if (selected != null) {
+        RoutineDetailView(
+            routine = selected,
+            api = api,
+            onToast = onToast,
+            onBack = { selectedId = null },
+            onRunNow = { call("POST", "/routines/${selected.optText("id")}/run") },
+            onToggleEnabled = { enabled ->
+                call("PATCH", "/routines/${selected.optText("id")}", JSONObject().put("enabled", enabled))
+            },
+            onEdit = { name, cron ->
+                val body = JSONObject().put("name", name.trim())
+                if (cron.isNotBlank()) body.put("cron", cron.trim())
+                call("PATCH", "/routines/${selected.optText("id")}", body)
+            },
+            onDelete = {
+                val id = selected.optText("id")
+                selectedId = null
+                call("DELETE", "/routines/$id")
+            },
+        )
+        return
     }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
@@ -134,23 +177,31 @@ fun RoutinesScreen(
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(routine.optText("name"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                            Text(
+                                routine.optText("name"),
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { selectedId = id }
+                                    .padding(vertical = 4.dp),
+                            )
                             Switch(checked = enabled, onCheckedChange = {
                                 call("PATCH", "/routines/$id", JSONObject().put("enabled", it))
                             })
                         }
-                        val runs = routine.optJSONArray("runs")
                         Text(
                             buildString {
                                 append(if (enabled) "enabled" else "paused")
-                                val nextRun = specNext(routine)
-                                if (nextRun.isNotBlank()) append(" · next $nextRun")
+                                val schedule = routineScheduleText(routine)
+                                if (schedule.isNotBlank()) append(" · $schedule")
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Row(modifier = Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = { call("POST", "/routines/$id/run") }) { Text("Run now") }
+                            OutlinedButton(onClick = { selectedId = id }) { Text("History & edit") }
                         }
                     }
                 }
@@ -159,8 +210,195 @@ fun RoutinesScreen(
     }
 }
 
-private fun specNext(routine: JSONObject): String {
-    // nextRunAt lives in the trigger spec joined by the API? The /routines rows expose
-    // trigger fields flattened — read both shapes defensively.
-    return routine.optText("nextRunAt").ifBlank { routine.optText("next_run_at") }
+/**
+ * One routine's record: past runs (the host's routine_runs), the last briefing as
+ * markdown, and the Edit/Delete management actions (AUTO-01/02/03).
+ */
+@Composable
+private fun RoutineDetailView(
+    routine: JSONObject,
+    api: ApiClient,
+    onToast: (String) -> Unit,
+    onBack: () -> Unit,
+    onRunNow: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
+    onEdit: (String, String) -> Unit,
+    onDelete: () -> Unit,
+) {
+    var runs by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var briefing by remember { mutableStateOf("") }
+    var historyLoading by remember { mutableStateOf(true) }
+    var editOpen by remember { mutableStateOf(false) }
+    var deleteOpen by remember { mutableStateOf(false) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val spec = parseRoutineSpec(routine)
+
+    LaunchedEffect(routine.optText("id")) {
+        historyLoading = true
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val array = JSONArray(api.request("/routines/${routine.optText("id")}/runs"))
+                val loaded = (0 until array.length()).map { array.getJSONObject(it) }
+                runs = loaded
+                briefing = fetchLatestBriefing(api, loaded)
+            }
+        }
+        historyLoading = false
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(30_000)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← Routines") }
+            Spacer(Modifier.weight(1f))
+        }
+        Text(routine.optText("name"), style = MaterialTheme.typography.titleMedium)
+        Text(
+            buildString {
+                append(if (routine.optBoolean("enabled")) "enabled" else "paused")
+                val schedule = routineScheduleText(routine)
+                if (schedule.isNotBlank()) append(" · $schedule")
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = onRunNow) { Text("Run now") }
+            OutlinedButton(onClick = { editOpen = true }) { Text("Edit") }
+            OutlinedButton(onClick = { deleteOpen = true }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            Switch(checked = routine.optBoolean("enabled"), onCheckedChange = onToggleEnabled)
+        }
+        Spacer(Modifier.height(12.dp))
+        Text("Last briefing", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(6.dp))
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                when {
+                    briefing.isNotBlank() -> MarkdownText(briefing, onToast = onToast)
+                    historyLoading -> Text(
+                        "Loading briefing…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    else -> Text(
+                        "No briefing yet — run the routine and it will appear here.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Text("Past runs", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(6.dp))
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxSize()) {
+            items(runs, key = { it.optText("id") }) { run ->
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                    Text(
+                        routineRunLine(run, nowMs),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+            if (!historyLoading && runs.isEmpty()) {
+                item {
+                    Text(
+                        "No runs yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+
+    // Edit (AUTO-03): name + the schedule fields the host accepts (HW-2 PATCH) — long-form
+    // instructions stay desktop-only by design.
+    if (editOpen) {
+        var editName by remember(routine.optText("id")) { mutableStateOf(routine.optText("name")) }
+        var editCron by remember(routine.optText("id")) { mutableStateOf(spec.optText("cron")) }
+        val hasSchedule = editCron.isNotBlank() || spec.optText("cron").isNotBlank()
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { editOpen = false },
+            title = { Text("Edit routine") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = editName,
+                        onValueChange = { editName = it },
+                        label = { Text("Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (hasSchedule) {
+                        OutlinedTextField(
+                            value = editCron,
+                            onValueChange = { editCron = it },
+                            label = { Text("Schedule (cron)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = editName.trim().isNotEmpty(),
+                    onClick = {
+                        onEdit(editName, if (hasSchedule) editCron else "")
+                        editOpen = false
+                    },
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editOpen = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    // Delete (AUTO-03): states the blast radius — schedule, trigger, history; the host
+    // also expires the routine's pending waits.
+    if (deleteOpen) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { deleteOpen = false },
+            title = { Text("Delete routine?") },
+            text = { Text("Removes the schedule, its trigger and its run history on the laptop — this cannot be undone.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDelete()
+                    deleteOpen = false
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteOpen = false }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+/**
+ * The newest run's final assistant message: routine_runs carry the task id; the task's
+ * timeline names its session; /messages then yields the briefing (AUTO-02). Best effort —
+ * any gap reads as "no briefing yet", never an error dialog.
+ */
+private suspend fun fetchLatestBriefing(api: ApiClient, runs: List<JSONObject>): String {
+    for (run in runs) {
+        val taskId = run.optText("task_id")
+        if (taskId.isBlank()) continue
+        val timeline = runCatching { withContext(Dispatchers.IO) { JSONObject(api.request("/tasks/$taskId/timeline")) } }.getOrNull()
+            ?: continue
+        val session = timeline.optJSONArray("runs")?.optJSONObject(0)?.optText("session_id").orEmpty()
+        if (session.isBlank()) continue
+        val messages = runCatching { withContext(Dispatchers.IO) { api.request("/messages?sessionId=$session") } }.getOrNull()
+            ?: continue
+        return lastAssistantBriefing(messages)
+    }
+    return ""
 }

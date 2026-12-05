@@ -25,6 +25,7 @@ import { MESSAGE_PLACEHOLDER_TEXT, type Store } from './store.js';
 import type { Vault } from './vault.js';
 import { RemoteControl } from './remote.js';
 import { composePrompt, ensureBotWorkspace } from './workspace.js';
+import { codingRoots, listDirectory, recentCodingProjects, rememberCodingProject } from './folders.js';
 import { botsRoot, chromeProfileDir, docsHome, hostFile, screenshotsDir, version } from './paths.js';
 import { buildTailnetApp, detectTailnetIpv4 } from './tailnet.js';
 import {
@@ -434,6 +435,56 @@ export class HostServer {
       return this.store.listSessions(botId);
     });
 
+    // HW-2 (sprint 10): rename a conversation from the phone's chats drawer. Title only —
+    // every other field stays host-managed. Audited like every owner-driven write.
+    api.patch('/sessions/:id', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const body = (req.body ?? {}) as { title?: string };
+      const title = String(body.title ?? '').trim();
+      if (!title) {
+        await reply.code(400).send({ error: 'title required' });
+        return;
+      }
+      if (title.length > 120) {
+        await reply.code(400).send({ error: 'title must be 120 characters or fewer' });
+        return;
+      }
+      const session = this.store.getSession(id);
+      if (!session) {
+        await reply.code(404).send({ error: 'session not found' });
+        return;
+      }
+      this.store.updateSession(id, { title });
+      this.store.appendAudit({
+        actor: 'owner',
+        decision: 'allow',
+        resultSummary: `chat renamed: "${title.slice(0, 60)}"`,
+      });
+      return { ok: true, id, title };
+    });
+
+    /**
+     * HW-2 (sprint 10): delete a conversation from the phone. Cascade: the session's
+     * messages plus the session row (store.deleteSession). Run rows intentionally keep
+     * their now-dangling session_id — they are the activity/audit history and nothing
+     * keys off a resolved session (see store.deleteSession for the full rationale).
+     */
+    api.delete('/sessions/:id', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const session = this.store.getSession(id);
+      if (!session) {
+        await reply.code(404).send({ error: 'session not found' });
+        return;
+      }
+      this.store.deleteSession(id);
+      this.store.appendAudit({
+        actor: 'owner',
+        decision: 'deny',
+        resultSummary: `chat deleted: "${String(session.title ?? '').slice(0, 60)}" (messages removed)`,
+      });
+      return { ok: true };
+    });
+
     api.get('/messages', async (req) => {
       const sessionId = String((req.query as any)?.sessionId ?? '');
       if (!sessionId) return [];
@@ -448,6 +499,7 @@ export class HostServer {
         mode?: string;
         model?: string;
         interrupt?: boolean;
+        elevated?: boolean;
         attachments?: Array<{ uploadId?: string; name?: string }>;
       };
       const text = String(body.text ?? '').trim();
@@ -510,17 +562,59 @@ export class HostServer {
         content: text,
       });
       void userMessage;
+      // HW-6 (sprint 10, D-08): the permission chip's "Full access for this task" rides
+      // in as `elevated: true` on THIS send only. It reuses the desktop's existing
+      // per-task elevation exactly: the run gets a task row with autonomy='elevated'
+      // (policy.ts already keys on that) and the task is demoted the moment the run
+      // ends (executeRun), so elevation never outlives the message that asked for it.
+      // The hard deny list, blocked tools, payments (A5) and the autonomy pause all
+      // still apply above the elevation check in policy.evaluate. QUEUED sends (a run
+      // already active) never reach this code — the handler early-returns on the queue
+      // path, so a queued message carries no elevation; the chip's next send that
+      // actually starts a run elevates that run.
+      let elevatedTaskId: string | undefined;
+      if (body.elevated === true) {
+        const task = this.store.createTask({
+          botId: bot.id,
+          sessionId: session.id,
+          title: text.slice(0, 80),
+          goal: runText,
+          origin: 'chat',
+          autonomy: 'elevated',
+        });
+        elevatedTaskId = task.id;
+        this.store.appendAudit({
+          actor: 'owner',
+          botId: bot.id,
+          taskId: task.id,
+          decision: 'allow',
+          resultSummary: 'task elevation granted for this message (expires when the run ends)',
+        });
+      }
       const run = this.store.createRun({
         sessionId: session.id,
         botId: bot.id,
+        taskId: elevatedTaskId,
         mode: body.mode ?? 'guarded',
         prompt: runText,
         origin: deviceOrigin(req) ? 'phone' : undefined,
       });
-      void this.executeRun({ run, session, bot, text: runText, isNew, model: body.model }).catch((error) => {
+      void this.executeRun({
+        run,
+        session,
+        bot,
+        text: runText,
+        isNew,
+        model: body.model,
+        demoteElevation: Boolean(elevatedTaskId),
+      }).catch((error) => {
         log.error({ error, runId: run.id }, 'executeRun failed');
       });
-      await reply.send({ runId: run.id, sessionId: session.id });
+      await reply.send({
+        runId: run.id,
+        sessionId: session.id,
+        ...(elevatedTaskId ? { taskId: elevatedTaskId, elevated: true } : {}),
+      });
     });
 
     api.get('/runs/:id', async (req) => {
@@ -624,7 +718,21 @@ export class HostServer {
     /** Unified, persisted activity feed: tool calls, approvals, tasks, routines, screenshots. */
     api.get('/activity', async (req) => {
       const limit = Math.min(300, Number((req.query as any)?.limit ?? 150) || 150);
-      const items: Array<{ ts: string; kind: string; title: string; detail?: string; ok?: boolean; runId?: string; ref?: string; file?: string }> = [];
+      // Sprint-10 additions for the phone's readable feed: `tool` + `args` carry the
+      // structured form (humanised phrase + raw JSON behind a details toggle need the
+      // untruncated values; the 160-char `detail` stays for the desktop renderer).
+      const items: Array<{
+        ts: string;
+        kind: string;
+        title: string;
+        detail?: string;
+        ok?: boolean;
+        runId?: string;
+        ref?: string;
+        file?: string;
+        tool?: string;
+        args?: string;
+      }> = [];
       for (const event of this.store.recentRunEvents(Math.min(limit * 2, 260))) {
         let payload: any = {};
         try {
@@ -639,6 +747,8 @@ export class HostServer {
             title: `Tool: ${String(payload.name ?? 'tool')}`,
             detail: JSON.stringify(payload.input ?? {}).slice(0, 160),
             runId: event.run_id,
+            tool: String(payload.name ?? ''),
+            args: JSON.stringify(payload.input ?? {}),
           });
         } else if (event.type === 'tool.result') {
           items.push({
@@ -648,6 +758,7 @@ export class HostServer {
             detail: String(payload.summary ?? '').slice(0, 240),
             ok: payload.ok !== false,
             runId: event.run_id,
+            tool: String(payload.name ?? ''),
           });
         } else if (event.type === 'error') {
           items.push({ ts: event.created_at, kind: 'error', title: 'Run error', detail: String(payload.message ?? ''), runId: event.run_id });
@@ -1080,11 +1191,81 @@ export class HostServer {
       return routine;
     });
 
-    api.patch('/routines/:id', async (req) => {
+    // HW-2 (sprint 10): the phone's routine editor. enabled (sprint 6) plus name and the
+    // schedule fields — cron is validated by actually parsing it, an invalid expression
+    // is a 400, never a silently dead routine. Instructions stay desktop-only by design
+    // (long-form text on a phone keyboard is how typos become wrong briefings).
+    api.patch('/routines/:id', async (req, reply) => {
       const { id } = req.params as { id: string };
-      const body = (req.body ?? {}) as { enabled?: boolean };
+      const body = (req.body ?? {}) as { enabled?: boolean; name?: string; cron?: string; timezone?: string };
+      const routine = this.store.getRoutine(id);
+      if (!routine) {
+        await reply.code(404).send({ error: 'routine not found' });
+        return;
+      }
+      // Validate everything BEFORE applying anything: a bad cron must not leave a
+      // half-applied patch (enabled flipped but schedule untouched).
+      if (typeof body.name === 'string' && (!body.name.trim() || body.name.trim().length > 120)) {
+        await reply.code(400).send({ error: 'name must be 1-120 characters' });
+        return;
+      }
+      let spec: any = {};
+      try {
+        spec = JSON.parse(routine.spec_json ?? '{}');
+      } catch {
+        spec = {};
+      }
+      let schedulePatch: { cron: string; timezone: string; nextRunAt: string } | null = null;
+      if (typeof body.cron === 'string' || typeof body.timezone === 'string') {
+        const timezone =
+          typeof body.timezone === 'string' && body.timezone.trim() ? body.timezone.trim() : String(spec.timezone ?? 'UTC');
+        const cron = typeof body.cron === 'string' ? body.cron.trim() : String(spec.cron ?? '');
+        if (!cron) {
+          await reply.code(400).send({ error: 'cron required (this routine may be webhook/email-triggered)' });
+          return;
+        }
+        const next = this.nextRun(cron, timezone);
+        if (!next) {
+          await reply.code(400).send({ error: 'invalid cron expression' });
+          return;
+        }
+        schedulePatch = { cron, timezone, nextRunAt: next };
+      }
       if (typeof body.enabled === 'boolean') this.store.setRoutineEnabled(id, body.enabled);
+      if (typeof body.name === 'string') this.store.renameRoutine(id, body.name.trim());
+      if (schedulePatch) {
+        this.store.updateRoutineTrigger(id, { ...spec, ...schedulePatch });
+        this.store.appendAudit({
+          actor: 'owner',
+          decision: 'allow',
+          resultSummary: `routine schedule updated: ${String(body.name ?? routine.name).slice(0, 60)} -> ${schedulePatch.cron}`,
+        });
+      } else if (typeof body.name === 'string') {
+        this.store.appendAudit({
+          actor: 'owner',
+          decision: 'allow',
+          resultSummary: `routine renamed: ${body.name.trim().slice(0, 60)}`,
+        });
+      }
       return this.store.getRoutine(id);
+    });
+
+    // HW-2 (sprint 10): delete a routine from the phone — routine + trigger + run history
+    // go; pending waits on its past-run tasks expire so nothing resumes a ghost schedule.
+    api.delete('/routines/:id', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const routine = this.store.getRoutine(id);
+      if (!routine) {
+        await reply.code(404).send({ error: 'routine not found' });
+        return;
+      }
+      this.store.deleteRoutine(id);
+      this.store.appendAudit({
+        actor: 'owner',
+        decision: 'deny',
+        resultSummary: `routine deleted: ${String(routine.name ?? '').slice(0, 60)}`,
+      });
+      return { ok: true };
     });
 
     api.post('/routines/:id/opened', async (req) => {
@@ -1110,6 +1291,34 @@ export class HostServer {
       const origin = deviceOrigin(req) ? 'phone' : undefined;
       void this.runRoutine(routine, origin).catch((error) => log.error({ error }, 'routine run failed'));
       return { ok: true };
+    });
+
+    // HW-3 (sprint 10): bounded directory listing for the phone's coding project picker.
+    // Everything is confined to the configured coding roots (folders.ts); a path that
+    // escapes them is a 403 before any disk work happens.
+    api.get('/folders', async (req, reply) => {
+      const query = req.query as { path?: string };
+      const roots = codingRoots(this.store, os.homedir());
+      const bots = this.store.listBots();
+      const requested = String(query.path ?? '').trim();
+      if (!requested) {
+        // Root call: the browse roots themselves plus the recent coding projects.
+        return {
+          ok: true,
+          roots: roots.map((root) => ({ name: path.basename(root) || root, path: root })),
+          recent: recentCodingProjects(
+            bots.map((bot: any) => bot.workspace_path).filter(Boolean),
+            this.store,
+            new Date().toISOString(),
+          ),
+        };
+      }
+      const listing = listDirectory(requested, roots);
+      if (!listing) {
+        await reply.code(403).send({ error: 'path is outside the folders the phone may browse' });
+        return;
+      }
+      return { ok: true, ...listing };
     });
 
     api.post('/coding/start', async (req, reply) => {
@@ -1170,6 +1379,8 @@ export class HostServer {
         }
       }
       const runCwd = linked ? overlay : body.projectPath;
+      // HW-3: the phone's "recent projects" list — exact recency straight from the start.
+      rememberCodingProject(this.store, body.projectPath);
       writeFileSync(
         path.join(overlay, 'AGENTS.md'),
         `# Coding workspace\n\nYou are working on the project at ${body.projectPath}.\n` +
@@ -1200,7 +1411,7 @@ export class HostServer {
       void this.executeRun({ run, session, bot, text, isNew: true, mode: 'yolo', cwd: runCwd, model: body.model }).catch(
         (error) => log.error({ error }, 'coding run failed'),
       );
-      return { runId: run.id, sessionId: session.id, overlay, linked };
+      return { runId: run.id, sessionId: session.id, taskId: task.id, overlay, linked };
     });
 
     api.get('/google/status', async () => ({
@@ -1967,6 +2178,8 @@ export class HostServer {
     mode?: string;
     cwd?: string;
     model?: string;
+    /** HW-6: this run came from an elevated send — drop the task's elevation when it ends. */
+    demoteElevation?: boolean;
   }): Promise<void> {
     const { run, session, bot } = input;
     // Resolution order: explicit request override → bot default → global default → CLI default.
@@ -2115,6 +2328,24 @@ export class HostServer {
       });
       this.broadcast('run.finished', { runId: run.id, sessionId: session.id, status: 'failed', error: message });
       log.error({ error, runId: run.id }, 'run failed');
+    } finally {
+      // HW-6: elevation was granted "for the next message only" — the moment its run
+      // ends (completed, failed or cancelled) the task reverts to Auto Review. This
+      // path runs for every outcome because the catch above never rethrows.
+      if (input.demoteElevation && run.task_id) {
+        const task = this.store.getTask(run.task_id);
+        if (task?.autonomy === 'elevated') {
+          this.store.updateTask(run.task_id, { autonomy: 'auto_review' });
+          this.store.appendAudit({
+            actor: 'system',
+            botId: bot.id,
+            taskId: run.task_id,
+            runId: run.id,
+            decision: 'allow',
+            resultSummary: 'task elevation expired with its run',
+          });
+        }
+      }
     }
   }
 

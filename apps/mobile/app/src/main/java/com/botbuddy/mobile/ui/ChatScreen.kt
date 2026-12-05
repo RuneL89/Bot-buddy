@@ -43,7 +43,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -117,6 +116,7 @@ import com.botbuddy.mobile.data.isOpen
 import com.botbuddy.mobile.data.mascotMoodFor
 import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.parseModelOptions
+import com.botbuddy.mobile.data.resolveActiveBotId
 import com.botbuddy.mobile.data.sessionRelativeTime
 import com.botbuddy.mobile.ui.theme.CoralDeep
 import com.botbuddy.mobile.ui.theme.success
@@ -208,7 +208,7 @@ private class BubbleShape(tail: TailSide) : Shape {
 private const val ASSISTANT_AVATAR_DP = 28
 private const val AVATAR_GAP_DP = 8
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
     api: ApiClient,
@@ -241,7 +241,12 @@ fun ChatScreen(
     }
     // One wire at a time: while the machine is InFlight the button is disabled.
     val sending = sendState is SendState.InFlight
+    // R3-08 (HOST-02/COMP-07, D-08): the permission chip's state — a real elevation flag
+    // sent as `elevated: true` on the NEXT POST /chat only, never a persisted checkbox.
     var elevated by remember { mutableStateOf(false) }
+    var permissionOpen by remember { mutableStateOf(false) }
+    // R3-07 bot switcher: every bot the laptop lists; the choice lives in ConnectionStore.
+    var bots by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var modelsError by remember { mutableStateOf("") }
     var modelsOpen by remember { mutableStateOf(false) }
     var sessionsOpen by remember { mutableStateOf(false) }
@@ -397,6 +402,29 @@ fun ChatScreen(
         if (ok) cameraUri?.let { uploadAttachment(it, "camera-${System.currentTimeMillis()}.jpg") }
     }
 
+    /**
+     * R3-07: load the bot list and the active bot's sessions. The stored choice wins when
+     * the bot still exists; otherwise (fresh pairing, bot removed) the laptop's first bot
+     * is adopted and remembered — sessions stay filtered by botId exactly as before.
+     */
+    fun refreshBotsAndSessions() {
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val array = JSONArray(api.request("/bots"))
+                    bots = (0 until array.length()).map { array.getJSONObject(it) }
+                    val ids = bots.map { it.optText("id") }.filter { it.isNotBlank() }
+                    val active = resolveActiveBotId(ids, store.activeBotId)
+                    if (active.isNotEmpty()) store.activeBotId = active
+                    if (active.isNotEmpty()) chat.loadSessions(api.request("/sessions?botId=$active"))
+                }
+            }
+        }
+    }
+
+    // The drawer needs the list on first composition too, not only after the first run.
+    LaunchedEffect(Unit) { refreshBotsAndSessions() }
+
     // The laptop owns message truth; refresh whenever a run ends (and on entry).
     LaunchedEffect(running) {
         if (!running) {
@@ -404,10 +432,7 @@ fun ChatScreen(
                 runCatching {
                     val sid = chat.sessionId.value
                     if (sid.isNotEmpty()) chat.loadMessages(sid, api.request("/messages?sessionId=$sid"))
-                    // /sessions filters by bot — resolve the primary bot first.
-                    val state = JSONObject(api.request("/state"))
-                    val botId = state.optJSONArray("bots")?.optJSONObject(0)?.optText("id") ?: ""
-                    if (botId.isNotEmpty()) chat.loadSessions(api.request("/sessions?botId=$botId"))
+                    refreshBotsAndSessions()
                 }
             }
         }
@@ -465,6 +490,12 @@ fun ChatScreen(
                 if (sessionId.isNotEmpty()) body.put("sessionId", sessionId)
                 if (modelRef.isNotEmpty()) body.put("model", modelRef)
                 if (interrupt) body.put("interrupt", true)
+                // HW-6: "Full access for this task" applies to THIS message's run only —
+                // the host scopes it to the run's task and expires it at run end. A retry
+                // keeps the owner's intent; a queued send (below) cannot carry it because
+                // no run starts here.
+                val wasElevated = elevated
+                if (wasElevated) body.put("elevated", true)
                 if (attachments.isNotEmpty()) {
                     val array = JSONArray()
                     attachments.forEach { (uploadId, name) ->
@@ -479,8 +510,15 @@ fun ChatScreen(
                     // The host parked the message behind the active run — no run starts
                     // here, so the card's acknowledged placeholder must not linger.
                     runs.onSendAbandoned(sessionId)
-                    onToast("Queued — Buddy answers after the current step")
+                    if (wasElevated) {
+                        // Honesty over silence: the chip's grant never reached a run.
+                        onToast("Queued — full access wasn't applied; no run started")
+                    } else {
+                        onToast("Queued — Buddy answers after the current step")
+                    }
+                    elevated = false
                 } else {
+                    elevated = false
                     val previousSession = sessionId
                     chat.selectSession(result.optText("sessionId").ifEmpty { sessionId })
                     // The card's acknowledged state was keyed by the pre-send session; a
@@ -502,6 +540,47 @@ fun ChatScreen(
                 chat.onSendFailed(throwable.message ?: "send failed")
             }
         }
+    }
+
+    /** R3-07 (HW-2): rename a conversation from the drawer; the laptop persists the title. */
+    fun renameSession(id: String, title: String) {
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    api.request("/sessions/$id", "PATCH", JSONObject().put("title", title.trim()))
+                }
+            }.onSuccess {
+                onToast("Renamed")
+                refreshBotsAndSessions()
+            }.onFailure { onToast(it.message ?: "rename failed") }
+        }
+    }
+
+    /**
+     * R3-07 (HW-2): delete a conversation — messages and the session go on the laptop
+     * (the host cascades). If it was the open chat, the composer resets to New chat.
+     */
+    fun deleteSession(id: String) {
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { api.request("/sessions/$id", "DELETE") }
+            }.onSuccess {
+                onToast("Chat deleted")
+                if (id == chat.sessionId.value) {
+                    chat.newChat()
+                    follow = true
+                }
+                refreshBotsAndSessions()
+            }.onFailure { onToast(it.message ?: "delete failed") }
+        }
+    }
+
+    /** R3-07: switch the bot the phone drives — restart on a blank chat for that bot. */
+    fun switchBot(id: String) {
+        store.activeBotId = id
+        chat.newChat()
+        follow = true
+        refreshBotsAndSessions()
     }
 
     /** The single send path: composer sends, retries and failure-row retries (suggestion
@@ -864,10 +943,13 @@ fun ChatScreen(
                             softWrap = false,
                         )
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = elevated, onCheckedChange = { elevated = it })
+                    // R3-08 (COMP-07): the old "Do anything" checkbox never sent anything —
+                    // this chip reflects the REAL elevation state and opens the picker below;
+                    // the chosen grant rides on the next POST /chat (HW-6) and expires with
+                    // that run on the laptop.
+                    TextButton(onClick = { permissionOpen = true }) {
                         Text(
-                            "Do anything",
+                            if (elevated) "⚡ Full access" else "Auto Review",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (elevated) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -893,10 +975,14 @@ fun ChatScreen(
         }
 
         // Chats drawer (R1-05, SESS-01): search + date groups + relative times, no cap.
+        // Sprint 10 (R3-07) adds the bot switcher in the header and per-chat
+        // rename/delete (HW-2) — including the audit-era labelled test chats.
         if (sessionsOpen) {
             ChatsDrawer(
                 sessions = sessions,
                 sessionId = sessionId,
+                bots = bots,
+                activeBotId = store.activeBotId,
                 onOpen = { id ->
                     sessionsOpen = false
                     openSession(id)
@@ -906,8 +992,46 @@ fun ChatScreen(
                     chat.newChat()
                     follow = true
                 },
+                onRename = ::renameSession,
+                onDelete = ::deleteSession,
+                onPickBot = { id ->
+                    sessionsOpen = false
+                    switchBot(id)
+                },
                 onDismiss = { sessionsOpen = false },
             )
+        }
+
+        // R3-08 permission picker: the chip is the summary, this sheet is the decision —
+        // two clearly-worded modes and an explicit warning on the strong one (plan §4.3).
+        if (permissionOpen) {
+            ModalBottomSheet(onDismissRequest = { permissionOpen = false }) {
+                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+                    Text("Permissions for the next message", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    PermissionRow(
+                        label = "Auto Review",
+                        detail = "Sensitive actions ask you first",
+                        selected = !elevated,
+                        onClick = {
+                            elevated = false
+                            permissionOpen = false
+                        },
+                    )
+                    PermissionRow(
+                        label = "Full access for this task",
+                        detail = "For the next message only: Buddy won't ask before tool actions",
+                        selected = elevated,
+                        warn = true,
+                        onClick = {
+                            elevated = true
+                            permissionOpen = false
+                        },
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(onClick = { permissionOpen = false }) { Text("Cancel") }
+                }
+            }
         }
 
         // Model sheet (R1-04, COMP-08): provider groups, search, reasoning sub-rows.
@@ -1560,22 +1684,58 @@ private fun NoticeRow(notice: ChatNotice) {
 /**
  * The chats drawer (R1-05, SESS-01): the old dropdown showed at most 12 bare titles —
  * this sheet searches every session the host returned, groups them by last-active day
- * with relative times, highlights the open chat, and pins "New chat" first.
+ * with relative times, highlights the open chat, and pins "New chat" first. Sprint 10
+ * (R3-07): a bot switcher in the header (single primary bot today, ready for more) and
+ * per-chat ⋮ actions — Rename and Delete via the host's HW-2 routes, so the owner can
+ * finally clear the labelled test chats from the phone.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ChatsDrawer(
     sessions: List<SessionUi>,
     sessionId: String,
+    bots: List<JSONObject>,
+    activeBotId: String,
     onOpen: (String) -> Unit,
     onNewChat: () -> Unit,
+    onRename: (String, String) -> Unit,
+    onDelete: (String) -> Unit,
+    onPickBot: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
     val filtered = remember(sessions, query) { filterSessions(sessions, query) }
     val groups = remember(filtered) { groupSessionsByDate(filtered) }
+    // Per-row menu + the rename/delete dialogs (one open row at a time).
+    var menuFor by remember { mutableStateOf<SessionUi?>(null) }
+    var renameTarget by remember { mutableStateOf<SessionUi?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<SessionUi?>(null) }
+    var botPickerOpen by remember { mutableStateOf(false) }
+    val activeBotName =
+        bots.firstOrNull { it.optText("id") == activeBotId }?.optText("name")?.ifBlank { null } ?: "Buddy"
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+            // Bot switcher entry point (SESS-03): avatar + current bot name; tap opens the
+            // bot list. With one bot it still reads as identity, not a hidden setting.
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { botPickerOpen = true }
+                    .padding(horizontal = 4.dp, vertical = 6.dp)
+                    .semantics { contentDescription = "Bot: $activeBotName. Tap to switch bot" },
+            ) {
+                BuddyMascot(mood = Mood.IDLE, size = 28.dp, animated = false)
+                Spacer(Modifier.width(8.dp))
+                Text(activeBotName, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                Text(
+                    "⌄",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Text("Chats", style = MaterialTheme.typography.titleMedium)
             OutlinedTextField(
                 value = query,
@@ -1626,7 +1786,7 @@ private fun ChatsDrawer(
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(if (active) MaterialTheme.colorScheme.primaryContainer else androidx.compose.ui.graphics.Color.Transparent)
                                     .clickable { onOpen(session.id) }
-                                    .padding(horizontal = 10.dp, vertical = 10.dp)
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
                                     .semantics {
                                         contentDescription = "Open chat: ${session.title.ifBlank { "Untitled" }}${if (active) ", currently open" else ""}"
                                     },
@@ -1650,12 +1810,170 @@ private fun ChatsDrawer(
                                     Spacer(Modifier.width(6.dp))
                                     Text("✓", color = MaterialTheme.colorScheme.primary)
                                 }
+                                // Per-chat actions (SESS-02): rename / delete on every row.
+                                Box {
+                                    TextButton(
+                                        onClick = { menuFor = session },
+                                        modifier = Modifier.semantics { contentDescription = "Chat actions: ${session.title.ifBlank { "Untitled" }}" },
+                                    ) { Text("⋮") }
+                                    DropdownMenu(expanded = menuFor == session, onDismissRequest = { menuFor = null }) {
+                                        DropdownMenuItem(
+                                            text = { Text("Rename") },
+                                            onClick = {
+                                                menuFor = null
+                                                renameTarget = session
+                                                renameText = session.title
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                                            onClick = {
+                                                menuFor = null
+                                                deleteTarget = session
+                                            },
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    // Rename: the current title prefilled; the host validates and persists (HW-2).
+    renameTarget?.let { target ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Rename chat") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = renameText.trim().isNotEmpty(),
+                    onClick = {
+                        onRename(target.id, renameText)
+                        renameTarget = null
+                    },
+                ) { Text("Rename") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    // Delete: irreversible — the wording says exactly what goes (the owner's test chats
+    // are the acceptance proof for this sprint).
+    deleteTarget?.let { target ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("Delete chat?") },
+            text = {
+                Text(
+                    "Deletes the conversation and all its messages on the laptop — this cannot be undone.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDelete(target.id)
+                    deleteTarget = null
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    // Bot list (SESS-03): one primary bot today; the sheet lists whatever /bots returns
+    // and the tap switches — the drawer's sessions refetch for that bot.
+    if (botPickerOpen) {
+        ModalBottomSheet(onDismissRequest = { botPickerOpen = false }) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+                Text("Bots", style = MaterialTheme.typography.titleMedium)
+                if (bots.isEmpty()) {
+                    Text(
+                        "Loading bots…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
+                }
+                for (bot in bots) {
+                    val id = bot.optText("id")
+                    val selected = id == activeBotId
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 2.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else androidx.compose.ui.graphics.Color.Transparent)
+                            .clickable(enabled = id.isNotEmpty()) {
+                                botPickerOpen = false
+                                onPickBot(id)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 10.dp)
+                            .semantics {
+                                contentDescription = "${bot.optText("name").ifBlank { "Bot" }}${if (selected) ", selected" else ""}"
+                            },
+                    ) {
+                        BuddyMascot(mood = Mood.IDLE, size = 24.dp, animated = false)
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                bot.optText("name").ifBlank { "Bot" },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        if (selected) Text("✓", color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** One row of the permission sheet (R3-08): mode name, plain-words detail, check mark. */
+@Composable
+private fun PermissionRow(label: String, detail: String, selected: Boolean, warn: Boolean = false, onClick: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else androidx.compose.ui.graphics.Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 10.dp)
+            .semantics { contentDescription = "$label. $detail${if (selected) ", selected" else ""}" },
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = when {
+                    selected -> MaterialTheme.colorScheme.onPrimaryContainer
+                    warn -> MaterialTheme.colorScheme.tertiary
+                    else -> MaterialTheme.colorScheme.onSurface
+                },
+            )
+            Text(
+                detail,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (selected) Text("✓", color = MaterialTheme.colorScheme.primary)
     }
 }
 

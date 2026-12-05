@@ -35,6 +35,15 @@ class ConnectionStore(context: Context) {
         get() = prefs.getString(KEY_LAST_SESSION, "") ?: ""
         set(value) = prefs.edit().putString(KEY_LAST_SESSION, value).apply()
 
+    /**
+     * R3-07 bot switcher: which bot the phone drives (an id, not content — same rule as
+     * [lastSessionId]). Empty means "the laptop's first bot", so a single-bot install
+     * (today) and any future multi-bot set both resolve without a migration.
+     */
+    var activeBotId: String
+        get() = prefs.getString(KEY_ACTIVE_BOT, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_ACTIVE_BOT, value).apply()
+
     val isPaired: Boolean
         get() = baseUrl.isNotEmpty() && token.isNotEmpty() && deviceId.isNotEmpty()
 
@@ -49,6 +58,7 @@ class ConnectionStore(context: Context) {
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_LAST_SESSION = "last_session_id"
+        private const val KEY_ACTIVE_BOT = "active_bot_id"
         private const val FILE = "botbuddy_connection"
 
         private fun createPrefs(context: Context): SharedPreferences {
