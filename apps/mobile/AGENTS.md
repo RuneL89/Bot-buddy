@@ -1,0 +1,33 @@
+# apps/mobile
+
+## Purpose
+
+The Android phone client (Kotlin + Compose, single module `app`, minSdk 34): chat with SSE, approvals/tasks/routines/vault/skills screens, foreground service notifications, in-app updates.
+
+## Ownership
+
+Kotlin/Compose client. UI changes follow `docs/MOBILE_UX_PLAN.md` §5; features go through a canon loop with a plan doc, JVM tests, and a staged release.
+
+## Local Contracts
+
+- **Gradle is serialized**: only one agent runs gradle at a time; gates run from `apps/mobile` with `--rerun-tasks` for test truth.
+- **Version**: `versionCode`/`versionName` live in `app/build.gradle.kts` with a comment pinning the last released code. Bump + stage `botbuddy-<code>-<name>.apk` to `Documents\Bot Buddy\apks\` only at a loop's release phase.
+- **Tests are pure JVM** (`app/src/test/...`, no Android framework): business logic lives in `data/` classes so it stays unit-testable. House style: `FinalEarlierTest.kt`, `VaultTest.kt`, `ClassificationCacheTest.kt`.
+- **Visibility bias**: classification/unavailable/offline failures must never hide content — rows render visible until a confirmed label folds them.
+- **Approval/decision cards always render on pinned surfaces** above the composer — collapse/fold logic must never make an ask unreachable (AC-CU-3 pattern).
+- Secrets, tokens, env values: masked or names-only in UI; never logged; never persisted.
+- `X-BB-Device` + Bearer headers ride `ApiClient.request` for every device call; the host allowlist is the security boundary — the phone never assumes a route exists.
+
+## Work Guidance
+
+- New screens: destination constant in `Destinations.kt` + `NavTargets.kt` wiring + a branch inside MainActivity's `SaveableStateProvider`; follow the VaultScreen/SkillsScreen sub-screen pattern.
+- Pure logic goes in `data/` with JVM tests; Compose stays thin.
+- Bottom-safe navigation and the offline/autonomy banners are shell-owned — do not bypass.
+
+## Verification
+
+`./gradlew testReleaseUnitTest --rerun-tasks` and `./gradlew assembleRelease` from `apps/mobile` — full suite green (450+ tests), release build succeeds. Evidence tails with EXIT CODE markers under `.state/evidence/`.
+
+## Child DOX Index
+
+(none — this is a leaf doc)
