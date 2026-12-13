@@ -216,10 +216,19 @@ Backed by task waits: `store.createWait` (`store.ts:1026`), `POST /internal/wait
 - **`GET /vault/requests`** → pending `vault_request` waits, **masked spec**:
   `[{ requestId, taskId, runId, kind, site?, title, fields, createdAt }]` (field names
   only; there are no values by construction). Device-admitted (§5).
-- **`POST /vault/requests/:id/fulfill`** — body `{ values: {…} }` keyed by the requested
-  field names. Desktop bearer AND device bearer (§5).
-  1. Validate `values` against the wait's `fields` + kind rules (same validators as
-     `POST /vault/items`; unknown/missing fields → 400).
+- **`POST /vault/requests/:id/fulfill`** — body `{ values: {…} }` **keyed by the requested
+  field names verbatim** (both UIs keep sending whatever names the request asked for —
+  e.g. `email` when the agent asked for `fields: ['email','password']`); the host
+  **canonicalizes** them through the alias table below before validation and storage.
+  Desktop bearer AND device bearer (§5).
+  1. Canonicalize + validate: map `values` keys to canonical fields via the table; a key
+     that matches neither a canonical field nor an alias → 400 (`unknown field`);
+     required canonical fields still missing after canonicalization → 400 **naming the
+     canonical field(s)** (e.g. `password required`). Validation then runs the same kind
+     rules as `POST /vault/items`.
+  1b. **Site injection**: for `login` (and `address` label semantics), `site` comes from
+     `body.site` when present, otherwise from the stored request spec (`spec.site`) — the
+     agent's request pre-fills the site, so the owner never retypes it.
   2. **Auto-save** to the vault via the kind-dispatched path (D-V1). `kind:'address'`
      creates an `owner_addresses` row instead. Audits `vault_add` with actor per D-V14 and
      `resultSummary` noting the capture (`… saved from vault request for task <taskId>`).
@@ -230,6 +239,22 @@ Backed by task waits: `store.createWait` (`store.ts:1026`), `POST /internal/wait
      "The owner saved a <kind> entry for <site/title> to the vault. Continue the task and
      use your vault tools to proceed; the values themselves are never shown to you."
   → `{ ok: true, itemId?, taskId }`.
+
+  **Fulfill alias canonicalization table** (fulfill route ONLY — direct
+  `POST /vault/items` keeps canonical keys; storage is always the canonical blobs of
+  §3.3/§4.1; canonicalization is host-side, never performed by the UIs):
+
+  | Kind | Canonical field ← accepted aliases |
+  |---|---|
+  | `login` | `username` ← `username\|email\|user` · `password` ← `password\|pass` · `site` ← `body.site ?? spec.site` (inject from the stored request when absent) — stores the canonical DPAPI blob `{username, password}` |
+  | `card` | `number` ← `number\|card_number\|pan` · `cvv` ← `cvv\|cvc\|security_code` · `expMonth` ← `expMonth\|exp_month` · `expYear` ← `expYear\|exp_year` · `holder` ← `holder\|cardholder\|name_on_card` |
+  | `address` | `street` ← `street\|street_address\|address1` · `number` ← `number\|house_number\|street_number` · `postalCode` ← `postalCode\|postal_code\|zip\|postcode` · `city` ← `city\|town` · `label`/`country` direct |
+  | `id` | `number` ← `number\|id_number\|document_number` |
+  | `note` | `text` ← `text\|content` |
+  | `personal` | unchanged — already flexible (`fields` object stored verbatim) |
+
+  Missing-required errors name the canonical field(s) still missing after
+  canonicalization (step 1); the audit row records the mask from **canonical** fields.
 - **`POST /vault/requests/:id/deny`** — desktop AND device bearer. Marks the wait
   completed (denied), audits a `deny` decision with actor per D-V14, broadcasts
   `vault.resolved { requestId, taskId, outcome:'denied' }`, then `resumeTask` with
@@ -263,7 +288,7 @@ Backed by task waits: `store.createWait` (`store.ts:1026`), `POST /internal/wait
 
 | Decision | When | Actor |
 |---|---|---|
-| `vault_add` | any vault row creation (exists, server.ts:1753/1779) + capture auto-saves | `owner` / `phone:<device-id>` (D-V14); capture adds note the task |
+| `vault_add` | any vault row creation (exists, server.ts:1753/1779) + capture auto-saves — capture rows store **canonical keys** after fulfill alias canonicalization (§4.2 table); audit mask from canonical fields | `owner` / `phone:<device-id>` (D-V14); capture adds note the task |
 | `vault_update` | `PUT /vault/items/:id` | per D-V14 |
 | `vault_delete` | `DELETE /vault/:id` (new — silent today) | per D-V14 |
 | `vault_reveal` | **successful** `POST /vault/items/:id/reveal` calls only — failed/unknown-id/no-op calls are NOT audited (consistent with `/internal/vault/card`, server.ts:1872-1904) | per D-V14 |
@@ -535,7 +560,7 @@ The verifier checks all eight, per criterion, with a PASS/FAIL each.
 | **AC-4** | **Dot-boundary negative test** — saved `amazon.com` must NOT match `evil-amazon.com`; positives: exact + subdomain; release audit row asserted | `vault-routes.test.ts` |
 | **AC-5** | **Payments untouched** — A5 + `PaymentTokenVault` + total re-check + 3DS handoff unchanged | `payments.test.ts` green; diff-scope check: `payments.ts`, `/internal/vault/card`, `/internal/payments/token` semantically unchanged |
 | **AC-6** | **Phone reveal safety** — hold-to-confirm in front, audited `vault_reveal` with device attribution, masked lists | Emulator E2E + host audit assertion (`actor: phone:<device-id>`) |
-| **AC-7** | **Capture auto-save documented + deny/expiry clean** — fulfill auto-saves (D-V1) and is documented in OWNER_GUIDE; deny and background-origin expiry leave zero partial writes | `vault-routes.test.ts` + capture tests: deny → no `vault_items` row, no DPAPI ref, wait resolved, resume fired; expiry → outcome `expired`, no row, polite UNTRUSTED resume |
+| **AC-7** | **Capture auto-save documented + deny/expiry clean + fulfill canonicalization** — fulfill auto-saves (D-V1) via the §4.2 alias table and is documented in OWNER_GUIDE; deny and background-origin expiry leave zero partial writes | `vault-routes.test.ts` + capture tests: deny → no `vault_items` row, no DPAPI ref, wait resolved, resume fired; expiry → outcome `expired`, no row, polite UNTRUSTED resume; alias-fulfill (`email`/`pass`/`pan`/`zip`/…) → canonical DPAPI blob + `site` injected from spec; missing-required 400s name canonical fields |
 | **AC-8** | **Resume prompts UNTRUSTED-wrapped and secret-free** — both resume messages wrap context as untrusted data and contain no submitted values | Code check + test on the resume message builder |
 
 ---
@@ -566,7 +591,7 @@ The verifier checks all eight, per criterion, with a PASS/FAIL each.
 | **HW-13** | `GET/PUT /bots/:id/tools` + runner passes `disabled_tools_json` via `--disallowed-tools` on every spawn (§4.3) | W1 | Route tests; runner test: spawn args contain the bot's disabled list |
 | **HW-14** | W1 host test suite complete (files above) and full host gate green | W1 | `pnpm --filter @botbuddy/host typecheck && test` green |
 | **HW-15** | `POST /internal/vault/request` → wait `kind='vault_request'` with origin-conditional expiry (D-V3: `expiresAt` = now + 30 min for `BACKGROUND_ORIGINS` runs — background/routine/trigger; omitted for chat/phone origins), audits, `vault.requested` broadcast (§4.2) | W2 | Capture test: wait row, task `waiting`, `expiresAt` set per origin, SSE event, 400/404 paths |
-| **HW-16** | `GET /vault/requests` (masked), fulfill (auto-save + `vault.resolved` + UNTRUSTED resume), deny (no partial writes + resume), origin-conditional expiry (D-V3), 409 double-resolve (§4.2) | W2 | AC-7/AC-8 tests; SSE `vault.resolved` asserted; expiry: background/routine/trigger-origin wait gets a 30-min `expiresAt`, chat/phone none, sweep resolves outcome `expired` with no partial writes + polite UNTRUSTED resume |
+| **HW-16** | `GET /vault/requests` (masked), fulfill (auto-save + alias canonicalization per the §4.2 table + `vault.resolved` + UNTRUSTED resume), deny (no partial writes + resume), origin-conditional expiry (D-V3), 409 double-resolve (§4.2) | W2 | AC-7/AC-8 tests; SSE `vault.resolved` asserted; expiry: background/routine/trigger-origin wait gets a 30-min `expiresAt`, chat/phone none, sweep resolves outcome `expired` with no partial writes + polite UNTRUSTED resume; canonicalization: fulfill with requested names (`email`/`user`/`pass`, `pan`/`cvc`/`zip`/`address1`, `id_number`, `content`, …) stores canonical blobs + injects `site` from the request spec when absent, missing-required 400s name canonical fields, unknown keys 400, direct `POST /vault/items` stays canonical-only |
 | **HW-17** | `servers/vault/index.js` (`botbuddy-vault`: `request_entry`, `read_entry`) reusing `servers/tasks/host-client.js`; `scripts/setup.mjs` registration (§6.1) | W2 | Server boots over stdio; `request_entry` hits a dev host; `read_entry` refuses login/card kinds |
 | **HW-18** | Classifier entries (`read_entry`→A3 carded, `request_entry`→A0); browser `autofill_address` (fill-only, reads existing `GET /internal/addresses` server.ts:1870); vault doctrine in `composePrompt` + per-bot AGENTS.md (§6.2, §6.4) | W2 | Classifier test; browser tool fills and returns `{filled,label}` only; doctrine text present in composed prompt + AGENTS.md |
 | **HW-19** | W2 capture test suite + full host gate green after W2 | W2 | Host gate green; `classifier.test.ts` covers new entries |

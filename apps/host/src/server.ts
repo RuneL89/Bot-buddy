@@ -2540,6 +2540,45 @@ export class HostServer {
     );
 
     /**
+     * R-V-4 (owner UAT): real agents name fields like real sites do — fold known aliases
+     * into the canonical keys before validation. Canonical keys win over aliases; alias
+     * keys are consumed so they cannot read as unknown fields; anything not a canonical
+     * key, a known alias, or a requested name is still rejected. No values are logged;
+     * the stored blob shapes (and the redaction pins around them) are unchanged.
+     */
+    const canonicalizeCaptureValues = (kind: string, raw: Record<string, unknown>): Record<string, unknown> => {
+      const aliases: Record<string, Record<string, string[]>> = {
+        login: { username: ['email', 'user'], password: ['pass'] },
+        card: {
+          number: ['card_number', 'pan'],
+          cvv: ['cvc', 'security_code'],
+          expMonth: ['exp_month'],
+          expYear: ['exp_year'],
+          holder: ['cardholder', 'name_on_card'],
+        },
+        address: {
+          street: ['street_address', 'address1'],
+          number: ['house_number', 'street_number'],
+          postalCode: ['postal_code', 'zip', 'postcode'],
+          city: ['town'],
+        },
+        id: { number: ['id_number', 'document_number'] },
+        note: { text: ['content'] },
+        personal: {},
+      };
+      const values = { ...raw };
+      for (const [canonical, names] of Object.entries(aliases[kind] ?? {})) {
+        const empty = values[canonical] === undefined || values[canonical] === null || values[canonical] === '';
+        const hit = names.find((alias) => values[alias] !== undefined && values[alias] !== null && values[alias] !== '');
+        if (empty && hit !== undefined) {
+          values[canonical] = values[hit];
+        }
+        for (const alias of names) delete values[alias];
+      }
+      return values;
+    };
+
+    /**
      * D-V1 auto-save for a fulfilled capture. Reuses W1's kind validators (validateCard)
      * and the exact storage discipline of POST /vault/items (DPAPI blob + vault_items row,
      * or an owner_addresses row for the address kind, D-V12) with the capture noted in the
@@ -2550,9 +2589,10 @@ export class HostServer {
     const saveCapturedEntry = (
       kind: string,
       spec: any,
-      values: Record<string, unknown>,
+      rawValues: Record<string, unknown>,
       actor: AuditEntry['actor'],
     ): { ok: true; itemId?: string } | { ok: false; error: string } => {
+      const values = canonicalizeCaptureValues(kind, rawValues);
       const requested = Array.isArray(spec.fields) ? spec.fields.map(String) : [];
       const knownKeys: Record<string, string[]> = {
         login: ['username', 'password', 'site', 'label'],
@@ -2577,7 +2617,12 @@ export class HostServer {
       }
       for (const name of requested) {
         if (OPTIONAL_VALUE_KEYS.has(name)) continue;
-        if (!(name in values)) return { ok: false, error: `missing field: ${name}` };
+        // A requested name counts as present when it (or an alias folded into its
+        // canonical key) arrived — canonicalization consumes alias keys, so consult the
+        // raw body too (R-V-4: requested `email` fulfilled as `email` must not 400).
+        if (!(name in values) && !(name in rawValues)) {
+          return { ok: false, error: `missing field: ${name}` };
+        }
       }
       const taskId: string | undefined = typeof spec.taskId === 'string' ? spec.taskId : undefined;
       const captureNote = ` saved from vault request for task ${taskId ?? 'unknown'}`;
@@ -2610,7 +2655,12 @@ export class HostServer {
       if (kind === 'login') {
         const username = String(values.username ?? '').trim();
         const password = String(values.password ?? '');
-        if (!site || !username || !password) return { ok: false, error: 'site, username and password required' };
+        // R-V-4: after alias folding the error names the canonical fields still missing
+        // (the spec carries the request's site — body.site ?? spec.site above — so a
+        // site-less request is a genuine gap worth its own message).
+        if (!site) return { ok: false, error: 'login needs a site' };
+        const missingLogin = [!username ? 'username' : '', !password ? 'password' : ''].filter(Boolean);
+        if (missingLogin.length) return { ok: false, error: `login needs ${missingLogin.join(' and ')}` };
         const ref = `login/${randomUUID()}`;
         this.vault.put(ref, JSON.stringify({ username, password }));
         const item = this.store.addVaultItem({

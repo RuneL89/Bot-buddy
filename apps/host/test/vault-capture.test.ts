@@ -903,3 +903,184 @@ describe('background capture window survives task finalization (ruling 2, D-V3)'
     store.close();
   });
 });
+
+describe('alias canonicalization (R-V-4, owner UAT)', () => {
+  it('fulfills a login asked as email/password with no body site: spec site wins, autofill finds it', async () => {
+    const h = harness();
+    const { runId } = seedRun(h.store);
+    const created = await request(h.server, {
+      kind: 'login',
+      site: 'amazon.com',
+      title: 'Log in to Amazon',
+      fields: ['email', 'password'],
+      runId,
+    });
+    const done = await h.server.app.inject({
+      method: 'POST',
+      url: `/vault/requests/${created.requestId}/fulfill`,
+      headers: DESKTOP,
+      payload: { values: { email: 'owner@example.com', password: 'test-password-1234' } },
+    });
+    expect(done.statusCode, done.payload).toBe(200);
+    const item = h.store.getVaultItem(done.json().itemId);
+    expect(item.kind).toBe('login');
+    expect(item.site).toBe('amazon.com'); // injected from the request spec (body.site absent)
+    expect(item.username_hint).toBe('owner@example.com'); // canonical username = the email value
+    expect(JSON.parse(h.vault.map.get(item.credential_ref)!)).toEqual({
+      username: 'owner@example.com',
+      password: 'test-password-1234',
+    });
+    // The canonical blob is live for autofill: dot-boundary domain match finds it.
+    const autofill = await h.server.app.inject({
+      method: 'GET',
+      url: '/internal/vault/login?domain=www.amazon.com',
+      headers: DESKTOP,
+    });
+    expect(autofill.statusCode).toBe(200);
+    expect(autofill.json().site).toBe('amazon.com');
+    expect(autofill.json().username).toBe('owner@example.com');
+    // Redaction pins unchanged: the submitted password lands nowhere it must not.
+    expect(JSON.stringify(h.store.listAudit(500))).not.toContain('test-password-1234');
+
+    await h.server.app.close();
+    h.store.close();
+  });
+
+  it('canonicalizes card aliases (card_number/cvc/exp_month/exp_year/name_on_card)', async () => {
+    const h = harness();
+    const { runId } = seedRun(h.store);
+    const created = await request(h.server, {
+      kind: 'card',
+      title: 'Card for checkout',
+      fields: ['card_number', 'cvc', 'exp_month', 'exp_year', 'name_on_card'],
+      runId,
+    });
+    const done = await h.server.app.inject({
+      method: 'POST',
+      url: `/vault/requests/${created.requestId}/fulfill`,
+      headers: DESKTOP,
+      payload: {
+        values: { card_number: '4111111111111111', cvc: '999', exp_month: 12, exp_year: 2028, name_on_card: 'Test Owner' },
+      },
+    });
+    expect(done.statusCode, done.payload).toBe(200);
+    const item = h.store.getVaultItem(done.json().itemId);
+    expect(item.card_last4).toBe('1111');
+    expect(item.holder_name).toBe('Test Owner');
+    expect(item.exp_month).toBe(12);
+    expect(JSON.parse(h.vault.map.get(item.credential_ref)!).cvv).toBe('999');
+
+    await h.server.app.close();
+    h.store.close();
+  });
+
+  it('canonicalizes the address zip alias and keeps personal passthrough verbatim', async () => {
+    const h = harness();
+    const { runId } = seedRun(h.store);
+    const addressReq = await request(h.server, {
+      kind: 'address',
+      title: 'Delivery address',
+      fields: ['street', 'city', 'zip', 'country'],
+      runId,
+    });
+    const address = await h.server.app.inject({
+      method: 'POST',
+      url: `/vault/requests/${addressReq.requestId}/fulfill`,
+      headers: DESKTOP,
+      payload: { values: { street: 'Test Street', city: 'Helsinki', zip: '00100', country: 'Finland' } },
+    });
+    expect(address.statusCode, address.payload).toBe(200);
+    expect(h.store.getOwnerAddress(address.json().itemId).postal_code).toBe('00100');
+
+    // personal has no aliases: an `email` field stays a personal field, stored verbatim.
+    const personalReq = await request(h.server, {
+      kind: 'personal',
+      title: 'Contact details',
+      fields: ['email'],
+      runId,
+    });
+    const personal = await h.server.app.inject({
+      method: 'POST',
+      url: `/vault/requests/${personalReq.requestId}/fulfill`,
+      headers: DESKTOP,
+      payload: { values: { label: 'Contact details', email: 'owner@example.com' } },
+    });
+    expect(personal.statusCode, personal.payload).toBe(200);
+    expect(JSON.parse(h.store.getVaultItem(personal.json().itemId).fields_json)).toEqual({ email: 'owner@example.com' });
+
+    await h.server.app.close();
+    h.store.close();
+  });
+
+  it('errors name the canonical fields missing after alias folding', async () => {
+    const h = harness();
+    const { runId } = seedRun(h.store);
+
+    // The request never asked for a required canonical field → the dispatch names it.
+    const noPasswordReq = await request(h.server, {
+      kind: 'login',
+      site: 'amazon.com',
+      title: 'Log in',
+      fields: ['email'],
+      runId,
+    });
+    const noPassword = await h.server.app.inject({
+      method: 'POST',
+      url: `/vault/requests/${noPasswordReq.requestId}/fulfill`,
+      headers: DESKTOP,
+      payload: { values: { email: 'owner@example.com' } },
+    });
+    expect(noPassword.statusCode).toBe(400);
+    expect(noPassword.json().error).toBe('login needs password');
+
+    // A requested field absent from the body still names the canonical field.
+    const missingReq = await request(h.server, {
+      kind: 'login',
+      site: 'amazon.com',
+      title: 'Log in again',
+      fields: ['email', 'password'],
+      runId,
+    });
+    const missing = await h.server.app.inject({
+      method: 'POST',
+      url: `/vault/requests/${missingReq.requestId}/fulfill`,
+      headers: DESKTOP,
+      payload: { values: { email: 'owner@example.com' } },
+    });
+    expect(missing.statusCode).toBe(400);
+    expect(missing.json().error).toBe('missing field: password');
+
+    // Both canonical fields missing at once.
+    const bothReq = await request(h.server, { kind: 'login', site: 'amazon.com', title: 'Log in thrice', fields: [], runId });
+    const both = await h.server.app.inject({
+      method: 'POST',
+      url: `/vault/requests/${bothReq.requestId}/fulfill`,
+      headers: DESKTOP,
+      payload: { values: {} },
+    });
+    expect(both.statusCode).toBe(400);
+    expect(both.json().error).toBe('login needs username and password');
+
+    // Neither spec.site nor body.site → the site gets its own message.
+    const sitelessRun = seedRun(h.store);
+    const sitelessReq = await h.server.app.inject({
+      method: 'POST',
+      url: '/internal/vault/request',
+      headers: DESKTOP,
+      payload: { kind: 'login', title: 'Log in somewhere', fields: ['email', 'password'], runId: sitelessRun.runId },
+    });
+    expect(sitelessReq.statusCode).toBe(200);
+    const siteless = await h.server.app.inject({
+      method: 'POST',
+      url: `/vault/requests/${sitelessReq.json().requestId}/fulfill`,
+      headers: DESKTOP,
+      payload: { values: { email: 'owner@example.com', password: 'test-password-1234' } },
+    });
+    expect(siteless.statusCode).toBe(400);
+    expect(siteless.json().error).toBe('login needs a site');
+    expect(h.store.listVaultItems()).toHaveLength(0); // all four rejections left nothing
+
+    await h.server.app.close();
+    h.store.close();
+  });
+});
