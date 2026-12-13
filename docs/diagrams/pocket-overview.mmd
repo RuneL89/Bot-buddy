@@ -1,0 +1,30 @@
+%% Render: ~/.zcode/tools/mermaid-render/render.sh -i pocket-overview.mmd -o ../images/pocket-overview.png -b white -s 2 -w 1600
+flowchart TD
+    ask["You ask from the phone"]
+    pc["Buddy gets to work on your PC"]
+    web["Browser"]
+    mail["Gmail and Calendar"]
+    files["Files and Office docs"]
+    desk["Desktop control"]
+    gate{"Sensitive step?"}
+    card["Approval card on your phone"]
+    decide{"You decide"}
+    act["The step runs"]
+    stop["Nothing happens"]
+    answer["The answer lands back on your phone"]
+    ask --> pc
+    pc --> web
+    pc --> mail
+    pc --> files
+    pc --> desk
+    web --> gate
+    mail --> gate
+    files --> gate
+    desk --> gate
+    gate -- "ordinary step" --> act
+    gate -- "sensitive step" --> card
+    card --> decide
+    decide -- "approve" --> act
+    decide -- "deny" --> stop
+    stop --> answer
+    act --> answer

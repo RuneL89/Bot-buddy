@@ -1,0 +1,12 @@
+%% Render: ~/.zcode/tools/mermaid-render/render.sh -i vault-fill-flow.mmd -o ../images/vault-fill-flow.png -b white -s 2 -w 1600
+flowchart TD
+    need["A task needs a login"]
+    check{"Saved for this site?"}
+    need --> check
+    check -- "yes" --> signin["Buddy signs in and carries on"]
+    check -- "no" --> card["Capture card on your phone or desktop"]
+    card --> decide{"You decide"}
+    decide -- "Save and continue" --> store["Stored encrypted, audited"]
+    store --> resume["Buddy resumes, signs in, finishes the task"]
+    decide -- "Not now" --> without["The task carries on without it"]
+    card -- "left unanswered" --> wait["Chat and phone asks wait as long as it takes; background asks expire after 30 minutes"]

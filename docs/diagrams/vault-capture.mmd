@@ -1,0 +1,17 @@
+%% Render: ~/.zcode/tools/mermaid-render/render.sh -i vault-capture.mmd -o ../images/vault-capture.png -b white -s 2 -w 1600
+sequenceDiagram
+    actor You as You (your phone)
+    participant Buddy as Buddy on your PC
+    participant Site as The shopping site
+    participant Vault as The vault on your PC
+
+    You->>Buddy: Order my usual coffee from the shop
+    Buddy->>Site: Open the shop, find the product, reach checkout
+    Site-->>Buddy: A login page
+    Buddy->>You: Capture card: I need the login for this shop
+    You->>Buddy: Email and password, tap Save
+    Buddy->>Vault: Store it encrypted on your PC
+    Vault-->>Buddy: Saved
+    Buddy->>Site: Fill the login, sign in, order
+    Site-->>Buddy: Done
+    Buddy-->>You: Here is what happened
