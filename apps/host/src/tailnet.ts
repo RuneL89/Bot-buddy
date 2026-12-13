@@ -106,6 +106,33 @@ const ALLOWED: Array<{ m: string; re: RegExp }> = [
   { m: 'POST', re: /^\/files\/read$/ },
   { m: 'PUT', re: /^\/bots\/[\w-]+\/model$/ },
   { m: 'PATCH', re: /^\/routines\/[\w-]+$/ },
+  // Vault manager (owner-review list 2026-12-07, docs/VAULT_PLAN.md §5): the phone's
+  // Hub ▸ Vault. List responses are masked server-side — no secret field can appear in
+  // them; reveal returns decrypted values only for an explicit user action behind the
+  // phone's hold-to-confirm and is audited per call with device attribution; deletes are
+  // owner-intentional with a confirm dialog in front of them on the phone. Legacy
+  // /vault/cards and /vault/logins stay desktop-only; /internal/* stays hard-404 below.
+  { m: 'GET',    re: /^\/vault\/items$/ },
+  { m: 'POST',   re: /^\/vault\/items$/ },
+  { m: 'PUT',    re: /^\/vault\/items\/[\w-]+$/ },
+  { m: 'POST',   re: /^\/vault\/items\/[\w-]+\/reveal$/ },
+  { m: 'DELETE', re: /^\/vault\/[\w-]+$/ },
+  // Vault capture (same review): pending requests are metadata-only by construction;
+  // fulfill/deny are the owner answering the agent mid-task (auto-save is the owner's
+  // standing request, docs/VAULT_PLAN.md D-V1).
+  { m: 'GET',    re: /^\/vault\/requests$/ },
+  { m: 'POST',   re: /^\/vault\/requests\/[\w-]+\/fulfill$/ },
+  { m: 'POST',   re: /^\/vault\/requests\/[\w-]+\/deny$/ },
+  // Addresses (owner-review list 2026-12-07, docs/VAULT_PLAN.md §5): FULL PHONE PARITY for
+  // the Addresses tab of Hub ▸ Vault (orchestrator ruling 2026-12-07 — parity wins over
+  // the previous list+add-only option). PUT/DELETE are owner-intentional writes behind
+  // confirm dialogs on the phone; every address mutation appends an audit entry
+  // (address_add/address_update/address_delete, server.ts:1829/1856/1865). Only
+  // POST /addresses was admitted before (HW-4, places-widget "Save address"); these three
+  // extend it to read/edit/delete.
+  { m: 'GET',    re: /^\/addresses$/ },
+  { m: 'PUT',    re: /^\/addresses\/[\w-]+$/ },
+  { m: 'DELETE', re: /^\/addresses\/[\w-]+$/ },
 ];
 
 /** Remote GUI + app updates join in later phases; kept explicit here. */

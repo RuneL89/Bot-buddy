@@ -55,7 +55,7 @@ class DestinationsTest {
         for (tab in listOf(
             Destinations.APPROVALS, Destinations.ACTIVITY, Destinations.LAPTOP,
             Destinations.SETTINGS, Destinations.ROUTINES, Destinations.CODING,
-            Destinations.REMOTE, Destinations.ABOUT,
+            Destinations.REMOTE, Destinations.ABOUT, Destinations.VAULT,
         )) {
             assertEquals("tab $tab", Destinations.HUB, Destinations.backTarget(tab))
         }
@@ -75,7 +75,7 @@ class DestinationsTest {
         for (tab in listOf(
             Destinations.APPROVALS, Destinations.ACTIVITY, Destinations.LAPTOP,
             Destinations.SETTINGS, Destinations.ROUTINES, Destinations.CODING,
-            Destinations.REMOTE, Destinations.ABOUT,
+            Destinations.REMOTE, Destinations.ABOUT, Destinations.VAULT,
         )) {
             assertTrue("tab $tab", tab >= 10)
         }

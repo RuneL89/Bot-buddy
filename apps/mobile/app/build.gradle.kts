@@ -22,8 +22,8 @@ android {
         targetSdk = 35
         // Fix-round builds (sprint 13 V-3): code 18+ per the status file's version note;
         // the released 1.0.0 stays code 17.
-        versionCode = 18
-        versionName = "1.0.1"
+        versionCode = 19
+        versionName = "1.1.0"
     }
 
     signingConfigs {

@@ -39,7 +39,7 @@ if (existsSync(configPath)) {
   config.mcp ??= {};
   config.mcp.servers ??= {};
   const env = { BOTBUDDY_HOST_FILE: hostFile };
-  for (const name of ['tasks', 'memory', 'desktop', 'browser', 'gmail', 'calendar']) {
+  for (const name of ['tasks', 'memory', 'desktop', 'browser', 'gmail', 'calendar', 'vault']) {
     config.mcp.servers[`botbuddy-${name}`] = {
       command: nodeExe,
       args: [path.join(root, 'servers', name, 'index.js')],

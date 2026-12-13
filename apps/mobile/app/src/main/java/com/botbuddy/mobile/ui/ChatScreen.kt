@@ -113,6 +113,9 @@ import com.botbuddy.mobile.data.SendState
 import com.botbuddy.mobile.data.SessionUi
 import com.botbuddy.mobile.data.ToolCallUi
 import com.botbuddy.mobile.data.TranscriptItem
+import com.botbuddy.mobile.data.VaultRequestsStore
+import com.botbuddy.mobile.data.isHighStakes
+import com.botbuddy.mobile.data.needsYouCount
 import com.botbuddy.mobile.data.attachmentLimitReason
 import com.botbuddy.mobile.data.buildTranscript
 import com.botbuddy.mobile.data.chipLineLabel
@@ -222,6 +225,9 @@ fun ChatScreen(
     store: ConnectionStore,
     conn: ConnState,
     approvals: ApprovalsStore,
+    // V-14: pending vault captures — the pill count merges them and this session's
+    // requests surface as the compact capture card above the composer.
+    vaultRequests: VaultRequestsStore,
     onToast: (String) -> Unit,
     onOpenApprovals: () -> Unit,
 ) {
@@ -311,9 +317,20 @@ fun ChatScreen(
     val sessionCards = remember(pendingCards, sessionRunId) {
         pendingCards.filter { it.runId.isBlank() || it.runId == sessionRunId }
     }
+    // V-14 (docs/VAULT_PLAN.md §8): the same session-scoping for pending vault captures —
+    // a request whose run belongs to the open conversation pins the compact capture card
+    // above the composer; the rest stay reachable via the pill and the Vault screen's
+    // requests list.
+    val vaultPending by vaultRequests.pending.collectAsState()
+    val sessionRequests = remember(vaultPending, sessionRunId) {
+        vaultPending.filter { it.runId.isBlank() || it.runId == sessionRunId }
+    }
     // The decision sheet behind the Needs-you pill lists EVERY pending card, not just
-    // this session's (plan §3.3: one place with all of them).
+    // this session's (plan §3.3: one place with all of them). The capture sheet (V-14)
+    // is the same pill's fallback surface: when only vault captures pend, the pill opens
+    // THAT instead of an empty decisions list.
     var decisionsOpen by remember { mutableStateOf(false) }
+    var captureOpen by remember { mutableStateOf(false) }
     var alwaysTarget by remember { mutableStateOf<ApprovalUi?>(null) }
     var pauseMenuOpen by remember { mutableStateOf(false) }
     var pauseConfirmOpen by remember { mutableStateOf(false) }
@@ -760,7 +777,17 @@ fun ChatScreen(
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 )
             }
-            NeedsYouPill(pendingCards, onOpen = { decisionsOpen = true })
+            // V-14: the pill's count merges approvals + pending vault captures; the tap
+            // opens the decision sheet, falling back to the capture sheet when only
+            // vault requests pend.
+            NeedsYouPill(
+                pendingCount = needsYouCount(pendingCards.size, vaultPending.size),
+                loud = pendingCards.any { isHighStakes(it.actionClass) },
+                onOpen = {
+                    if (pendingCards.isEmpty() && vaultPending.isNotEmpty()) captureOpen = true
+                    else decisionsOpen = true
+                },
+            )
             // F-30: unfinished runs in ANY chat — the pill's tap lands on Tasks.
             val (runningCount, onOpenTasks) = LocalRunningRuns.current
             RunningPill(runningCount, onOpenTasks)
@@ -923,6 +950,16 @@ fun ChatScreen(
                 onAllow = { decideFromChat(sessionCards.first().id, "allow") },
                 onDeny = { decideFromChat(sessionCards.first().id, "deny") },
                 onDetails = { decisionsOpen = true },
+            )
+        }
+
+        // V-14: the capture card for this session's pending vault requests — same pinned
+        // slot, tap opens the capture sheet (metadata only; the values are typed there).
+        if (sessionRequests.isNotEmpty()) {
+            CompactVaultRequestCard(
+                request = sessionRequests.first(),
+                nowMs = approvalNowMs,
+                onOpen = { captureOpen = true },
             )
         }
 
@@ -1260,6 +1297,21 @@ fun ChatScreen(
                 },
                 onDismiss = { decisionsOpen = false },
             )
+        }
+
+        // V-14: the capture sheet — the compact card's tap target and the session-bar
+        // pill's fallback when only vault requests pend. Session requests first, then
+        // any pending one (the rest stay listed on the Vault screen).
+        if (captureOpen) {
+            (sessionRequests.firstOrNull() ?: vaultPending.firstOrNull())?.let { target ->
+                VaultCaptureSheet(
+                    request = target,
+                    api = api,
+                    vaultRequests = vaultRequests,
+                    onDismiss = { captureOpen = false },
+                    onToast = onToast,
+                )
+            }
         }
 
         // "Always allow" stays a deliberate 600 ms hold no matter which surface opened it.

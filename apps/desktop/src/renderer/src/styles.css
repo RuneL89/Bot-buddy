@@ -54,6 +54,14 @@ button {
   cursor: pointer;
 }
 
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid rgba(79, 209, 197, 0.55);
+  outline-offset: 1px;
+}
+
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;
@@ -182,6 +190,9 @@ button {
   color: var(--cyan);
   font-size: 11px;
   padding: 0;
+}
+.link-btn.danger {
+  color: #ff9aa3;
 }
 
 .bot-card {
@@ -1479,3 +1490,236 @@ button {
 .w-step.active { color: var(--cyan-2); }
 .w-step.active .w-step-dot { border-color: var(--cyan); box-shadow: 0 0 6px rgba(79, 209, 197, 0.6); }
 .w-order-note { margin-top: 8px; font-size: 11.5px; color: var(--warn); }
+
+/* ---------- vault manager (Settings ▸ Vault manager) ---------- */
+.vault {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.vault-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.vault-tab {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 5px 13px;
+  font-size: 12px;
+  font-weight: 600;
+  transition: 140ms ease;
+}
+.vault-tab:hover {
+  color: var(--text);
+  border-color: #37415a;
+}
+.vault-tab.active {
+  color: var(--text);
+  background: linear-gradient(90deg, rgba(255, 122, 89, 0.16), rgba(79, 209, 197, 0.1));
+  border-color: rgba(255, 122, 89, 0.3);
+}
+.vault .vault-search {
+  flex: 0 1 300px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 7px 10px;
+  outline: none;
+}
+.vault-form {
+  border: 1px solid var(--border-soft);
+  background: rgba(255, 255, 255, 0.015);
+  border-radius: 12px;
+  padding: 10px 12px 12px;
+}
+.vault-form .row {
+  margin: 4px 0;
+}
+.vault-form textarea {
+  margin-bottom: 4px;
+}
+.vault-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.vault-item {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-soft);
+}
+.vault-item .memory-item {
+  border-top: none;
+  flex-wrap: wrap;
+  padding: 7px 0;
+}
+.vault-item .memory-item > span {
+  overflow-wrap: anywhere;
+}
+.vault-actions {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 10px;
+  flex: none;
+}
+.vault-reveal {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 10px;
+  margin: 0 0 8px;
+  border: 1px solid rgba(79, 209, 197, 0.3);
+  border-radius: 10px;
+  background: rgba(79, 209, 197, 0.06);
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 12px;
+}
+.vault-reveal-value {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  color: var(--cyan-2);
+}
+.vault-reveal .muted {
+  font-family: inherit;
+  font-size: 10.5px;
+  margin-left: auto;
+  flex: none;
+}
+
+/* ---------- vault capture card (chat dock, V-07) ---------- */
+.vault-request .row {
+  margin: 5px 0;
+}
+.vault-req-text {
+  margin: 5px 0;
+}
+.vault-exp {
+  color: #f4c884;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.vault-exp.expired {
+  color: #ff9aa3;
+}
+
+/* ---------- skills & plugins review (Settings ▸ Skills & plugins) ---------- */
+.skills-plugins {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.skills-plugins .row {
+  margin: 6px 0;
+}
+.tools-matrix {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.tools-matrix table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.tools-matrix th,
+.tools-matrix td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-soft);
+  white-space: nowrap;
+}
+.tools-matrix tr:last-child td {
+  border-bottom: none;
+}
+.tools-matrix th {
+  color: var(--muted);
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+.tools-desc {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: normal;
+  min-width: 200px;
+}
+.tools-row-locked td {
+  background: rgba(255, 95, 109, 0.04);
+}
+.tools-row-locked .badge {
+  margin-left: 6px;
+}
+.tool-toggle {
+  min-width: 52px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-3);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 12px;
+}
+.tool-toggle.on {
+  color: var(--cyan-2);
+  border-color: rgba(79, 209, 197, 0.35);
+  background: rgba(79, 209, 197, 0.08);
+}
+.tool-toggle.off {
+  color: #ff9aa3;
+  border-color: rgba(255, 95, 109, 0.3);
+  background: rgba(255, 95, 109, 0.08);
+}
+.tools-lock {
+  color: #f4c884;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px dashed rgba(240, 179, 91, 0.45);
+  border-radius: 999px;
+  padding: 3px 10px;
+  white-space: nowrap;
+}
+
+/* ---------- confirm dialog (shared) ---------- */
+.confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(5, 6, 10, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  backdrop-filter: blur(6px);
+}
+.confirm-card {
+  width: 420px;
+  max-width: 92vw;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.5);
+}
+.confirm-title {
+  font-weight: 650;
+  font-size: 14px;
+}
+.confirm-body {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}

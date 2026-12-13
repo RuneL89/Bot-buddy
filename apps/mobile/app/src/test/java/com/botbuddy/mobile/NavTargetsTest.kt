@@ -72,6 +72,16 @@ class NavTargetsTest {
     }
 
     @Test
+    fun `botbuddy vault deep links parse to the manager or one item`() {
+        // V-09 (docs/VAULT_PLAN.md §8): the bare link opens the Vault; vault/<id> targets
+        // an item (Round B's capture card reuses it).
+        assertEquals("vault", NavTargets.parseDeepLink("botbuddy://vault"))
+        assertEquals("vault:vlt_9", NavTargets.parseDeepLink("botbuddy://vault/vlt_9"))
+        assertNull(NavTargets.parseDeepLink("botbuddy://vault/"))
+        assertNull(NavTargets.parseDeepLink("botbuddy://vaults"))
+    }
+
+    @Test
     fun `bare tabs still parse as themselves`() {
         assertEquals("approvals", parse(tab = "approvals"))
         assertEquals("activity", parse(tab = "activity"))

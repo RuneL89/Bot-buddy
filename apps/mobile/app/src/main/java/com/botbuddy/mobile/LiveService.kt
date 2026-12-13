@@ -14,9 +14,11 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.botbuddy.mobile.data.AppGraph
 import com.botbuddy.mobile.data.Mood
+import com.botbuddy.mobile.data.VAULT_BACKGROUND_ORIGINS
 import com.botbuddy.mobile.data.classInWords
 import com.botbuddy.mobile.data.humaniseToolName
 import com.botbuddy.mobile.data.isFinished
+import com.botbuddy.mobile.data.optText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -156,6 +158,45 @@ class LiveService : Service() {
                             taskId = taskId,
                         )
                     }
+                }
+            }
+            "vault.requested" -> {
+                // V-14 (docs/VAULT_PLAN.md §8): a run needs vault information — the tap-
+                // through fires for BACKGROUND-origin requests (D-V3: they expire in 30
+                // minutes, so an away owner must hear about them), mirroring the approval
+                // path incl. the HW-8 desktop-foreground de-dup. Chat/phone-origin waits
+                // never expire and belong to a session the owner is in — the desktop/chat
+                // surfaces cover those. Metadata only: title/site/field NAMES, no values
+                // exist in the payload. The tap opens THAT request's capture sheet
+                // (vault:<id> → the Vault screen's focused sheet).
+                val requestId = payload.optString("requestId")
+                // optText, not optString: the SSE payload carries expiresAt:null for
+                // chat/phone-origin waits, and org.json's optString returns the literal
+                // "null" for JSON null — which made every capture look expiring and
+                // notified for origins the background gate is designed to exclude
+                // (found live in the Phase-5 emulator E2E).
+                val origin = payload.optText("origin")
+                val expiresAt = payload.optText("expiresAt")
+                val background = expiresAt.isNotEmpty() || origin in VAULT_BACKGROUND_ORIGINS
+                if (requestId.isNotEmpty() && background && rememberApproval("vault-$requestId")) {
+                    if (desktopForeground) return
+                    val title = payload.optString("title").ifBlank { "information for a task" }
+                    val site = payload.optString("site")
+                    val fieldNames = payload.optJSONArray("fields")?.let { array ->
+                        (0 until array.length()).mapNotNull { array.optString(it).ifBlank { null } }
+                    }.orEmpty()
+                    notify(
+                        manager,
+                        CHANNEL_NEEDS_YOU,
+                        "Bot Buddy needs information — $title",
+                        if (site.isNotEmpty()) "It will use it on $site — tap to fill it in"
+                        else if (fieldNames.isNotEmpty()) "It needs ${fieldNames.joinToString(", ")} — tap to fill it in"
+                        else "Tap to fill it in",
+                        NavTargets.TAB_VAULT,
+                        ("vault-$requestId").hashCode(),
+                        highImportance = true,
+                        vaultRequestId = requestId,
+                    )
                 }
             }
             "run.finished" -> {
@@ -304,6 +345,7 @@ class LiveService : Service() {
         routineId: String? = null,
         taskId: String? = null,
         approvalId: String? = null,
+        vaultRequestId: String? = null,
         mood: Mood = Mood.IDLE,
     ) {
         val intent = Intent(this, MainActivity::class.java).apply {
@@ -313,6 +355,7 @@ class LiveService : Service() {
             routineId?.takeIf { it.isNotEmpty() && it != "null" }?.let { putExtra(NavTargets.EXTRA_ROUTINE, it) }
             taskId?.takeIf { it.isNotEmpty() && it != "null" }?.let { putExtra(NavTargets.EXTRA_TASK, it) }
             approvalId?.takeIf { it.isNotEmpty() && it != "null" }?.let { putExtra(NavTargets.EXTRA_APPROVAL, it) }
+            vaultRequestId?.takeIf { it.isNotEmpty() && it != "null" }?.let { putExtra(NavTargets.EXTRA_VAULT_REQUEST, it) }
         }
         val pending = PendingIntent.getActivity(
             this,

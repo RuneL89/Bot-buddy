@@ -256,6 +256,19 @@ export function classifyToolCall(
   if (serverLower.includes('memory') || serverLower.includes('tasks')) {
     return { actionClass: 'A0', reason: 'bot primitive', server, tool };
   }
+  // docs/VAULT_PLAN.md §6.1: request_entry opens an owner-facing capture wait (no secret
+  // data involved) — A0 like the tasks server's wait tools. read_entry pulls decrypted
+  // secret material (notes/IDs only) into the transcript — a disclosure the owner must
+  // approve per call (D-V11). Any other vault tool fails closed at A3.
+  if (serverLower.includes('vault')) {
+    if (lowerTool === 'request_entry') {
+      return { actionClass: 'A0', reason: 'vault capture request (owner-facing wait)', server, tool };
+    }
+    if (lowerTool === 'read_entry') {
+      return { actionClass: 'A3', reason: 'vault secret read into the transcript (carded)', server, tool };
+    }
+    return { actionClass: 'A3', reason: 'vault tool (uncatalogued)', server, tool };
+  }
   if (
     ['pdfcraft', 'photocraft', 'wordcraft', 'deckcraft', 'gridcraft', 'botbuddy-office'].some((s) =>
       serverLower.includes(s),

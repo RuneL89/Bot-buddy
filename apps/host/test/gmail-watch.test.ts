@@ -15,7 +15,13 @@ beforeAll(async () => {
   mkdirSync(path.join(homeDir, 'logs'), { recursive: true });
   ({ GmailWatcher, fireEmailReplyWaits } = await import('../src/gmail-watch.js'));
   ({ Store } = await import('../src/store.js'));
-});
+  // Stabilization (W2 round 4, verifier advisory): the two dynamic imports here pull in
+  // googleapis + node:sqlite, which blows vitest's default 10s hookTimeout when all 25
+  // suite workers spawn at once (HookTimeout failed ~3/4 parallel runs; solo passes
+  // 11/11). An explicit 60s per-hook timeout keeps the release gate deterministic.
+  // isolate:false / single-worker was considered and rejected: this file EXPORTS
+  // process.env.BOTBUDDY_HOME and must not leak into other suites sharing a worker.
+}, 60_000);
 
 afterAll(() => {
   delete process.env.BOTBUDDY_HOME;

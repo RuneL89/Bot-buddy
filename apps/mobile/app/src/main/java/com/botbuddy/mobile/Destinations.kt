@@ -27,6 +27,10 @@ object Destinations {
     const val CODING = 15
     const val REMOTE = 16
     const val ABOUT = 17
+    // Vault manager (docs/VAULT_PLAN.md §8, V-09): logins, cards, addresses, personal,
+    // notes, IDs — masked until an explicit hold-to-confirm reveal. Round B adds the
+    // capture card the vault/<id> deep link will focus.
+    const val VAULT = 18
 
     /** Anything at 10+ renders above the Hub, not as one of the three bottom tabs. */
     fun isHubSubScreen(tab: Int): Boolean = tab >= 10
@@ -47,6 +51,7 @@ object Destinations {
         NavTargets.TAB_ACTIVITY -> ACTIVITY
         NavTargets.TAB_TASKS -> TASKS
         NavTargets.TAB_ROUTINES -> ROUTINES
+        NavTargets.TAB_VAULT -> VAULT
         else -> CHAT
     }
 }

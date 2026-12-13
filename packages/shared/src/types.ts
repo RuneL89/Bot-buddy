@@ -163,7 +163,8 @@ export interface WaitRecord {
 export interface AuditEntry {
   id: string;
   ts: string;
-  actor: 'owner' | 'bot' | 'routine' | 'system';
+  /** D-V14: paired-phone actors are attributed as `phone:<device-id>`. */
+  actor: 'owner' | 'bot' | 'routine' | 'system' | `phone:${string}`;
   botId?: string;
   taskId?: string;
   runId?: string;

@@ -66,7 +66,54 @@ The mock checkout is already verified. For the real path:
 2. Tell Bot Buddy: *"Log into <site> and check <something small, e.g. the account plan>"*.
 3. It opens its Chrome profile, autofills, and hands you the window if 2FA appears.
 
-## 5. Decisions checklist (reply in chat, any time)
+## 5. The Vault (added 2026-12-13)
+
+Bot Buddy keeps your secrets in a local vault (DPAPI on this PC) and now gives you a real
+manager for it on **both** the desktop app and the phone, plus a new trick: **it asks you in
+chat when something is missing** instead of failing.
+
+**Desktop: Settings ▸ Vault manager.** Six tabs — Logins · Cards · Addresses · Personal
+info · Secure notes · IDs & documents — with a search box per tab. Add, Edit, Delete (always
+behind a confirm dialog), and **Reveal** (behind a confirm dialog too; values re-mask when
+you press Hide or after 30 s). Every save/reveal/delete is recorded in the audit log.
+Two things to know:
+
+- Card edits always ask you to re-type the number and CVV — masked screens never hold your
+  full card number, so an edit is a re-entry, by design.
+- A **secure note shows its text in clear in a text field when you open the editor** — that
+  one field is deliberately plain (notes are longer text; the list shows only the label).
+
+**Phone: Hub ▸ Vault.** The same six tabs, the same rules. Reveal is a **press-and-hold**
+gesture (hold the ring until it ticks) and every reveal is recorded on the laptop as
+`phone:<your device>`. Deletes ask first. Addresses are fully editable on the phone too
+(edit/delete, not just add).
+
+**When Buddy asks you for information.** If a task hits something the vault doesn't have
+(a login that was never saved, an address, a card, a note), Buddy now shows a **capture
+card in the chat** — on the desktop above the message box, on the phone pinned above the
+composer and on Hub ▸ Vault — asking for exactly the fields it needs ("Log in to Amazon —
+needs username, password"). You fill it in and tap **Save & continue** (or **Not now**):
+saving stores it in your vault AND the task continues automatically with the values going
+straight into the site's form — **the values themselves are never shown to the agent** (the
+login/card flow into the page through fill-only tools). If you decline, the task continues
+without the information and won't ask again for it that task. Tasks that started from a
+routine (unattended) give you a 30-minute window on the card; everything you start in a
+chat or on the phone waits for as long as it takes.
+
+**Skills & plugins** (desktop only): Settings ▸ Skills & plugins lists the MCP servers,
+plugins and skills Bot Buddy can see, with per-bot enable toggles — what you switch off
+there never reaches that bot's tool set. Payment tools stay on for every bot (payments are
+always carded, so the toggle can't silence the one path that spends money — it can only
+stop the bot from using the saved-card flow at all).
+
+**What the agent can and cannot see:** it can read the *names* of your vault entries
+(site, brand + last 4, labels — masks only), request information mid-task, and use
+`autofill` tools that put values into pages without ever printing them. It cannot read a
+password or a card number back — not from any tool, not in chat, not in the audit log. A
+secure note or ID can be read into the conversation, but only when you explicitly approve
+the card that asks for it.
+
+## 6. Decisions checklist (reply in chat, any time)
 
 | Decision | Options | Default if you say nothing |
 |---|---|---|
@@ -75,7 +122,7 @@ The mock checkout is already verified. For the real path:
 | Spend budgets | max runs/day + max minutes/day for the bot | 40 runs, 120 min |
 | Out-of-scope extras (virtual cards, 1Password, Slack/Teams, flights) | keep out / add any | stay out |
 
-## 6. Installer (after ZCode announces it)
+## 7. Installer (after ZCode announces it)
 
 ZCode builds `Bot Buddy-Setup.exe` (unsigned). Run it, opt into "Start with Windows" if you
 want, done. Until then `launch-bot-buddy.cmd` in the project folder starts everything.
@@ -88,7 +135,7 @@ from and Google API calls; the audit log is hash-chained and verifiable in Setti
 
 ---
 
-## 7. Mobile app — your phone as the on-the-go remote (one-time setup, ~10 min)
+## 8. Mobile app — your phone as the on-the-go remote (one-time setup, ~10 min)
 
 The phone app is a thin remote: everything executes on the laptop, nothing on the phone.
 It connects only through your Tailscale network — never the public internet.
@@ -113,7 +160,11 @@ Everything the desktop can, over the same approval policy: chat (streaming), dec
 approval cards (payments included), watch activity/screenshots, tasks (Take control +
 Resume), routines, start coding runs, attach photos/camera shots/documents to chats,
 preview and download files the bot produced, and Remote — see the laptop's screen and
-drive mouse/keyboard (works only while the Windows session is unlocked).
+drive mouse/keyboard (works only while the Windows session is unlocked). Since v1.1.0 it
+also has the full **Vault** (Hub ▸ Vault: the same six categories, hold-to-reveal, confirm
+deletes, full address editing) and answers **capture cards** — when Buddy needs a login or
+other information mid-task, the sheet appears on the phone too and saving it both stores
+the entry and continues the task (see §5).
 
 Cards that start from the phone never expire; background cards from the laptop keep the
 30-minute clock.

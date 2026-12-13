@@ -30,6 +30,7 @@ import com.botbuddy.mobile.data.ActivityStore
 import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.ApprovalUi
 import com.botbuddy.mobile.data.ApprovalsStore
+import com.botbuddy.mobile.data.needsYouCount
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -49,6 +50,9 @@ fun ApprovalsScreen(
     linkLive: Boolean = true,
     onOpenDecisions: () -> Unit = {},
     onBack: () -> Unit = {},
+    // V-14: pending vault captures join this top bar's Needs-you pill too (the card list
+    // below stays approvals-only — captures open from the Vault screen's requests list).
+    vaultPendingCount: Int = 0,
 ) {
     val pending by approvals.pending.collectAsState()
     val history by approvals.history.collectAsState()
@@ -108,7 +112,7 @@ fun ApprovalsScreen(
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         // Shared shell header (sprint 8): the pill's count is the pending list this screen
         // already shows — a tap opens the same decision sheet every other screen uses.
-        ShellTopBar(title = "Approvals", linkLive = linkLive, pendingCount = pending.size, onOpenDecisions = onOpenDecisions, onBack = onBack)
+        ShellTopBar(title = "Approvals", linkLive = linkLive, pendingCount = needsYouCount(pending.size, vaultPendingCount), onOpenDecisions = onOpenDecisions, onBack = onBack)
         // F-10: honest states — the error with Retry on a failed load, "loading" before
         // the first success, and only THEN the empty line.
         when {

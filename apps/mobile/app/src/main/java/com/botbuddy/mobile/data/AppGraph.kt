@@ -31,6 +31,10 @@ object AppGraph {
         private set
     lateinit var routines: RoutinesStore
         private set
+    lateinit var vault: VaultStore
+        private set
+    lateinit var vaultRequests: VaultRequestsStore
+        private set
     lateinit var live: LiveConnection
         private set
 
@@ -78,7 +82,11 @@ object AppGraph {
         runs = RunStore()
         tasks = TasksStore()
         routines = RoutinesStore()
-        live = LiveConnection(store, chat, approvals, activity, runs, tasks, routines)
+        // Vault manager (docs/VAULT_PLAN.md §8): masked rows per category, plus the V-14
+        // capture store — vault.requested/vault.resolved land in it through the connection.
+        vault = VaultStore()
+        vaultRequests = VaultRequestsStore()
+        live = LiveConnection(store, chat, approvals, activity, runs, tasks, routines, vaultRequests)
         // Remember the last open chat (an id, not content) so a restart reopens it, and
         // keep the run card pointed at the open chat — the card is keyed per session.
         chat.onSessionChanged = {
@@ -105,6 +113,7 @@ object AppGraph {
                 if (session.isNotEmpty()) reconcileRun(session)
                 refreshAutonomy()
                 refreshApprovals()
+                refreshVaultRequests()
             }
         }
     }
@@ -118,6 +127,19 @@ object AppGraph {
         ioScope.launch {
             runCatching {
                 approvals.load(api.request("/approvals"))
+            }
+        }
+    }
+
+    /**
+     * V-14: the same contract for pending vault captures — reconcile GET /vault/requests
+     * whenever the link comes up, so a request that arrived while the app was closed (or
+     * a process restart wiped the SSE-fed list) is right from the first connect.
+     */
+    fun refreshVaultRequests() {
+        ioScope.launch {
+            runCatching {
+                vaultRequests.load(api.request("/vault/requests"))
             }
         }
     }

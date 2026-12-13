@@ -490,6 +490,16 @@ All are additive; none changes the approval policy. Additions to the tailnet all
 
 The phone already receives every SSE event it needs; no new events are required.
 
+**Vault extension (2026-12-13):** the vault loop shipped its own host changes — they are
+numbered **HW-9…HW-19 and live in `docs/VAULT_PLAN.md` §12** (do not renumber this table):
+unified `/vault/items` routes + reveal, `/internal/vault/login` dot-boundary hardening,
+eleven new allowlist rules (vault manager + capture + full address parity), per-bot
+`/bots/:id/tools` + `--disallowed-tools` wiring, and the capture loop
+(`/internal/vault/request` → `vault_request` waits → `vault.requested` / `vault.resolved`
+SSE → fulfill/deny/expiry with D-V1 auto-save and D-V3 origin-conditional expiry). The
+phone's vault manager (V-09…V-13), capture UI (V-14) and the Needs-you pill merge shipped
+against them; the pill count is now `approvals + pending captures` on every surface.
+
 ---
 
 ## 8. Roadmap

@@ -60,6 +60,16 @@ describe('action classifier', () => {
     );
   });
 
+  it('classifies the vault capture tools per docs/VAULT_PLAN.md §6.1 (HW-18)', () => {
+    // request_entry opens an owner-facing wait with no secret data — auto-allow like the tasks wait tools.
+    expect(classifyToolCall('mcp__botbuddy-vault__request_entry', { kind: 'login', title: 'Log in to Amazon' }).actionClass).toBe('A0');
+    // read_entry pulls decrypted secret material into the transcript — carded by default (D-V11).
+    expect(classifyToolCall('mcp__botbuddy-vault__read_entry', { id: 'vlt_abc' }).actionClass).toBe('A3');
+    expect(classifyToolCall('mcp__botbuddy-vault__read_entry', { kind: 'note', label: 'Wifi box' }).actionClass).toBe('A3');
+    // Uncatalogued vault tools fail closed.
+    expect(classifyToolCall('mcp__botbuddy-vault__mystery', {}).actionClass).toBe('A3');
+  });
+
   it('fails closed for unknown tools', () => {
     expect(classifyToolCall('mcp__mystery__do_thing', {}).actionClass).toBe('A3');
   });

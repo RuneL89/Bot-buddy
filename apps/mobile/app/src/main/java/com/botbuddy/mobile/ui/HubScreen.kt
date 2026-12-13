@@ -51,6 +51,7 @@ import com.botbuddy.mobile.data.defaultModelLabel
 import com.botbuddy.mobile.data.formatUptime
 import com.botbuddy.mobile.data.isHighStakes
 import com.botbuddy.mobile.data.laptopStatusRows
+import com.botbuddy.mobile.data.needsYouCount
 import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.parseIsoMs
 import com.botbuddy.mobile.data.parseLaptopStatus
@@ -97,6 +98,9 @@ fun HubScreen(
     onOpenDecisions: () -> Unit,
     onOpen: (Int) -> Unit,
     api: ApiClient? = null,
+    // V-14: pending vault captures join the top bar's Needs-you pill (the Approvals ROW
+    // badge below stays approvals-only — it opens the approvals surface).
+    vaultPendingCount: Int = 0,
 ) {
     // F-30: the Remote row and the Routines row carry LIVE values — remote on/off from
     // /system, the next scheduled run recomputed from now — instead of fixed subtitles.
@@ -132,7 +136,7 @@ fun HubScreen(
     // Box the full-size scroll column drew OVER the top bar, so the title and the pill
     // were unreachable on the very screen that lists everything else.
     Column(modifier = Modifier.fillMaxSize()) {
-        ShellTopBar(title = "Hub", linkLive = linkLive, pendingCount = pending.size, onOpenDecisions = onOpenDecisions)
+        ShellTopBar(title = "Hub", linkLive = linkLive, pendingCount = needsYouCount(pending.size, vaultPendingCount), onOpenDecisions = onOpenDecisions)
         Column(
             modifier = Modifier
                 .weight(1f)
@@ -171,6 +175,12 @@ fun HubScreen(
                     null -> "See and control the laptop's screen"
                 },
                 onClick = { onOpen(Destinations.REMOTE) },
+            )
+            HubRow(
+                icon = R.drawable.ic_row_vault,
+                label = "Vault",
+                value = "Logins, cards, addresses, notes — masked until you reveal",
+                onClick = { onOpen(Destinations.VAULT) },
             )
             HubRow(
                 icon = R.drawable.ic_row_routines,
@@ -284,6 +294,8 @@ fun LaptopScreen(
     onOpenDecisions: () -> Unit,
     onUnpair: () -> Unit,
     onBack: () -> Unit = {},
+    // V-14: pending vault captures join the top bar's Needs-you pill here too.
+    vaultPendingCount: Int = 0,
 ) {
     // F-03: bar and content stacked in one Column — the bar is drawn first, above the
     // scroll, instead of under a full-size sibling.
@@ -291,7 +303,7 @@ fun LaptopScreen(
         ShellTopBar(
             title = "Laptop",
             linkLive = linkLive,
-            pendingCount = pending.size,
+            pendingCount = needsYouCount(pending.size, vaultPendingCount),
             onOpenDecisions = onOpenDecisions,
             onBack = onBack,
         )

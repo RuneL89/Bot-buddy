@@ -27,6 +27,7 @@ class LiveConnection(
     private val runs: RunStore,
     private val tasks: TasksStore,
     private val routines: RoutinesStore? = null,
+    private val vaultRequests: VaultRequestsStore? = null,
 ) {
 
     val client = OkHttpClient.Builder()
@@ -183,6 +184,11 @@ class LiveConnection(
                 "routine.started" -> routines?.onRoutineStarted(payload)
                 "routine.paused" -> routines?.onRoutinePaused(payload)
                 "routine.finished" -> routines?.onRoutineFinished(payload)
+                // V-14 (docs/VAULT_PLAN.md §8): the capture loop — a run asked for vault
+                // information; the requests store holds it until `vault.resolved` (any
+                // outcome: fulfilled, denied, expired) removes it.
+                "vault.requested" -> vaultRequests?.onRequested(payload)
+                "vault.resolved" -> vaultRequests?.onResolved(payload)
                 "gmail.newMessage",
                 "event.emitted",
                 -> Unit

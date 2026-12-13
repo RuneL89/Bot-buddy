@@ -31,12 +31,15 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             <!-- F-29: a botbuddy://approval/<id> link opens THAT card's decision sheet —
-                 the same target the approval notification carries. -->
+                 the same target the approval notification carries. V-14 adds the Vault
+                 links: bare botbuddy://vault opens the manager, botbuddy://vault/<id>
+                 opens THAT request's capture sheet (NavTargets parses both). -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="botbuddy" android:host="approval" />
+                <data android:scheme="botbuddy" android:host="vault" />
             </intent-filter>
             <!-- Long-press app icon: 1-tap entry points (product decision: app shortcuts only). -->
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />

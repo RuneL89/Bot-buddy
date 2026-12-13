@@ -1,5 +1,9 @@
+import { mkdtempSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { composePrompt } from '../src/workspace.js';
+import { composePrompt, ensureBotWorkspace } from '../src/workspace.js';
 
 describe('composePrompt', () => {
   it('injects the addresses block on new sessions', () => {
@@ -46,5 +50,21 @@ describe('composePrompt', () => {
       isNewSession: false,
     });
     expect(resumed).toBe('and to my work?');
+  });
+
+  it('carries the vault-capture doctrine on new sessions (HW-18, docs/VAULT_PLAN.md §6.4)', () => {
+    const prompt = composePrompt({ botName: 'Buddy', userText: 'buy this', isNewSession: true });
+    expect(prompt).toContain('call botbuddy-vault/request_entry with the exact kind, site and wanted field names');
+    expect(prompt).toContain('Never ask the owner for credentials or secrets in chat text');
+    expect(prompt).toContain('never print secret values');
+    expect(prompt).toContain('the values themselves are never shown to you');
+  });
+
+  it('writes the vault doctrine into the per-bot AGENTS.md', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'botbuddy-ws-'));
+    const ws = ensureBotWorkspace({ name: 'Buddy', slug: 'buddy', workspacePath: dir } as any);
+    const agents = readFileSync(path.join(ws, 'AGENTS.md'), 'utf8');
+    expect(agents).toContain('botbuddy-vault/request_entry');
+    expect(agents).toContain('Never ask the owner for credentials or secrets in chat text');
   });
 });

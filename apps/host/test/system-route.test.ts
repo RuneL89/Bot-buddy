@@ -118,8 +118,10 @@ describe('HW-4 device allowlist additions', () => {
     const addAddress = await tailnet.inject({ method: 'POST', url: '/addresses', headers, payload: {} });
     expect(addAddress.statusCode).toBe(400);
 
-    // The neighbours stay device-refused: other setting keys, every settings WRITE,
-    // tool-permission writes, and the address read/edit/delete surface.
+    // The neighbours stay device-refused: other setting keys, every settings WRITE, and
+    // tool-permission writes. (GET/PUT/DELETE /addresses were neighbours when HW-4 shipped
+    // but are device-ADMITTED since the vault loop's full-parity ruling —
+    // docs/VAULT_PLAN.md §5/D-V12; their admission is pinned in devices.test.ts.)
     const otherSetting = await tailnet.inject({ method: 'GET', url: '/settings/model.default', headers });
     expect(otherSetting.statusCode).toBe(403);
     const writeApprovalMode = await tailnet.inject({
@@ -130,12 +132,6 @@ describe('HW-4 device allowlist additions', () => {
       method: 'PUT', url: '/tool-permissions', headers, payload: {},
     });
     expect(writePerms.statusCode).toBe(403);
-    const listAddresses = await tailnet.inject({ method: 'GET', url: '/addresses', headers });
-    expect(listAddresses.statusCode).toBe(403);
-    const editAddress = await tailnet.inject({ method: 'PUT', url: '/addresses/x', headers, payload: {} });
-    expect(editAddress.statusCode).toBe(403);
-    const deleteAddress = await tailnet.inject({ method: 'DELETE', url: '/addresses/x', headers });
-    expect(deleteAddress.statusCode).toBe(403);
 
     await tailnet.close();
     await server.app.close();

@@ -236,6 +236,26 @@ export class Store {
       }
       this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?)').run(nowIso());
     }
+    const v5 = this.db.prepare('SELECT version FROM schema_migrations WHERE version = 5').get() as
+      | { version: number }
+      | undefined;
+    if (!v5) {
+      // v5: vault manager (docs/VAULT_PLAN.md §3) — a display label + kind-specific
+      // non-secret metadata (fields_json) for the unified six-category vault, and the
+      // per-bot disabled-tool list the runner passes to --disallowed-tools.
+      for (const stmt of [
+        'ALTER TABLE vault_items ADD COLUMN label TEXT',
+        'ALTER TABLE vault_items ADD COLUMN fields_json TEXT',
+        "ALTER TABLE bots ADD COLUMN disabled_tools_json TEXT NOT NULL DEFAULT '[]'",
+      ]) {
+        try {
+          this.db.exec(stmt);
+        } catch {
+          /* column already exists */
+        }
+      }
+      this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?)').run(nowIso());
+    }
   }
 
   private initFts(): boolean {
@@ -299,6 +319,22 @@ export class Store {
     const bot = this.getBot(id);
     if (!bot) return;
     this.db.prepare('UPDATE bots SET model = ? WHERE id = ?').run(patch.model ?? null, id);
+  }
+
+  /** Per-bot disabled tool names (bots.disabled_tools_json, migration v5); always a list. */
+  getBotDisabledTools(id: string): string[] {
+    const bot = this.getBot(id);
+    if (!bot) return [];
+    try {
+      const parsed = JSON.parse(bot.disabled_tools_json ?? '[]');
+      return Array.isArray(parsed) ? parsed.map((entry) => String(entry)) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  setBotDisabledTools(id: string, tools: string[]): void {
+    this.db.prepare('UPDATE bots SET disabled_tools_json = ? WHERE id = ?').run(JSON.stringify(tools), id);
   }
 
   // ---------- sessions / messages ----------
@@ -1317,12 +1353,14 @@ export class Store {
     expMonth?: number;
     expYear?: number;
     holderName?: string;
+    label?: string;
+    fieldsJson?: string;
     credentialRef: string;
   }): any {
     const id = newId('vlt');
     this.db
       .prepare(
-        'INSERT INTO vault_items (id, kind, site, username_hint, card_brand, card_last4, exp_month, exp_year, holder_name, credential_ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO vault_items (id, kind, site, username_hint, card_brand, card_last4, exp_month, exp_year, holder_name, label, fields_json, credential_ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
       .run(
         id,
@@ -1334,6 +1372,8 @@ export class Store {
         input.expMonth ?? null,
         input.expYear ?? null,
         input.holderName ?? null,
+        input.label ?? null,
+        input.fieldsJson ?? null,
         input.credentialRef,
         nowIso(),
       );
@@ -1347,6 +1387,32 @@ export class Store {
 
   getVaultItem(id: string): any {
     return this.db.prepare('SELECT * FROM vault_items WHERE id = ?').get(id);
+  }
+
+  /** Partial patch of the non-secret columns (label / fields_json / login hints); null if unknown. */
+  updateVaultItem(
+    id: string,
+    patch: { site?: string; usernameHint?: string; cardBrand?: string; cardLast4?: string; expMonth?: number; expYear?: number; holderName?: string; label?: string; fieldsJson?: string },
+  ): any {
+    const current = this.getVaultItem(id);
+    if (!current) return null;
+    this.db
+      .prepare(
+        'UPDATE vault_items SET site = ?, username_hint = ?, card_brand = ?, card_last4 = ?, exp_month = ?, exp_year = ?, holder_name = ?, label = ?, fields_json = ? WHERE id = ?',
+      )
+      .run(
+        patch.site ?? current.site,
+        patch.usernameHint ?? current.username_hint,
+        patch.cardBrand ?? current.card_brand,
+        patch.cardLast4 ?? current.card_last4,
+        patch.expMonth ?? current.exp_month,
+        patch.expYear ?? current.exp_year,
+        patch.holderName ?? current.holder_name,
+        patch.label ?? current.label,
+        patch.fieldsJson ?? current.fields_json,
+        id,
+      );
+    return this.getVaultItem(id);
   }
 
   deleteVaultItem(id: string): void {

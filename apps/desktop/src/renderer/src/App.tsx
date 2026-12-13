@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { MemoMarkdown } from './components/Markdown';
 import { classInWords, factsFor } from './components/approvalFacts';
+import { VaultManager } from './components/VaultManager';
+import { SkillsPlugins } from './components/SkillsPlugins';
+import { VaultRequestCard, type VaultRequest } from './components/VaultRequestCard';
 
 const isRichContent = (text: string) =>
   text.includes('```bb-widget') || /(^|\n)\s*\|[^|]*\|/.test(text);
@@ -232,6 +235,7 @@ export default function App() {
   const [streamingMap, setStreamingMap] = useState<Record<string, string>>({});
   const [running, setRunning] = useState(false);
   const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [vaultRequests, setVaultRequests] = useState<VaultRequest[]>([]);
   const [activity, setActivity] = useState<ActivityItem[]>([]);
   const [tab, setTab] = useState<Tab>('chat');
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -245,28 +249,7 @@ export default function App() {
   const [projectPath, setProjectPath] = useState('');
   const [codingPrompt, setCodingPrompt] = useState('');
   const [codingBusy, setCodingBusy] = useState(false);
-  const [vaultCards, setVaultCards] = useState<any[]>([]);
-  const [vaultLogins, setVaultLogins] = useState<any[]>([]);
-  const [cardNumber, setCardNumber] = useState('');
-  const [cardExpiry, setCardExpiry] = useState('');
-  const [cardCvv, setCardCvv] = useState('');
-  const [cardHolder, setCardHolder] = useState('');
-  const [loginSite, setLoginSite] = useState('');
-  const [loginUser, setLoginUser] = useState('');
-  const [loginPass, setLoginPass] = useState('');
-  const [addresses, setAddresses] = useState<any[]>([]);
-  const [addrLabel, setAddrLabel] = useState('');
-  const [addrStreet, setAddrStreet] = useState('');
-  const [addrNumber, setAddrNumber] = useState('');
-  const [addrPostal, setAddrPostal] = useState('');
-  const [addrCity, setAddrCity] = useState('');
-  const [addrCountry, setAddrCountry] = useState('');
-  const [editingAddress, setEditingAddress] = useState('');
   const [approvalMode, setApprovalMode] = useState('auto_review');
-  const [skills, setSkills] = useState<any[]>([]);
-  const [skillName, setSkillName] = useState('');
-  const [skillDesc, setSkillDesc] = useState('');
-  const [skillBody, setSkillBody] = useState('');
   const [toast, setToast] = useState('');
   const [memory, setMemory] = useState<any[]>([]);
   const [memoryDraft, setMemoryDraft] = useState('');
@@ -290,22 +273,13 @@ export default function App() {
   const [openTask, setOpenTask] = useState('');
   const [timeline, setTimeline] = useState<any>(null);
   const [onboardingStep, setOnboardingStep] = useState(-1);
-  const [mcpServers, setMcpServers] = useState<any[]>([]);
-  const [installedPlugins, setInstalledPlugins] = useState<any[]>([]);
-  const [marketplaces, setMarketplaces] = useState<any[]>([]);
-  const [selectedMarketplace, setSelectedMarketplace] = useState('');
-  const [availablePlugins, setAvailablePlugins] = useState<any[]>([]);
-  const [mcpName, setMcpName] = useState('');
-  const [mcpCommand, setMcpCommand] = useState('');
-  const [mcpArgs, setMcpArgs] = useState('');
-  const [marketplaceSource, setMarketplaceSource] = useState('');
-  const [zcodeBusy, setZcodeBusy] = useState(false);
 
   const sessionRef = useRef('');
   const initialized = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
   const messagesRef = useRef<Message[]>([]);
+  const vaultReconcileWarned = useRef(false);
 
   useEffect(() => {
     sessionRef.current = sessionId;
@@ -383,102 +357,6 @@ export default function App() {
     void loadDevices();
   };
 
-  const loadZcodeExtensions = async () => {
-    try {
-      const mcp = await api.request({ path: '/zcode/mcp' });
-      setMcpServers(mcp?.servers ?? []);
-      const plugins = await api.request({ path: '/zcode/plugins' });
-      setInstalledPlugins(plugins?.installed ?? []);
-      setMarketplaces(plugins?.marketplaces ?? []);
-    } catch {
-      /* host not ready */
-    }
-  };
-
-  const openMarketplace = async (id: string) => {
-    setSelectedMarketplace(id);
-    setAvailablePlugins([]);
-    if (!id) return;
-    try {
-      const result = await api.request({ path: `/zcode/plugins/available?marketplace=${encodeURIComponent(id)}` });
-      setAvailablePlugins(result?.plugins ?? []);
-    } catch (error) {
-      setToast(String(error).slice(0, 120));
-    }
-  };
-
-  const addMcpServerForm = async () => {
-    if (!mcpName.trim() || !mcpCommand.trim()) return;
-    setZcodeBusy(true);
-    try {
-      await api.request({
-        path: '/zcode/mcp',
-        method: 'POST',
-        body: {
-          name: mcpName.trim(),
-          command: mcpCommand.trim(),
-          args: mcpArgs.trim() ? mcpArgs.trim().split(/\s+/) : [],
-        },
-      });
-      setMcpName('');
-      setMcpCommand('');
-      setMcpArgs('');
-      await loadZcodeExtensions();
-      setToast(`MCP server "${mcpName.trim()}" added — new chats can use it`);
-    } catch (error) {
-      setToast(String(error).slice(0, 160));
-    } finally {
-      setZcodeBusy(false);
-    }
-  };
-
-  const removeMcpServerForm = async (name: string) => {
-    setZcodeBusy(true);
-    try {
-      await api.request({ path: `/zcode/mcp/${encodeURIComponent(name)}`, method: 'DELETE' });
-      await loadZcodeExtensions();
-      setToast(`MCP server "${name}" removed`);
-    } catch (error) {
-      setToast(String(error).slice(0, 160));
-    } finally {
-      setZcodeBusy(false);
-    }
-  };
-
-  const addMarketplaceForm = async () => {
-    if (!marketplaceSource.trim()) return;
-    setZcodeBusy(true);
-    try {
-      await api.request({ path: '/zcode/plugins/marketplace', method: 'POST', body: { source: marketplaceSource.trim() } });
-      setMarketplaceSource('');
-      await loadZcodeExtensions();
-      setToast('Marketplace added');
-    } catch (error) {
-      setToast(String(error).slice(0, 160));
-    } finally {
-      setZcodeBusy(false);
-    }
-  };
-
-  const installPluginForm = async (ref: string) => {
-    setZcodeBusy(true);
-    try {
-      await api.request({ path: '/zcode/plugins/install', method: 'POST', body: { ref } });
-      await loadZcodeExtensions();
-      await openMarketplace(selectedMarketplace);
-      setToast(`Installed ${ref} — new chats can use it`);
-    } catch (error) {
-      setToast(String(error).slice(0, 160));
-    } finally {
-      setZcodeBusy(false);
-    }
-  };
-
-  const togglePlugin = async (id: string, enabled: boolean) => {
-    await api.request({ path: '/zcode/plugins/toggle', method: 'POST', body: { id, enabled } });
-    await loadZcodeExtensions();
-  };
-
   const openTimeline = async (taskId: string) => {
     if (openTask === taskId) {
       setOpenTask('');
@@ -521,6 +399,21 @@ export default function App() {
     setBots(state.bots ?? []);
     const pending = await api.request({ path: '/approvals?status=pending' });
     setApprovals(pending ?? []);
+    // V-07 reconciliation: pending vault requests ride the same boot/reconnect refresh as
+    // approvals. A host without the capture loop (pre-W2) must not break the boot — but the
+    // failure is surfaced once (not per retry) so pending captures never vanish silently.
+    void api
+      .request({ path: '/vault/requests' })
+      .then((list) => {
+        setVaultRequests(Array.isArray(list) ? list : []);
+        vaultReconcileWarned.current = false;
+      })
+      .catch(() => {
+        if (!vaultReconcileWarned.current) {
+          vaultReconcileWarned.current = true;
+          setToast("Couldn't refresh pending requests");
+        }
+      });
     void loadModels(); // part of the retried bootstrap so a host restart can't leave the picker empty
     const bot = state.bots?.[0];
     if (!bot) return;
@@ -557,12 +450,22 @@ export default function App() {
       void refreshState();
     });
     const offError = api.onHostError((message) => setHostError(message));
-    const offNav = api.onNavigate((next) => setTab(next as Tab));
+    const offNav = api.onNavigate((next) => setTab(next === 'vault' ? 'chat' : (next as Tab)));
     const off = api.onEvent(({ event, data }) => {
       if (event === 'approval.created') {
         setApprovals((prev) => [data, ...prev.filter((item) => item.id !== data.id)]);
       } else if (event === 'approval.decided') {
         setApprovals((prev) => prev.filter((item) => item.id !== data.id));
+      } else if (event === 'vault.requested') {
+        // V-07: the agent hit a vault gap mid-task — the task is parked on a vault_request
+        // wait until the owner answers here. Titles/sites are agent data, rendered as data.
+        setVaultRequests((prev) => [
+          ...prev.filter((request) => request.requestId !== data.requestId),
+          data as VaultRequest,
+        ]);
+        pushActivity({ kind: 'status', title: 'Buddy needs vault information', detail: String(data.title ?? '') });
+      } else if (event === 'vault.resolved') {
+        setVaultRequests((prev) => prev.filter((request) => request.requestId !== data.requestId));
       } else if (event === 'run.started') {
         setRunning(true);
         setStreamingMap({});
@@ -709,14 +612,10 @@ export default function App() {
     if (tab === 'settings') {
       void api.request({ path: '/memory' }).then((value) => setMemory(value ?? []));
       void api.request({ path: '/google/status' }).then((value) => setGoogle(value));
-      void api.request({ path: '/vault/cards' }).then((value) => setVaultCards(value ?? []));
-      void api.request({ path: '/vault/logins' }).then((value) => setVaultLogins(value ?? []));
-      void api.request({ path: '/addresses' }).then((value) => setAddresses(value ?? []));
-      void api.request({ path: '/skills' }).then((value) => setSkills(value ?? []));
       void api
         .request({ path: '/settings/approvalMode' })
         .then((value) => setApprovalMode(value?.value ?? 'auto_review'));
-      void loadZcodeExtensions();
+      // The Vault manager and the Skills & plugins screen load their own data on mount.
     }
   }, [tab]);
 
@@ -792,145 +691,10 @@ export default function App() {
     }
   };
 
-  const addCard = async () => {
-    const match = cardExpiry.trim().match(/^(\d{1,2})\s*\/\s*(\d{2,4})$/);
-    if (!match || !cardNumber.trim() || !cardCvv.trim()) {
-      setToast('Enter number, MM/YY expiry and CVV');
-      return;
-    }
-    const expMonth = Number(match[1]);
-    const expYear = match[2].length === 2 ? 2000 + Number(match[2]) : Number(match[2]);
-    await api.request({
-      path: '/vault/cards',
-      method: 'POST',
-      body: { number: cardNumber, expMonth, expYear, cvv: cardCvv, holder: cardHolder },
-    });
-    setCardNumber('');
-    setCardExpiry('');
-    setCardCvv('');
-    setCardHolder('');
-    setToast('Card saved in the vault');
-    setVaultCards(await api.request({ path: '/vault/cards' }));
-  };
-
-  const addLogin = async () => {
-    if (!loginSite.trim() || !loginUser.trim() || !loginPass.trim()) {
-      setToast('Enter site, username and password');
-      return;
-    }
-    await api.request({
-      path: '/vault/logins',
-      method: 'POST',
-      body: { site: loginSite, username: loginUser, password: loginPass },
-    });
-    setLoginSite('');
-    setLoginUser('');
-    setLoginPass('');
-    setToast('Login saved in the vault');
-    setVaultLogins(await api.request({ path: '/vault/logins' }));
-  };
-
-  const removeVault = async (id: string) => {
-    try {
-      await api.request({ path: `/vault/${id}`, method: 'DELETE' });
-      setVaultCards(await api.request({ path: '/vault/cards' }));
-      setVaultLogins(await api.request({ path: '/vault/logins' }));
-      setToast('Removed from the vault');
-    } catch (error) {
-      setToast(`Vault remove failed: ${String(error).slice(0, 120)}`);
-    }
-  };
-
-  const resetAddressForm = () => {
-    setAddrLabel('');
-    setAddrStreet('');
-    setAddrNumber('');
-    setAddrPostal('');
-    setAddrCity('');
-    setAddrCountry('');
-    setEditingAddress('');
-  };
-
-  const saveAddress = async () => {
-    if (!addrLabel.trim()) {
-      setToast('Give the place a name (Home, Work…)');
-      return;
-    }
-    const body = {
-      label: addrLabel.trim(),
-      street: addrStreet.trim(),
-      number: addrNumber.trim(),
-      postalCode: addrPostal.trim(),
-      city: addrCity.trim(),
-      country: addrCountry.trim(),
-    };
-    try {
-      if (editingAddress) {
-        await api.request({ path: `/addresses/${editingAddress}`, method: 'PUT', body });
-        setToast('Address updated');
-      } else {
-        await api.request({ path: '/addresses', method: 'POST', body });
-        setToast('Address saved — Buddy uses it for delivery questions');
-      }
-      resetAddressForm();
-      setAddresses(await api.request({ path: '/addresses' }));
-    } catch (error) {
-      setToast(`Address save failed: ${String(error).slice(0, 120)}`);
-    }
-  };
-
-  const editAddress = (row: any) => {
-    setEditingAddress(row.id);
-    setAddrLabel(row.label ?? '');
-    setAddrStreet(row.street ?? '');
-    setAddrNumber(row.number ?? '');
-    setAddrPostal(row.postalCode ?? '');
-    setAddrCity(row.city ?? '');
-    setAddrCountry(row.country ?? '');
-  };
-
-  const removeAddress = async (id: string) => {
-    try {
-      await api.request({ path: `/addresses/${id}`, method: 'DELETE' });
-      if (editingAddress === id) resetAddressForm();
-      setAddresses(await api.request({ path: '/addresses' }));
-      setToast('Address removed');
-    } catch (error) {
-      setToast(`Address remove failed: ${String(error).slice(0, 120)}`);
-    }
-  };
-
   const saveApprovalMode = async (mode: string) => {
     setApprovalMode(mode);
     await api.request({ path: '/settings/approvalMode', method: 'PUT', body: { value: mode } });
     setToast(`Approval mode: ${mode}`);
-  };
-
-  const addSkill = async () => {
-    if (!skillName.trim() || !skillBody.trim()) {
-      setToast('Skill needs a name and content');
-      return;
-    }
-    await api.request({
-      path: '/skills',
-      method: 'POST',
-      body: { name: skillName.trim(), description: skillDesc.trim(), content: skillBody.trim() },
-    });
-    setSkillName('');
-    setSkillDesc('');
-    setSkillBody('');
-    setSkills(await api.request({ path: '/skills' }));
-    setToast('Skill saved');
-  };
-
-  const removeSkill = async (id: string) => {
-    try {
-      await api.request({ path: `/skills/${id}`, method: 'DELETE' });
-      setSkills(await api.request({ path: '/skills' }));
-      setToast('Skill removed');
-    } catch (error) {
-      setToast(`Skill remove failed: ${String(error).slice(0, 120)}`);
-    }
   };
 
   const send = async (interrupt = false) => {
@@ -1029,6 +793,11 @@ export default function App() {
       detail: scope,
     });
   };
+
+  /** Card-level settle (fulfill/deny/409/404) — the SSE vault.resolved also dedupes. */
+  const settleVaultRequest = useCallback((requestId: string) => {
+    setVaultRequests((prev) => prev.filter((request) => request.requestId !== requestId));
+  }, []);
 
   const verifyAudit = async () => {
     const result = await api.request({ path: '/audit/verify' });
@@ -1293,6 +1062,14 @@ export default function App() {
             <div className="approval-dock">
               {approvals.slice(0, 2).map((approval) => (
                 <ApprovalCard key={approval.id} approval={approval} onDecide={decide} />
+              ))}
+              {vaultRequests.map((request) => (
+                <VaultRequestCard
+                  key={request.requestId}
+                  request={request}
+                  onSettled={settleVaultRequest}
+                  onToast={setToast}
+                />
               ))}
             </div>
 
@@ -1604,6 +1381,37 @@ export default function App() {
                 <ApprovalCard key={approval.id} approval={approval} onDecide={decide} />
               ))}
             </div>
+            {vaultRequests.length ? (
+              <>
+                <h3>Vault requests</h3>
+                <p className="muted">
+                  Buddy asked for vault information mid-task (V-07). Answering here saves the entry to your
+                  vault and resumes the run.
+                </p>
+                <div className="cards">
+                  {vaultRequests.map((request) => (
+                    <div key={request.requestId} className="task-card">
+                      <div className="task-top">
+                        <span className="task-title">{request.title}</span>
+                        <Badge tone={request.kind === 'card' ? 'warn' : 'cyan'}>{request.kind}</Badge>
+                      </div>
+                      <div className="task-goal">
+                        {request.site ? `Credentials will be used on ${request.site}.` : 'Nothing is saved until you fill this in.'}
+                      </div>
+                      <div className="task-meta">
+                        {request.origin ? `${request.origin} run · ` : ''}
+                        wants: {request.fields.join(', ')}
+                      </div>
+                      <div className="approval-actions">
+                        <button className="btn primary" onClick={() => setTab('chat')}>
+                          Answer in chat
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : null}
             <h3>Recent history</h3>
             <button className="btn ghost" onClick={() => void loadApprovalHistory()}>
               Load recent history
@@ -1687,45 +1495,6 @@ export default function App() {
                 ZCode default right now: {modelInventory?.currentDefault ?? 'automatic fallback'}
                 {chatModel ? ` · this chat pins ${chatModel}` : ''}
               </p>
-            </section>
-
-            <section className="settings-card">
-              <h3>Skills</h3>
-              <p className="muted">
-                Reusable instructions the bot receives when a new session starts. Secrets are not allowed.
-              </p>
-              <div className="row wrap">
-                <input value={skillName} placeholder="Skill name" onChange={(event) => setSkillName(event.target.value)} />
-                <input
-                  value={skillDesc}
-                  placeholder="One-line description"
-                  onChange={(event) => setSkillDesc(event.target.value)}
-                />
-              </div>
-              <textarea
-                className="coding-prompt"
-                rows={3}
-                placeholder="When to use it, and the steps to follow…"
-                value={skillBody}
-                onChange={(event) => setSkillBody(event.target.value)}
-              />
-              <button className="btn primary" onClick={() => void addSkill()}>
-                Save skill
-              </button>
-              <div className="memory-list">
-                {skills.map((skill) => (
-                  <div key={skill.id} className="memory-item">
-                    <Badge tone="cyan">skill</Badge>
-                    <span>
-                      <strong>{skill.name}</strong>
-                      {skill.description ? ` · ${skill.description}` : ''}
-                    </span>
-                    <button className="link-btn" onClick={() => void removeSkill(skill.id)}>
-                      remove
-                    </button>
-                  </div>
-                ))}
-              </div>
             </section>
 
             <section className="settings-card">
@@ -1866,254 +1635,22 @@ export default function App() {
             </section>
 
             <section className="settings-card">
-              <h3>Vault</h3>
+              <h3>Vault manager</h3>
               <p className="muted">
-                Cards and site logins are encrypted with the Windows user key (DPAPI). The model only sees
-                “card ending 1234”; fills happen inside the browser server.
+                Logins, cards, addresses, personal info, secure notes and IDs — encrypted with the Windows user
+                key (DPAPI). The model only sees masks like “card ••1234”; fills happen inside the browser
+                server, and every reveal is audited.
               </p>
-              <h4>Cards</h4>
-              <div className="row wrap">
-                <input
-                  value={cardNumber}
-                  placeholder="Card number"
-                  onChange={(event) => setCardNumber(event.target.value)}
-                />
-                <input
-                  value={cardExpiry}
-                  placeholder="MM/YY"
-                  onChange={(event) => setCardExpiry(event.target.value)}
-                />
-                <input
-                  value={cardCvv}
-                  type="password"
-                  placeholder="CVV"
-                  onChange={(event) => setCardCvv(event.target.value)}
-                />
-                <input
-                  value={cardHolder}
-                  placeholder="Name on card"
-                  onChange={(event) => setCardHolder(event.target.value)}
-                />
-                <button className="btn primary" onClick={() => void addCard()}>
-                  Add card
-                </button>
-              </div>
-              {vaultCards.map((card) => (
-                <div key={card.id} className="memory-item">
-                  <Badge tone="warn">card</Badge>
-                  <span>
-                    •••• {card.last4} · {String(card.expMonth).padStart(2, '0')}/{String(card.expYear).slice(-2)}
-                  </span>
-                  <button className="link-btn" onClick={() => void removeVault(card.id)}>
-                    remove
-                  </button>
-                </div>
-              ))}
-              <h4>Site logins</h4>
-              <div className="row wrap">
-                <input
-                  value={loginSite}
-                  placeholder="example.com"
-                  onChange={(event) => setLoginSite(event.target.value)}
-                />
-                <input
-                  value={loginUser}
-                  placeholder="Username"
-                  onChange={(event) => setLoginUser(event.target.value)}
-                />
-                <input
-                  value={loginPass}
-                  type="password"
-                  placeholder="Password"
-                  onChange={(event) => setLoginPass(event.target.value)}
-                />
-                <button className="btn primary" onClick={() => void addLogin()}>
-                  Add login
-                </button>
-              </div>
-              {vaultLogins.map((login) => (
-                <div key={login.id} className="memory-item">
-                  <Badge tone="cyan">login</Badge>
-                  <span>
-                    {login.site} · {login.username}
-                  </span>
-                  <button className="link-btn" onClick={() => void removeVault(login.id)}>
-                    remove
-                  </button>
-                </div>
-              ))}
+              <VaultManager onToast={setToast} />
             </section>
 
             <section className="settings-card">
-              <h3>Addresses</h3>
+              <h3>Skills &amp; plugins</h3>
               <p className="muted">
-                Places Buddy knows for delivery and shipping questions (Home, Work…). Stored locally; the
-                agent sees them in new chats.
+                Everything Bot Buddy's runs can use: skills, ZCode plugins and MCP servers — plus per-bot tool
+                toggles passed to new runs. Desktop-only; the phone cannot change these.
               </p>
-              <div className="row wrap">
-                <input
-                  value={addrLabel}
-                  placeholder="Place name (Home, Work…)"
-                  onChange={(event) => setAddrLabel(event.target.value)}
-                />
-                <input
-                  value={addrStreet}
-                  placeholder="Street"
-                  onChange={(event) => setAddrStreet(event.target.value)}
-                />
-                <input
-                  value={addrNumber}
-                  placeholder="Number"
-                  onChange={(event) => setAddrNumber(event.target.value)}
-                />
-                <input
-                  value={addrPostal}
-                  placeholder="Postal code"
-                  onChange={(event) => setAddrPostal(event.target.value)}
-                />
-                <input
-                  value={addrCity}
-                  placeholder="City"
-                  onChange={(event) => setAddrCity(event.target.value)}
-                />
-                <input
-                  value={addrCountry}
-                  placeholder="Country"
-                  onChange={(event) => setAddrCountry(event.target.value)}
-                />
-                <button className="btn primary" onClick={() => void saveAddress()}>
-                  {editingAddress ? 'Save changes' : 'Add address'}
-                </button>
-                {editingAddress ? (
-                  <button className="btn ghost" onClick={resetAddressForm}>
-                    Cancel
-                  </button>
-                ) : null}
-              </div>
-              {addresses.map((row) => (
-                <div key={row.id} className="memory-item">
-                  <Badge tone="cyan">{row.label}</Badge>
-                  <span>
-                    {[
-                      [row.street, row.number].filter(Boolean).join(' '),
-                      row.postalCode,
-                      row.city,
-                      row.country,
-                    ]
-                      .filter(Boolean)
-                      .join(', ')}
-                  </span>
-                  <button className="link-btn" onClick={() => editAddress(row)}>
-                    edit
-                  </button>
-                  <button className="link-btn" onClick={() => void removeAddress(row.id)}>
-                    remove
-                  </button>
-                </div>
-              ))}
-            </section>
-
-            <section className="settings-card">
-              <h3>Plugins &amp; MCP servers</h3>
-              <p className="muted">
-                Everything Bot Buddy's agent runs can use: ZCode plugins and MCP servers. Changes apply to new
-                chats; core Bot Buddy servers cannot be removed here.
-              </p>
-
-              <div className="sub-title">MCP servers</div>
-              <div className="memory-list">
-                {mcpServers.map((server) => (
-                  <div key={server.name} className="memory-item">
-                    <Badge tone={server.botbuddy ? 'cyan' : 'neutral'}>
-                      {server.botbuddy ? 'core' : 'mcp'}
-                    </Badge>
-                    <span className="mcp-name">
-                      <strong>{server.name}</strong>
-                      <span className="mcp-cmd">{server.command} {server.args.join(' ')}</span>
-                      {server.envKeys.length ? <span className="mcp-cmd">env: {server.envKeys.join(', ')}</span> : null}
-                    </span>
-                    <button
-                      className="link-btn"
-                      disabled={zcodeBusy || server.botbuddy}
-                      title={server.botbuddy ? 'Core Bot Buddy servers cannot be removed' : 'Remove server'}
-                      onClick={() => void removeMcpServerForm(server.name)}
-                    >
-                      remove
-                    </button>
-                  </div>
-                ))}
-              </div>
-              <div className="row wrap">
-                <input value={mcpName} placeholder="name (e.g. my-server)" onChange={(event) => setMcpName(event.target.value)} />
-                <input value={mcpCommand} placeholder="command (e.g. node)" onChange={(event) => setMcpCommand(event.target.value)} />
-                <input value={mcpArgs} placeholder="args (space separated)" onChange={(event) => setMcpArgs(event.target.value)} />
-                <button className="btn primary" disabled={zcodeBusy} onClick={() => void addMcpServerForm()}>
-                  Add MCP server
-                </button>
-              </div>
-
-              <div className="sub-title">Installed plugins</div>
-              <div className="memory-list">
-                {installedPlugins.map((plugin) => (
-                  <div key={plugin.id} className="memory-item">
-                    <Badge tone={plugin.enabled ? 'cyan' : 'neutral'}>{plugin.enabled ? 'on' : 'off'}</Badge>
-                    <span>
-                      <strong>{plugin.name}</strong> v{plugin.version} <span className="muted">· {plugin.marketplace}</span>
-                    </span>
-                    <button className="link-btn" disabled={zcodeBusy} onClick={() => void togglePlugin(plugin.id, !plugin.enabled)}>
-                      {plugin.enabled ? 'disable' : 'enable'}
-                    </button>
-                  </div>
-                ))}
-                {installedPlugins.length === 0 ? <div className="muted">No plugins installed.</div> : null}
-              </div>
-
-              <div className="sub-title">Marketplaces</div>
-              <div className="row wrap">
-                <select
-                  className="mode-select"
-                  value={selectedMarketplace}
-                  onChange={(event) => void openMarketplace(event.target.value)}
-                >
-                  <option value="">Browse a marketplace…</option>
-                  {marketplaces.map((marketplace) => (
-                    <option key={marketplace.id} value={marketplace.id}>
-                      {marketplace.name} ({marketplace.pluginCount})
-                    </option>
-                  ))}
-                </select>
-                <input
-                  value={marketplaceSource}
-                  placeholder="add marketplace: path or repo URL"
-                  onChange={(event) => setMarketplaceSource(event.target.value)}
-                />
-                <button className="btn ghost" disabled={zcodeBusy} onClick={() => void addMarketplaceForm()}>
-                  Add marketplace
-                </button>
-              </div>
-              {selectedMarketplace ? (
-                <div className="memory-list">
-                  {availablePlugins.map((plugin) => (
-                    <div key={`${plugin.marketplace}:${plugin.name}`} className="memory-item">
-                      <Badge tone={plugin.installed ? 'cyan' : 'neutral'}>{plugin.installed ? 'installed' : 'available'}</Badge>
-                      <span className="mcp-name">
-                        <strong>{plugin.name}</strong>
-                        <span className="mcp-cmd">{plugin.description}</span>
-                      </span>
-                      {!plugin.installed ? (
-                        <button
-                          className="btn primary"
-                          disabled={zcodeBusy}
-                          onClick={() => void installPluginForm(`${plugin.name}@${plugin.marketplace}`)}
-                        >
-                          Install
-                        </button>
-                      ) : null}
-                    </div>
-                  ))}
-                  {availablePlugins.length === 0 ? <div className="muted">Loading plugins…</div> : null}
-                </div>
-              ) : null}
+              <SkillsPlugins onToast={setToast} />
             </section>
 
             <section className="settings-card">

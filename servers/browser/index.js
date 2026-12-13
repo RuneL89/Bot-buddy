@@ -562,6 +562,58 @@ server.tool(
 );
 
 server.tool(
+  'autofill_address',
+  'Fill the current page\'s address form from a saved owner address (docs/VAULT_PLAN.md §6.2). Pick one by label or take the first saved one. Fill-only: the address values are entered into the form and never returned.',
+  {
+    label: z.string().optional().describe('Match the saved address by its label (e.g. "Home"); omit for the first saved address'),
+    selectors: z
+      .object({
+        street: z.string().optional(),
+        number: z.string().optional(),
+        postal_code: z.string().optional(),
+        city: z.string().optional(),
+        country: z.string().optional(),
+      })
+      .optional()
+      .describe('Optional CSS selectors per field; unset fields fall back to common autocomplete patterns'),
+  },
+  async ({ label, selectors }) => {
+    try {
+      const addresses = await hostRequest('/internal/addresses');
+      const list = Array.isArray(addresses) ? addresses : [];
+      if (!list.length) return fail('No saved owner address. Call botbuddy-vault request_entry (kind address) if the task needs one.');
+      const needle = String(label ?? '').toLowerCase();
+      const address =
+        (needle ? list.find((row) => String(row.label ?? '').toLowerCase() === needle) : undefined) ?? list[0];
+      const p = await currentPage();
+      const patterns = {
+        street: 'input[autocomplete="address-line1"], input[name*="street" i], input[id*="street" i]',
+        number: 'input[autocomplete="address-line2"], input[name*="housenumber" i], input[name*="house-number" i], input[name*="street_number" i]',
+        postal_code: 'input[autocomplete="postal-code"], input[name*="postal" i], input[name*="zip" i]',
+        city: 'input[autocomplete="address-level2"], input[name*="city" i], input[name*="town" i]',
+        country: 'input[autocomplete="country"], input[name*="country" i], select[name*="country" i]',
+      };
+      const filled = [];
+      for (const field of Object.keys(patterns)) {
+        const selector = selectors?.[field] || patterns[field];
+        try {
+          await p.locator(selector).first().fill(String(address[field] ?? ''), { timeout: 5000 });
+          filled.push(field);
+        } catch {
+          /* field not on this page — skip it */
+        }
+      }
+      if (!filled.length) return fail('No address fields matched on the current page; pass selectors for them.');
+      markSensitive(p);
+      // Fill-only result: names of the fields filled and which saved entry was used — no values.
+      return text({ filled: true, label: address.label, fields: filled });
+    } catch (error) {
+      return fail(String(error));
+    }
+  },
+);
+
+server.tool(
   'pay_with_saved_card',
   'Fill a saved card at checkout. Needs an owner-approved A5 payment card, mints a one-time payment token, re-checks the visible total before submitting, and hands off for 3-D Secure / CAPTCHA. Card data never leaves this server.',
   {

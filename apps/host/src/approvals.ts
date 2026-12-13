@@ -12,9 +12,10 @@ export interface AuthorizeResult {
   actionClass: string;
 }
 
-const BACKGROUND_ORIGINS = new Set(['background', 'routine', 'trigger']);
+/** D-V3: only unattended origins carry the 30-minute card clock; chat/phone never expire. */
+export const BACKGROUND_ORIGINS = new Set(['background', 'routine', 'trigger']);
 const HOOK_WAIT_MS = 80_000;
-const BACKGROUND_TTL_MS = 30 * 60 * 1000;
+export const BACKGROUND_TTL_MS = 30 * 60 * 1000;
 
 /**
  * Human title for an approval card (HW-7): the phone renders `title` when present

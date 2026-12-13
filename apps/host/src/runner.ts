@@ -136,6 +136,33 @@ function killTree(pid: number | undefined): void {
   }
 }
 
+/**
+ * The CLI invocation for one run — extracted so tests can pin the flag wiring
+ * (HW-13: a bot's disabled-tool list must land in --disallowed-tools verbatim).
+ */
+export function buildSpawnArgs(
+  options: Pick<RunnerOptions, 'prompt' | 'cwd' | 'mode' | 'resumeSessionId' | 'disallowedTools'>,
+  zcode: string = resolveZcodeSpawnEntry(),
+): string[] {
+  const args = [
+    zcode,
+    '--prompt',
+    options.prompt,
+    '--cwd',
+    options.cwd,
+    '--mode',
+    options.mode,
+    '--output-format',
+    'stream-json',
+    '--no-color',
+    '--locale',
+    'en-US',
+  ];
+  if (options.resumeSessionId) args.push('--resume', options.resumeSessionId);
+  if (options.disallowedTools?.length) args.push('--disallowed-tools', options.disallowedTools.join(','));
+  return args;
+}
+
 export class ZcodeRunner {
   private active = new Map<string, ChildProcess>();
   /** Serializes model write → spawn → restore so concurrent spawns cannot interleave defaults. */
@@ -170,22 +197,7 @@ export class ZcodeRunner {
   async run(options: RunnerOptions): Promise<RunnerResult> {
     const node = resolveNode();
     const zcode = resolveZcodeSpawnEntry();
-    const args = [
-      zcode,
-      '--prompt',
-      options.prompt,
-      '--cwd',
-      options.cwd,
-      '--mode',
-      options.mode,
-      '--output-format',
-      'stream-json',
-      '--no-color',
-      '--locale',
-      'en-US',
-    ];
-    if (options.resumeSessionId) args.push('--resume', options.resumeSessionId);
-    if (options.disallowedTools?.length) args.push('--disallowed-tools', options.disallowedTools.join(','));
+    const args = buildSpawnArgs(options, zcode);
 
     const env: NodeJS.ProcessEnv = {
       ...process.env,

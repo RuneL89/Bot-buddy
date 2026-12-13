@@ -58,6 +58,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.botbuddy.mobile.data.AppGraph
 import com.botbuddy.mobile.data.ApprovalUi
 import com.botbuddy.mobile.data.isFinished
+import com.botbuddy.mobile.data.needsYouCount
 import com.botbuddy.mobile.ui.AboutScreen
 import com.botbuddy.mobile.ui.ActivityScreen
 import com.botbuddy.mobile.ui.AlwaysAllowDialogV2
@@ -74,6 +75,7 @@ import com.botbuddy.mobile.ui.RemoteScreen
 import com.botbuddy.mobile.ui.RoutinesScreen
 import com.botbuddy.mobile.ui.StatusScreen
 import com.botbuddy.mobile.ui.TasksScreen
+import com.botbuddy.mobile.ui.VaultScreen
 import com.botbuddy.mobile.ui.theme.BotBuddyTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
@@ -158,6 +160,7 @@ class MainActivity : ComponentActivity() {
         intent?.removeExtra(NavTargets.EXTRA_TASK)
         intent?.removeExtra(NavTargets.EXTRA_ROUTINE)
         intent?.removeExtra(NavTargets.EXTRA_APPROVAL)
+        intent?.removeExtra(NavTargets.EXTRA_VAULT_REQUEST)
         // "New chat" from a shortcut outranks reopening the last conversation.
         if (requested == NavTargets.ACTION_NEW_CHAT) AppGraph.store.lastSessionId = ""
         navRequest.value = navSeq.incrementAndGet() to requested
@@ -195,6 +198,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun navTarget(intent: Intent?): String? {
         // F-29: the botbuddy://approval/<id> VIEW link — same target as its notification.
+        // V-14 extends the matrix with botbuddy://vault and botbuddy://vault/<id>.
         NavTargets.parseDeepLink(intent?.dataString)?.let { return it }
         return NavTargets.parseNavTarget(
             action = intent?.action,
@@ -203,6 +207,7 @@ class MainActivity : ComponentActivity() {
             task = intent?.getStringExtra(NavTargets.EXTRA_TASK),
             routine = intent?.getStringExtra(NavTargets.EXTRA_ROUTINE),
             approval = intent?.getStringExtra(NavTargets.EXTRA_APPROVAL),
+            vaultRequest = intent?.getStringExtra(NavTargets.EXTRA_VAULT_REQUEST),
         )
     }
 
@@ -289,6 +294,11 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
     // run cards stay neutral instead of flashing the dash-eyed offline face on every launch.
     val uiConn = if (connecting) conn.copy(live = true) else conn
     val pending by AppGraph.approvals.pending.collectAsState()
+    // V-14: pending vault captures join the Needs-you pill on every screen (merged count
+    // below); the pill's tap opens the decision sheet, falling back to the Vault screen's
+    // requests list (where each row opens its capture sheet) when only vault requests pend.
+    val vaultPending by AppGraph.vaultRequests.pending.collectAsState()
+    val pendingCount = needsYouCount(pending.size, vaultPending.size)
     // R2-05 (STAT-02): the laptop-wide autonomy pause, banner on every tab.
     val autonomyPaused by AppGraph.chat.autonomyPaused.collectAsState()
     // NAV-06 badge source: how many activity entries the laptop has reported.
@@ -302,6 +312,8 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
         if (conn.live) {
             AppGraph.refreshAutonomy()
             AppGraph.refreshApprovals()
+            // V-14: the same first-connect reconcile for pending vault captures.
+            AppGraph.refreshVaultRequests()
         }
     }
 
@@ -321,6 +333,13 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
     var decisionsOpen by remember { mutableStateOf(false) }
     var alwaysTarget by remember { mutableStateOf<ApprovalUi?>(null) }
     var decidingShell by remember { mutableStateOf(false) }
+    // V-14: every screen's pill opens the decision sheet — unless only vault requests
+    // pend, in which case the Vault screen's requests list is the surface (each row
+    // opens its capture sheet there).
+    fun openNeedsYou() {
+        if (pending.isEmpty() && vaultPending.isNotEmpty()) tab = Destinations.VAULT
+        else decisionsOpen = true
+    }
     // The sheet's cards show relative expiry ("in 24m") — same 30 s tick the chat sheet uses.
     var shellNowMs by remember { androidx.compose.runtime.mutableLongStateOf(System.currentTimeMillis()) }
     androidx.compose.runtime.LaunchedEffect(Unit) {
@@ -384,6 +403,12 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
             target.startsWith(NavTargets.ROUTINE_PREFIX) -> {
                 focusId = target.removePrefix(NavTargets.ROUTINE_PREFIX)
                 Destinations.ROUTINES
+            }
+            // V-09: botbuddy://vault opens the manager; vault/<id> lands focused on that
+            // item (Round B turns the same link into the capture card's focus).
+            target.startsWith(NavTargets.VAULT_PREFIX) -> {
+                focusId = target.removePrefix(NavTargets.VAULT_PREFIX)
+                Destinations.VAULT
             }
             // F-29: an approval notification/deep link opens THAT card's decision sheet —
             // the pending list first (one refresh so a cold start is right); a card that
@@ -482,6 +507,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             store = AppGraph.store,
                             conn = uiConn,
                             approvals = AppGraph.approvals,
+                            vaultRequests = AppGraph.vaultRequests,
                             onToast = { toast = it },
                             // The alert mascot's line opens Approvals (plan §4.1) — a Hub
                             // sub-screen since the IA change, still one tap from chat.
@@ -493,8 +519,8 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             onToast = { toast = it },
                             focusId = focusId,
                             linkLive = uiConn.live,
-                            pendingCount = pending.size,
-                            onOpenDecisions = { decisionsOpen = true },
+                            pendingCount = pendingCount,
+                            onOpenDecisions = ::openNeedsYou,
                             // TASK-03: Take control navigates here — the round trip's far side.
                             onOpenRemote = { tab = Destinations.REMOTE },
                         )
@@ -503,8 +529,9 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             linkLive = uiConn.live,
                             pending = pending,
                             activityCount = activityItems.size,
-                            onOpenDecisions = { decisionsOpen = true },
+                            onOpenDecisions = ::openNeedsYou,
                             onOpen = { tab = it },
+                            vaultPendingCount = vaultPending.size,
                         )
                         Destinations.APPROVALS -> ApprovalsScreen(
                             api = AppGraph.api,
@@ -512,16 +539,17 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             activity = AppGraph.activity,
                             onToast = { toast = it },
                             linkLive = uiConn.live,
-                            onOpenDecisions = { decisionsOpen = true },
+                            onOpenDecisions = ::openNeedsYou,
                             onBack = { tab = Destinations.HUB },
+                            vaultPendingCount = vaultPending.size,
                         )
                         Destinations.ACTIVITY -> ActivityScreen(
                             store = AppGraph.store,
                             api = AppGraph.api,
                             activity = AppGraph.activity,
                             linkLive = uiConn.live,
-                            pendingCount = pending.size,
-                            onOpenDecisions = { decisionsOpen = true },
+                            pendingCount = pendingCount,
+                            onOpenDecisions = ::openNeedsYou,
                             onBack = { tab = Destinations.HUB },
                         )
                         Destinations.LAPTOP -> LaptopScreen(
@@ -531,15 +559,16 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             approvals = AppGraph.approvals,
                             linkLive = uiConn.live,
                             pending = pending,
-                            onOpenDecisions = { decisionsOpen = true },
+                            onOpenDecisions = ::openNeedsYou,
                             onUnpair = onUnpair,
                             onBack = { tab = Destinations.HUB },
+                            vaultPendingCount = vaultPending.size,
                         )
                         Destinations.SETTINGS -> HubSettingsScreen(
                             api = AppGraph.api,
                             linkLive = uiConn.live,
-                            pendingCount = pending.size,
-                            onOpenDecisions = { decisionsOpen = true },
+                            pendingCount = pendingCount,
+                            onOpenDecisions = ::openNeedsYou,
                             onBack = { tab = Destinations.HUB },
                         )
                         Destinations.ROUTINES -> RoutinesScreen(
@@ -547,8 +576,8 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             onToast = { toast = it },
                             focusId = focusId,
                             linkLive = uiConn.live,
-                            pendingCount = pending.size,
-                            onOpenDecisions = { decisionsOpen = true },
+                            pendingCount = pendingCount,
+                            onOpenDecisions = ::openNeedsYou,
                             onBack = { tab = Destinations.HUB },
                             // F-34: routine.started/paused/finished mutate the store's list live.
                             routinesStore = AppGraph.routines,
@@ -563,8 +592,8 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                                 tab = Destinations.TASKS
                             },
                             linkLive = uiConn.live,
-                            pendingCount = pending.size,
-                            onOpenDecisions = { decisionsOpen = true },
+                            pendingCount = pendingCount,
+                            onOpenDecisions = ::openNeedsYou,
                             onBack = { tab = Destinations.HUB },
                         )
                         Destinations.REMOTE -> RemoteScreen(
@@ -572,17 +601,28 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             tasks = AppGraph.tasks,
                             onToast = { toast = it },
                             linkLive = uiConn.live,
-                            pendingCount = pending.size,
-                            onOpenDecisions = { decisionsOpen = true },
+                            pendingCount = pendingCount,
+                            onOpenDecisions = ::openNeedsYou,
                             onBack = { tab = Destinations.HUB },
                         )
                         Destinations.ABOUT -> AboutScreen(
                             store = AppGraph.store,
                             api = AppGraph.api,
                             linkLive = uiConn.live,
-                            pendingCount = pending.size,
-                            onOpenDecisions = { decisionsOpen = true },
+                            pendingCount = pendingCount,
+                            onOpenDecisions = ::openNeedsYou,
                             onBack = { tab = Destinations.HUB },
+                        )
+                        Destinations.VAULT -> VaultScreen(
+                            api = AppGraph.api,
+                            vault = AppGraph.vault,
+                            onToast = { toast = it },
+                            focusId = focusId,
+                            linkLive = uiConn.live,
+                            pendingCount = pendingCount,
+                            onOpenDecisions = ::openNeedsYou,
+                            onBack = { tab = Destinations.HUB },
+                            vaultRequests = AppGraph.vaultRequests,
                         )
                     }
                 }

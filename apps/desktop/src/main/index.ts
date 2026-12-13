@@ -242,6 +242,7 @@ async function connectEvents(initial: HostInfo): Promise<void> {
               const data = JSON.parse(dataLines.join('\n'));
               mainWindow?.webContents.send('host:event', { event: eventName, data });
               if (eventName === 'approval.created') notifyApproval(data);
+              else if (eventName === 'vault.requested') notifyVaultRequest(data);
             } catch {
               /* ignore malformed */
             }
@@ -270,6 +271,29 @@ function notifyApproval(data: any): void {
     mainWindow?.show();
     mainWindow?.focus();
     mainWindow?.webContents.send('navigate', 'approvals');
+  });
+  notification.show();
+}
+
+/**
+ * V-07: the agent hit a vault gap mid-task and is parked on a vault_request wait. The
+ * toast carries the request title only — never field names or values. Click-through
+ * opens the chat tab (navigate target 'vault'; the renderer maps it to chat where the
+ * capture card sits in the approval dock). De-dup convention matches approvals: the
+ * host's desktopForeground report (HW-8) keeps the phone quiet; this toast mirrors
+ * notifyApproval, which also shows regardless of window focus.
+ */
+function notifyVaultRequest(data: any): void {
+  if (!Notification.isSupported()) return;
+  const title = String(data?.title ?? '').slice(0, 140);
+  const notification = new Notification({
+    title: 'Bot Buddy needs information to continue',
+    body: title || 'A task is waiting for vault information.',
+  });
+  notification.on('click', () => {
+    mainWindow?.show();
+    mainWindow?.focus();
+    mainWindow?.webContents.send('navigate', 'vault');
   });
   notification.show();
 }

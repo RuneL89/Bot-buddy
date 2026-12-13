@@ -27,10 +27,16 @@ object NavTargets {
     /** F-29: a specific DECISION an approval notification points at. */
     const val EXTRA_APPROVAL = "approval"
 
+    /** V-14: a vault capture request a notification (or vault deep link) points at. */
+    const val EXTRA_VAULT_REQUEST = "vaultRequest"
+
     const val SESSION_PREFIX = "session:"
     const val TASK_PREFIX = "task:"
     const val ROUTINE_PREFIX = "routine:"
     const val APPROVAL_PREFIX = "approval:"
+
+    /** V-09 (docs/VAULT_PLAN.md §8): a specific vault item (Round B: a capture request). */
+    const val VAULT_PREFIX = "vault:"
 
     // Tab names carried in intents. approvals/chat/activity come from notifications and the
     // app shortcut; tasks/routines have no senders yet (they arrive as task:/routine: ids
@@ -40,6 +46,7 @@ object NavTargets {
     const val TAB_ACTIVITY = "activity"
     const val TAB_TASKS = "tasks"
     const val TAB_ROUTINES = "routines"
+    const val TAB_VAULT = "vault"
 
     /**
      * Map raw intent fields to a navigation target. Priority follows the senders: a
@@ -55,10 +62,12 @@ object NavTargets {
         task: String?,
         routine: String?,
         approval: String? = null,
+        vaultRequest: String? = null,
     ): String? {
         if (action == ACTION_NEW_CHAT) return ACTION_NEW_CHAT
         session.takeIf { isRealValue(it) }?.let { return SESSION_PREFIX + it }
         approval.takeIf { isRealValue(it) }?.let { return APPROVAL_PREFIX + it }
+        vaultRequest.takeIf { isRealValue(it) }?.let { return VAULT_PREFIX + it }
         task.takeIf { isRealValue(it) }?.let { return TASK_PREFIX + it }
         routine.takeIf { isRealValue(it) }?.let { return ROUTINE_PREFIX + it }
         tab.takeIf { isRealValue(it) }?.let { return it }
@@ -67,12 +76,17 @@ object NavTargets {
 
     /**
      * F-29: a `botbuddy://approval/<id>` VIEW link parses to the same target the
-     * notification extra produces — one mapping, every entry point.
+     * notification extra produces — one mapping, every entry point. V-09 adds the Vault
+     * links: bare `botbuddy://vault` opens the manager; `botbuddy://vault/<id>` targets
+     * one item (Round B turns the same link into the capture card's focus).
      */
     fun parseDeepLink(uri: String?): String? {
         if (uri.isNullOrEmpty()) return null
-        val match = Regex("^botbuddy://approval/([\\w-]+)$").find(uri.trim()) ?: return null
-        return APPROVAL_PREFIX + match.groupValues[1]
+        val link = uri.trim()
+        Regex("^botbuddy://approval/([\\w-]+)$").find(link)?.let { return APPROVAL_PREFIX + it.groupValues[1] }
+        Regex("^botbuddy://vault/([\\w-]+)$").find(link)?.let { return VAULT_PREFIX + it.groupValues[1] }
+        if (Regex("^botbuddy://vault$").find(link) != null) return TAB_VAULT
+        return null
     }
 
     private fun isRealValue(value: String?): Boolean = !value.isNullOrEmpty() && value != "null"
