@@ -21,7 +21,7 @@ Deterministic TypeScript service. Changes go through a canon loop: contract in `
 ## Work Guidance
 
 - New routes: place next to their sibling group in `server.ts`; reuse `vaultActor(req)` for actor attribution; validate-then-write (zero partial writes on rejection).
-- Model calls from the host go through `answer-classifier.ts`-style clients: dual-wire (openai-chat-completions / anthropic-messages), 20 s timeout + one retry, unit-tested with injected fake fetch — tests never call real providers.
+- Model calls from the host go through `answer-classifier.ts`-style clients: dual-wire (openai-chat-completions / anthropic-messages), flat `CLASSIFIER_MAX_TOKENS` budget (1024 — row-count-scaled budgets under-provision reasoning models) with `thinking: {type:'disabled'}` on the anthropic wire (probe-verified against DeepSeek), 20 s timeout + one retry, unit-tested with injected fake fetch — tests never call real providers.
 - Host restart is required for source changes to take effect; a running host does not hot-reload.
 
 ## Verification
