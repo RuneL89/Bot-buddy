@@ -213,6 +213,39 @@ How Buddy's replies read on the phone now:
   — a snippet of the final reply (about 120 characters) instead of the generic "Tap to
   open the chat". The title is still "Done: …".
 
+### Smart final-answer classification (added v1.4.0)
+
+What changed about "▸ Earlier updates (N)" and why:
+
+- **Everything shows first.** When a run finishes, the phone now renders ALL of its
+  messages visible, exactly as they streamed. Nothing collapses on a guess anymore —
+  the old "last row is the answer" rule misclassified real chats twice (the
+  verkkokauppa fix round), so it is gone.
+- **Buddy's laptop decides what folds — with one small model call.** When you open a
+  finished chat, the laptop asks the model provider to label that run's assistant
+  messages "answer" or "progress" (one small classification call per finished run,
+  temperature 0, a fraction of a cent at most). Rows labeled `progress` fold behind
+  "▸ Earlier updates (N)"; rows labeled `answer` — results, the deliverable, and
+  follow-up questions — stay visible above it. Runs ending on a choice widget keep the
+  widget front and center with the answer rows above it.
+- **Privacy**: chat content goes to the model provider for this feature (one small
+  classification call per finished run). The labels are cached on the laptop, so every
+  later look at the same run is free and nothing is sent again. Provider keys never
+  leave the laptop except inside that request itself, and no message content is ever
+  logged.
+- **Never hides on failure.** If the classification call fails (provider hiccup,
+  laptop offline, truncated reply), ALL rows stay visible with no expander — the
+  failure mode is "too much shown", never an answer hidden. The phone retries once per
+  chat open and once per reconnect.
+- **Multi-row runs classify fine in 1.4.0**: the classification reply gets a flat 1024
+  reply budget and thinking is disabled on the DeepSeek wire, so long multi-row runs
+  fold like short ones (verified live against DeepSeek — a 4-row run classified on the
+  first attempt). If a call still fails (provider hiccup, laptop offline), the "never
+  hides" rule above applies — nothing is ever hidden. You can also point classification
+  at a different provider: set the `classification.model` setting (via the desktop's
+  settings API — a `provider/model` ref; for example the Meta entry already
+  configured). The setting wins over the default provider on the next classification.
+
 Entry points worth knowing:
 
 - **Long-press the app icon** for two shortcuts: **New chat** and **Approvals**.

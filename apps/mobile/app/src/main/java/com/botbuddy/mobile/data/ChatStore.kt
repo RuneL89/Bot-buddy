@@ -124,6 +124,51 @@ fun parseThinkingHistory(body: String): String? {
 fun thinkingChipVisible(buffer: String, runId: String, probed: Set<String>): Boolean =
     buffer.isNotEmpty() || (runId.isNotBlank() && runId !in probed)
 
+/**
+ * CU-10 (docs/ANSWER_CLASSIFIER_PLAN.md §5.1): one run's answer/progress classification,
+ * keyed by runId in [ChatStore.classifications]. Absent key = never requested. Both
+ * non-ready states render identically — every row visible, no expander (D-AC-1: the fold
+ * exists only when a ready label set says so).
+ */
+sealed interface ClassificationState {
+    /** A fetch is in flight (claim published it; the fetch publishes the outcome next). */
+    data object Loading : ClassificationState
+
+    /**
+     * The host's ready label set: messageId → `"answer"` | `"progress"`. Rows absent from
+     * the map (or with any other label value) render visible — the D-AC-3 visibility bias
+     * mirrored client-side; labels are data, never rendered text.
+     */
+    data class Ready(val labels: Map<String, String>) : ClassificationState
+
+    /** The host could not classify (offline, 404, run still moving, provider failure). */
+    data object Unavailable : ClassificationState
+}
+
+/**
+ * CU-10 pure parser (§5.1, JVM-tested): a `ready` body becomes [ClassificationState.Ready]
+ * keyed by messageId — the [optText] discipline everywhere (the `expiresAt:null` lesson:
+ * JSON null never reads as the text "null"), blank `messageId` rows skipped, and an
+ * unknown/blank `label` normalizes to `"answer"` (visibility bias). `"unavailable"`, any
+ * malformed payload, or a null body (offline / non-2xx / garbage) becomes
+ * [ClassificationState.Unavailable] — never a crash, never a hidden row. Unknown JSON
+ * fields (`model`, `cached`) are ignored: they are for humans and logs.
+ */
+fun parseClassification(body: String?): ClassificationState {
+    if (body == null) return ClassificationState.Unavailable
+    val root = runCatching { JSONObject(body) }.getOrNull() ?: return ClassificationState.Unavailable
+    if (root.optText("status") != "ready") return ClassificationState.Unavailable
+    val labels = root.optJSONArray("labels") ?: return ClassificationState.Ready(emptyMap())
+    val map = HashMap<String, String>()
+    for (index in 0 until labels.length()) {
+        val row = labels.optJSONObject(index) ?: continue
+        val messageId = row.optText("messageId")
+        if (messageId.isBlank()) continue
+        map[messageId] = if (row.optText("label") == "progress") "progress" else "answer"
+    }
+    return ClassificationState.Ready(map)
+}
+
 /** One live run per session (WORK-06: running is per chat, not global). */
 data class RunInfo(val runId: String, val startedAt: Long)
 
@@ -295,6 +340,95 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         _thinkingProbed.value = emptySet()
     }
 
+    // ---- CU-10: the per-run classification cache (docs/ANSWER_CLASSIFIER_PLAN.md §5.1) ----
+
+    /**
+     * Per-runId classification states keyed by RUN id (§5.1) — absent key = never
+     * requested. Ready labels are retained in memory for the process lifetime (no
+     * persistence: the HOST cache makes a re-fetch cheap after a restart). Nothing here
+     * touches RunStore, the thinking buffers, the send pipeline or notices; the
+     * transcript just reads the map as an input.
+     */
+    val classifications = MutableStateFlow<Map<String, ClassificationState>>(emptyMap())
+
+    fun classificationFor(runId: String): ClassificationState? = classifications.value[runId]
+
+    /**
+     * Monotonic attempt epoch — the retry clock of §5.1/D-AC-8 ("at most once per chat
+     * open and once per reconnect", plus once per run finish). Each pinned retry trigger
+     * bumps it: a run finishing in THIS chat ([onRunFinished]) and a chat being opened
+     * ([selectSession] landing on it). An Unavailable recorded at epoch E is retryable
+     * only while the current epoch is past E — one attempt per trigger, no polling, no
+     * timers, no SSE subscription.
+     */
+    private var classificationEpoch = 0
+
+    /** runId → the epoch the last failed attempt was made at (cleared on success). */
+    private val classificationAttempts = HashMap<String, Int>()
+
+    /** Claimed fetches — the in-flight dedupe between claim/release pairs. */
+    private val classificationInFlight = HashSet<String>()
+
+    /**
+     * True exactly when a fetch is DUE for [runId], claims it against concurrent fetchers
+     * and marks it Loading (§5.1). Due = state absent; or Unavailable whose failed
+     * attempt predates the current epoch. Loading and Ready never re-fetch. Blank runIds
+     * (ungrouped live tails) never claim — nothing attributable to fetch.
+     */
+    fun claimClassification(runId: String): Boolean {
+        if (runId.isBlank() || runId in classificationInFlight) return false
+        val due = when (val state = classifications.value[runId]) {
+            null -> true
+            is ClassificationState.Ready, is ClassificationState.Loading -> false
+            is ClassificationState.Unavailable ->
+                (classificationAttempts[runId] ?: -1) < classificationEpoch
+        }
+        if (!due) return false
+        classificationInFlight.add(runId)
+        classifications.value = classifications.value + (runId to ClassificationState.Loading)
+        return true
+    }
+
+    /**
+     * The claim round-trip is over — called in the fetcher's `finally` (§5.1). A fetch
+     * that always publishes leaves a Ready/Unavailable behind; an interrupted one (the
+     * chat disposed mid-flight, coroutine cancelled before the publish) leaves Loading,
+     * which would never re-fetch — that drops back to absent so the next trigger retries.
+     */
+    fun releaseClassification(runId: String) {
+        classificationInFlight.remove(runId)
+        if (classifications.value[runId] is ClassificationState.Loading) {
+            classifications.value = classifications.value - runId
+        }
+    }
+
+    /**
+     * Publish one fetch attempt's parse result ([parseClassification]). Unavailable pins
+     * its epoch (no retry until the next trigger); Ready clears the pin. Any non-ready
+     * answer keeps everything visible (D-AC-1) — the state only feeds the transcript fold.
+     */
+    fun onClassification(runId: String, body: String?) {
+        if (runId.isBlank()) return
+        val state = parseClassification(body)
+        if (state is ClassificationState.Unavailable) {
+            classificationAttempts[runId] = classificationEpoch
+        } else {
+            classificationAttempts.remove(runId)
+        }
+        classifications.value = classifications.value + (runId to state)
+    }
+
+    /**
+     * SSE reconnect (retry trigger 3, §5.1): Unavailable entries reset to absent — one
+     * retry per reconnect. Ready/Loading are untouched (Ready is cached host-side forever;
+     * a Loading fetch is still in flight). ChatScreen drives this off `conn.live`.
+     */
+    fun onReconnected() {
+        val reset = classifications.value.filterValues { it is ClassificationState.Unavailable }.keys
+        if (reset.isNotEmpty()) classifications.value = classifications.value - reset
+        classificationAttempts.clear()
+    }
+
     fun selectSession(id: String) {
         // A different chat must not inherit the old chat's outcome row/mood. `loadMessages`
         // calls this on every refetch of the SAME session, so only a real switch clears.
@@ -306,6 +440,11 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
             // different chat starts clean; reopening the old one probes afresh (D-CU-12).
             clearThinking()
             clearThinkingProbes()
+        }
+        if (id.isNotEmpty() && sessionId.value != id) {
+            // CU-10 retry trigger (2): landing on a chat opens one classification attempt
+            // epoch (a fresh process's first open included).
+            classificationEpoch += 1
         }
         sessionId.value = id
         // F-47: the composer swaps to THIS chat's own draft (or empties).
@@ -636,6 +775,8 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
             // failure/stopped row and the mascot reads its mood from it. `finishedAtMs` is
             // the receipt time; the payload itself carries no timestamp. F-21: the run's
             // step and ask counts ride along — the summary row says "· 9 steps · 1 ask".
+            // CU-10: the finished run's id rides along too — the classification retry
+            // trigger (1) targets the just-closed group's labels (§5.1).
             outcome.value = RunOutcome(
                 sessionId = session.ifEmpty { sessionId.value },
                 status = when (payload.optText("status")) {
@@ -648,8 +789,12 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
                 startedAtMs = startedAtMs,
                 steps = toolCalls.value.size,
                 asks = runAsks,
+                runId = payload.optText("runId"),
             )
             runAsks = 0
+            // CU-10 retry trigger (1): a run finished in this chat — one fresh
+            // classification attempt epoch for anything still Unavailable (§5.1).
+            classificationEpoch += 1
             // The laptop owns the truth (final text, splits, errors) — refetch on next poll.
             // Another session finishing must not touch this chat's buffers or working row.
             // The final flush publishes whatever the throttle still held (regardless of the

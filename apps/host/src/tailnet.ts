@@ -148,6 +148,15 @@ const ALLOWED: Array<{ m: string; re: RegExp }> = [
   { m: 'GET',    re: /^\/zcode\/plugins\/available$/ },
   { m: 'GET',    re: /^\/bots\/[\w-]+\/tools$/ },
   { m: 'PUT',    re: /^\/bots\/[\w-]+\/tools$/ },
+  // Final-answer classification (owner-review list 2026-12-13,
+  // docs/ANSWER_CLASSIFIER_PLAN.md §4): the phone's per-run answer/progress labels for
+  // visibility-first rendering — a cached read keyed by run id. A cache miss triggers ONE
+  // small classification model call host-side (chat content goes to the model provider
+  // for this feature; labels are cached on the laptop and every later request is free).
+  // Read-only, no audit. The existing GET /runs/:id rule above is anchored to the bare
+  // id and cannot match this path, and this rule is anchored to /classification exactly —
+  // every other /runs/:id/* subpath stays 403; /internal/* stays hard-404 below.
+  { m: 'GET', re: /^\/runs\/[\w-]+\/classification$/ },
 ];
 
 /** Remote GUI + app updates join in later phases; kept explicit here. */

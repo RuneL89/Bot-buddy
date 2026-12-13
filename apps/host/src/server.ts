@@ -10,6 +10,7 @@ import { type ServerResponse } from 'node:http';
 import { chromium } from 'playwright-core';
 import type { AuditEntry, ChatMessage } from '@botbuddy/shared';
 import { ApprovalManager, approvalTitle, BACKGROUND_ORIGINS, BACKGROUND_TTL_MS } from './approvals.js';
+import { classifyRunRows } from './answer-classifier.js';
 import { PairingBroker, hashToken } from './devices.js';
 import type { GoogleConnector } from './google.js';
 import type { GmailMessage } from './gmail-watch.js';
@@ -21,7 +22,7 @@ import { MessageSegmenter } from './segments.js';
 import { readPowerAndLock } from './system-info.js';
 import { PolicyEngine, type PolicyInput } from './policy.js';
 import { ZcodeRunner } from './runner.js';
-import { MESSAGE_PLACEHOLDER_TEXT, type Store } from './store.js';
+import { MESSAGE_PLACEHOLDER_TEXT, type RunClassificationEntry, type Store } from './store.js';
 import type { Vault } from './vault.js';
 import { RemoteControl, clickArgs, moveArgs, type RemoteFrame } from './remote.js';
 import { composePrompt, ensureBotWorkspace } from './workspace.js';
@@ -359,6 +360,8 @@ export class HostServer {
   private heartbeat: NodeJS.Timeout | null = null;
   // HW-8: desktop window focus, updated by /internal/desktop-foreground; exposed in /state.
   private desktopForeground = false;
+  // HW-24: per-process memo in front of run_classifications (DB) for hot re-serves.
+  private classificationMemo = new Map<string, { labels: RunClassificationEntry[]; model: string | null }>();
 
   constructor(private readonly deps: HostDeps) {
     this.store = deps.store;
@@ -1025,6 +1028,53 @@ export class HostServer {
     api.get('/runs/:id', async (req) => {
       const { id } = req.params as { id: string };
       return { run: this.store.getRun(id), events: this.store.listRunEvents(id) };
+    });
+
+    // HW-24: smart final-answer classification (docs/ANSWER_CLASSIFIER_PLAN.md §3.2–§3.3).
+    api.get('/runs/:id/classification', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const run = this.store.getRun(id);
+      if (!run) {
+        return reply.code(404).send({ error: 'run not found' });
+      }
+      if (run.status === 'running') {
+        return { status: 'unavailable' };
+      }
+
+      const memoHit = this.classificationMemo.get(id);
+      if (memoHit) {
+        log.debug({ runId: id, outcome: 'cache-hit' }, 'answer classification cache hit');
+        return { status: 'ready', labels: memoHit.labels, model: memoHit.model, cached: true };
+      }
+
+      const dbHit = this.store.getRunClassification(id);
+      if (dbHit) {
+        this.classificationMemo.set(id, { labels: dbHit.labels, model: dbHit.model });
+        log.debug({ runId: id, outcome: 'cache-hit' }, 'answer classification cache hit');
+        return { status: 'ready', labels: dbHit.labels, model: dbHit.model, cached: true };
+      }
+
+      const rows = this.store.listRunAssistantRows(id).filter((r) => !r.pending && !r.placeholder);
+      if (rows.length === 0) {
+        this.store.saveRunClassification(id, [], null);
+        this.classificationMemo.set(id, { labels: [], model: null });
+        return { status: 'ready', labels: [], model: null, cached: false };
+      }
+
+      const settingModel = this.store.getSetting<string | null>('classification.model', null);
+      const result = await classifyRunRows({
+        runId: id,
+        prompt: run.prompt ?? '',
+        rows,
+        settingModel,
+      });
+      if (result.status !== 'ready') {
+        return { status: 'unavailable' };
+      }
+
+      this.store.saveRunClassification(id, result.labels, result.model);
+      this.classificationMemo.set(id, { labels: result.labels, model: result.model });
+      return { status: 'ready', labels: result.labels, model: result.model, cached: false };
     });
 
     api.post('/runs/:id/cancel', async (req) => {

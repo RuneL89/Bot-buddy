@@ -475,6 +475,12 @@ The desktop has two moods and three animations, and all three are kept: the whol
 
 ## 7. Host changes
 
+> **Numbering note (added 2026-12-13, answer-classifier loop CU-13):** the HW id space
+> continues beyond this table — HW-1…HW-8 live here in §7; HW-9…HW-19 in
+> `docs/VAULT_PLAN.md` §12; HW-20…HW-22 in `docs/SKILLS_PHONE_PLAN.md` §9; **HW-23…HW-26
+> live in `docs/ANSWER_CLASSIFIER_PLAN.md` §9** (migration v6 + the classification
+> endpoint/client/tailnet rule). The split stands; prior IDs are never reused.
+
 All are additive; none changes the approval policy. Additions to the tailnet allowlist are limited to endpoints that cannot leak secrets or bypass approvals, and are listed for the owner's review.
 
 | ID | Change | Unblocks | Audit refs |

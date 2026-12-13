@@ -8,7 +8,20 @@ narrowed to **`choice` widgets only** (§2 D-CU-6, §4.2, §4.3, AC-CU-3/4, §9 
 Phase 0 — docs only; the build phase runs in parallel against rev 2 (W-M fix round,
 restage 22/1.3.1 — see §10.4). Owner-locked feature definition 2026-12-13 (16-question
 interview). This
-document is the law for every later implementer and the cold `canon-verifier`. Item IDs
+document is the law for every later implementer and the cold `canon-verifier`.
+
+> **Superseded in part (2026-12-13, answer-classifier loop — pointer note, release
+> phase; recorded per `docs/ANSWER_CLASSIFIER_PLAN.md` §2 D-AC-5):** §4.3's collapsed
+> layout ("all text collapses for ask-ending groups") and the §4.2/`splitFinalEarlier`
+> last-row heuristic are SUPERSEDED by `docs/ANSWER_CLASSIFIER_PLAN.md` §5 for groups
+> with a ready label set (label-driven fold: only `progress` rows collapse; answer rows
+> and choice-widget focus stay visible) and RETIRED ENTIRELY (everything renders
+> all-visible, no expander) for groups without labels. The card tables (§4.1), thinking
+> surfaces, notification snippet and every other CU item of this contract stand
+> unchanged; CU-07…CU-09 remain retired and are not reused (the answer-classifier phone
+> items are CU-10…CU-13).
+
+Item IDs
 (**CU-xx**) are stable — **never renumber**; partial deliveries are named, dropped items
 are recorded as deviations. **No new HW items: this loop has ZERO host changes** (locked
 decision D-CU-17); the HW numbering split (HW-1…HW-8 in `docs/MOBILE_UX_PLAN.md` §7;

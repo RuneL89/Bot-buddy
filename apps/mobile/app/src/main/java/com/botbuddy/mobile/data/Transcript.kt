@@ -26,6 +26,12 @@ data class RunOutcome(
     val steps: Int = 0,
     /** F-21: decisions answered during the run — the summary row's "· 1 ask". */
     val asks: Int = 0,
+    /**
+     * CU-10 (docs/ANSWER_CLASSIFIER_PLAN.md §5.1): the id of the run that finished, from
+     * the `run.finished` payload — the classification retry trigger (1) captures it so the
+     * just-finished run's group can be folded as soon as its labels land.
+     */
+    val runId: String = "",
 )
 
 /** Host `createdAt` values are ISO instants; anything unreadable means "time unknown". */
@@ -46,19 +52,22 @@ sealed interface TranscriptItem {
      * Consecutive assistant messages of one run, drawn as a single bubble with one mascot
      * (CHAT-01, REQ-01). [isLive] is true while any of its messages is still streaming.
      *
-     * CU-02 (docs/CHAT_UX_PLAN.md §4.1): closed groups carry the final/earlier split —
-     * [final] is the last settled assistant row (the answer) and [earlier] is every other
-     * row in original order (interim narration, trailing non-assistant rows). The split is
-     * precomputed here on every transcript recompute, which is what makes it retroactive
-     * for old chats with no migration (D-CU-13); the renderer uses it only when [isLive]
-     * is false — while a run streams, the group renders exactly as before.
+     * CU-11 (docs/ANSWER_CLASSIFIER_PLAN.md §5.2, superseding CU-02's final/earlier split):
+     * closed groups carry the LABEL-DRIVEN fold — [answerRows] are the rows that render
+     * visible (original order) and [progressRows] are the rows folded behind
+     * "▸ Earlier updates (N)" (original order). A fold exists ONLY when a ready label set
+     * says so (D-AC-1): until labels arrive — or on any classification failure — every
+     * non-placeholder row is an answer row and [progressRows] is empty. Missing/unknown
+     * labels bias to visible; placeholder rows are in neither list (sentinels are status,
+     * not updates — D-CU-8 carried forward). Live groups carry [answerRows] = all rows and
+     * an empty [progressRows] and render exactly as they stream.
      */
     data class AssistantGroup(
         val runId: String,
         val messages: List<ChatMessageUi>,
         val isLive: Boolean,
-        val final: ChatMessageUi,
-        val earlier: List<ChatMessageUi>,
+        val answerRows: List<ChatMessageUi>,
+        val progressRows: List<ChatMessageUi>,
     ) : TranscriptItem {
         override val key: String get() = "group-${messages.first().id}"
     }
@@ -91,7 +100,10 @@ sealed interface TranscriptItem {
  *    streaming tail merges into the run it belongs to;
  *  - a date separator precedes the first row of each new local day (CHAT-04);
  *  - a fresh run outcome renders one row after the last group — done with its duration,
- *    failure with a retry affordance, or the stopped marker (WORK-09, CHAT-12).
+ *    failure with a retry affordance, or the stopped marker (WORK-09, CHAT-12);
+ *  - a closed group folds `progress`-labeled rows per the run's ready classification
+ *    ([labels]: runId → messageId → "answer"|"progress"); without labels nothing folds
+ *    (CU-11, docs/ANSWER_CLASSIFIER_PLAN.md §5.2).
  *
  * Pure and cheap: a single pass building lists, safe to re-run on every streamed delta.
  */
@@ -101,6 +113,7 @@ fun buildTranscript(
     nowMs: Long = System.currentTimeMillis(),
     zone: ZoneId = ZoneId.systemDefault(),
     locale: Locale = Locale.getDefault(),
+    labels: Map<String, Map<String, String>> = emptyMap(),
 ): List<TranscriptItem> {
     val items = mutableListOf<TranscriptItem>()
     var open: MutableList<ChatMessageUi>? = null
@@ -111,13 +124,22 @@ fun buildTranscript(
         val group = open
         open = null
         if (group.isNullOrEmpty()) return
-        val split = splitFinalEarlier(group) ?: return
+        val live = group.any { it.pending }
+        // CU-11: the fold is label-driven (D-AC-2 — the retired splitFinalEarlier
+        // heuristic's replacement). Live groups keep every row as-is; a closed group
+        // folds only what a ready label set for its run marks `progress` — an absent set
+        // (never requested / loading / unavailable) leaves everything visible.
+        val (answerRows, progressRows) = if (live) {
+            group.toList() to emptyList()
+        } else {
+            foldByLabels(group, labels[group.first().runId].orEmpty())
+        }
         items += TranscriptItem.AssistantGroup(
             runId = group.first().runId,
             messages = group.toList(),
-            isLive = group.any { it.pending },
-            final = split.final,
-            earlier = split.earlier,
+            isLive = live,
+            answerRows = answerRows,
+            progressRows = progressRows,
         )
     }
 
@@ -194,37 +216,34 @@ private fun dayLabel(day: LocalDate, today: LocalDate, locale: Locale): String =
 }
 
 /**
- * One closed group's final/earlier split (CU-02, docs/CHAT_UX_PLAN.md §4.1): [final] is the
- * last row with `role == "assistant"`, not pending and not a placeholder — the run's answer,
- * and never a sentinel. [earlier] is every OTHER row of the group in original order,
- * including trailing non-assistant rows (the host writes system rows like
- * "Owner follow-ups delivered" after the answer) — D-CU-5's "all others are earlier".
+ * CU-11's pure label-driven fold (docs/ANSWER_CLASSIFIER_PLAN.md §5.2, D-AC-2 — the retired
+ * `splitFinalEarlier` last-row heuristic's replacement): over one closed group's rows and
+ * its run's ready label map (messageId → label), [answerRows] are everything not labeled
+ * `progress` (original order) and [progressRows] the rows that fold behind
+ * "▸ Earlier updates (N)" (original order).
  *
- * Pure over the `/messages` rows, so it re-derives on every transcript recompute: old
- * chats re-render collapsed on open with no migration and no stored flag (D-CU-13).
- * Failure rows are ordinary settled assistant rows, so `Run failed: …` IS the final row
- * and is never hidden behind the expander (D-CU-8).
+ * Visibility bias everywhere (D-AC-1/D-AC-3): a row with a missing or unknown label entry
+ * is VISIBLE — the expander exists only when a ready label set explicitly says `progress`,
+ * and an empty label map (never requested / loading / unavailable) folds nothing.
+ * Placeholder rows never render and never count in either list (D-CU-8 carried forward;
+ * the host never labels them either) — they leave `messages` for this partition only, so
+ * N = progressRows.size is exactly the rows hidden. Trailing non-assistant rows (rare host
+ * system rows like "Owner follow-ups delivered", server.ts resume notices) carry no label
+ * and ride visible with [answerRows] — the bias default. Failure rows are ordinary rows:
+ * before labels land they are visible like everything else.
+ *
+ * Pure over the `/messages` rows, so it re-derives on every transcript recompute — old
+ * chats re-render the moment their labels arrive, with no migration and no stored flag.
  */
-data class FinalEarlier(val final: ChatMessageUi, val earlier: List<ChatMessageUi>)
-
-fun splitFinalEarlier(messages: List<ChatMessageUi>): FinalEarlier? {
-    if (messages.isEmpty()) return null
-    val finalIndex = messages.indexOfLast { it.role == "assistant" && !it.pending && !isPlaceholderRow(it) }
-    if (finalIndex < 0) {
-        // Degenerate carve (§4.1/D-CU-8): a group with no settled assistant row (e.g. a
-        // sentinel-only closed group) keeps today's shape — the last row stands alone as
-        // final and nothing goes to the expander.
-        return FinalEarlier(final = messages.last(), earlier = emptyList())
-    }
-    val earlier = messages.filterIndexed { index, _ -> index != finalIndex }
-    return FinalEarlier(final = messages[finalIndex], earlier = earlier)
+fun foldByLabels(
+    rows: List<ChatMessageUi>,
+    labels: Map<String, String>,
+): Pair<List<ChatMessageUi>, List<ChatMessageUi>> {
+    val renderable = rows.filterNot { isPlaceholderRow(it) }
+    val progress = renderable.filter { labels[it.id] == "progress" }
+    val answer = renderable.filterNot { labels[it.id] == "progress" }
+    return answer to progress
 }
-
-/**
- * Rows that actually render (D-CU-8/D-CU-15): placeholder rows are excluded from the
- * expander's count, so "Earlier updates (N)" never counts a sentinel. Counted, never guessed.
- */
-fun visibleRowCount(messages: List<ChatMessageUi>): Int = messages.count { !isPlaceholderRow(it) }
 
 /**
  * The widget type that counts as a genuine DECISION ask (§4.2 as amended, fix rounds 2-3):
@@ -235,6 +254,14 @@ fun visibleRowCount(messages: List<ChatMessageUi>): Int = messages.count { !isPl
  * chip buttons. A chips row never ends a run as an ask on its own.
  */
 const val ASK_WIDGET_TYPE = "choice"
+
+/**
+ * True when a parsed `bb-widget` segment is the ask kind ([ASK_WIDGET_TYPE]) — the lift
+ * rule of D-AC-5: only CHOICE widgets render as the focus below the visible rows;
+ * chips/products/places/order-status/image/link stay inline in their rows (answer content,
+ * never ask triggers). Same kit resolver as [askWidgetFence].
+ */
+fun isAskWidget(widget: JSONObject): Boolean = inferWidgetType(widget) == ASK_WIDGET_TYPE
 
 /**
  * True when [content] carries a `bb-widget` fence of the ask kind ([ASK_WIDGET_TYPE]).
@@ -249,20 +276,25 @@ const val ASK_WIDGET_TYPE = "choice"
 fun askWidgetFence(content: String): Boolean {
     for (match in WIDGET_RE.findAll(content)) {
         val json = runCatching { JSONObject(match.groupValues[1].trim()) }.getOrNull() ?: continue
-        if (inferWidgetType(json) == ASK_WIDGET_TYPE) return true
+        if (isAskWidget(json)) return true
     }
     return false
 }
 
 /**
- * The ask-ending heuristic (CU-02, docs/CHAT_UX_PLAN.md §4.2 as amended by the owner-UAT
- * fix round 2): a closed group ENDED by handing the owner something to act on when EITHER
- * its final row carries an ASK widget fence ([askWidgetFence] — `choice` only; chips/
- * products/… are answer content and never trigger it on their own) OR a pending
- * approval/vault request exists for this run at finish ([askRunIds] holds the run ids of
- * the pending asks, collected in ChatScreen; blank-runId cards never enter the set because
- * they cannot be attributed to a run). Pure — the layout it drives is derived, never
- * persisted, so the group re-renders per the plain rule once the ask resolves.
+ * The ask-focus rule, re-based to the group's VISIBLE rows (CU-12, D-AC-5 — supersedes
+ * CU-02's final-row heuristic, which the retired `isAskEnding` carried): a closed group
+ * ended by handing the owner something to act on when EITHER any of its ANSWER rows
+ * carries an ask widget fence ([askWidgetFence] — `choice` only; chips/products/… are
+ * answer content and never trigger it on their own; fences inside folded [progressRows]
+ * never fire — folded widgets render dimmed in the expander, never as focus) OR a pending
+ * approval/vault request exists for this run ([askRunIds] holds the run ids of the pending
+ * asks, collected in ChatScreen; blank-runId cards never enter the set because they cannot
+ * be attributed to a run). Generalized from "the final row" to ANY answer row: a choice
+ * the model asked mid-answer is still the thing the eye should land on. Only `progress`
+ * rows collapse; answer text stays visible above the lifted widget in every state. Pure —
+ * the layout it drives is derived, never persisted.
  */
-fun isAskEnding(finalRowContent: String, runId: String, askRunIds: Set<String>): Boolean =
-    askWidgetFence(finalRowContent) || (runId.isNotBlank() && runId in askRunIds)
+fun isAskEndingGroup(group: TranscriptItem.AssistantGroup, askRunIds: Set<String>): Boolean =
+    group.answerRows.any { askWidgetFence(it.content) } ||
+        (group.runId.isNotBlank() && group.runId in askRunIds)

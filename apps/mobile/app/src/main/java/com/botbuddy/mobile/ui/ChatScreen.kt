@@ -118,12 +118,14 @@ import com.botbuddy.mobile.data.TranscriptItem
 import com.botbuddy.mobile.data.VaultRequestsStore
 import com.botbuddy.mobile.data.THINKING_CAP_CHARS
 import com.botbuddy.mobile.data.WIDGET_RE
-import com.botbuddy.mobile.data.isAskEnding
+import com.botbuddy.mobile.data.isAskEndingGroup
+import com.botbuddy.mobile.data.isAskWidget
 import com.botbuddy.mobile.data.isHighStakes
 import com.botbuddy.mobile.data.needsYouCount
 import com.botbuddy.mobile.data.attachmentLimitReason
 import com.botbuddy.mobile.data.buildTranscript
 import com.botbuddy.mobile.data.chipLineLabel
+import com.botbuddy.mobile.data.ClassificationState
 import com.botbuddy.mobile.data.duplicateTitles
 import com.botbuddy.mobile.data.filterModelOptions
 import com.botbuddy.mobile.data.filterSessions
@@ -143,7 +145,6 @@ import com.botbuddy.mobile.data.resolveActiveBotId
 import com.botbuddy.mobile.data.sentTimeHeader
 import com.botbuddy.mobile.data.sessionRelativeTime
 import com.botbuddy.mobile.data.thinkingChipVisible
-import com.botbuddy.mobile.data.visibleRowCount
 import com.botbuddy.mobile.ui.theme.CoralDeep
 import com.botbuddy.mobile.ui.theme.Danger
 import com.botbuddy.mobile.ui.theme.success
@@ -295,10 +296,20 @@ fun ChatScreen(
     val askRunIds = remember(pendingCards, vaultPending) {
         (pendingCards.map { it.runId } + vaultPending.map { it.runId }).filter { it.isNotBlank() }.toSet()
     }
+    // CU-10 (docs/ANSWER_CLASSIFIER_PLAN.md §5.1): the per-run classification cache — the
+    // transcript reads it as an input so label arrival recomposes the fold (§5.2).
+    val classifications by chat.classifications.collectAsState()
     // R1-01: the desktop-shaped transcript. Recomputed per delta — buildTranscript is a
-    // single pure list pass, cheap enough to run on every streamed token. The final/earlier
-    // split is part of that recompute, which is what makes it retroactive for old chats.
-    val transcript = remember(messages, outcome, askRunIds) { buildTranscript(messages, outcome) }
+    // single pure list pass, cheap enough to run on every streamed token. The label-driven
+    // fold (CU-11) is part of that recompute, which is what makes it retroactive for old
+    // chats: the fold appears the moment a run's ready labels land, and disappears
+    // (everything visible) whenever labels are absent, loading or unavailable (D-AC-1).
+    val transcript = remember(messages, outcome, askRunIds, classifications) {
+        val labels = classifications.mapNotNull { (runId, state) ->
+            (state as? ClassificationState.Ready)?.labels?.let { runId to it }
+        }.toMap()
+        buildTranscript(messages, outcome, labels = labels)
+    }
     val streaming = messages.any { it.role == "assistant" && it.pending }
     // The happy hold expires on its own; one delayed tick flips the mood back to idle
     // instead of a polling loop recomposing the whole screen.
@@ -447,6 +458,39 @@ fun ChatScreen(
             }.getOrNull()
             chat.onThinkingProbed(runId, body)
             thinkingFetchInFlight.remove(runId)
+        }
+    }
+
+    /**
+     * CU-10 lazy classification (§5.1): one `GET /runs/<id>/classification` per DUE runId,
+     * on IO — the same shape as [fetchThinkingHistory] (screen owns api + scope; the store
+     * owns state, parsing and dedupe). The store's claim/epoch gate decides "due"; any
+     * failure (exception, non-2xx → null body) publishes Unavailable and every row stays
+     * visible (D-AC-1: never hide on failure), retrying on the next chat open, run
+     * finish or reconnect.
+     */
+    fun requestClassification(runId: String) {
+        if (!chat.claimClassification(runId)) return
+        scope.launch {
+            try {
+                val body = runCatching {
+                    withContext(Dispatchers.IO) { api.request("/runs/$runId/classification") }
+                }.getOrNull()
+                chat.onClassification(runId, body)
+            } finally {
+                chat.releaseClassification(runId)
+            }
+        }
+    }
+
+    // CU-10 retry trigger (3): an SSE reconnect resets every Unavailable run to absent —
+    // one attempt per reconnect. classifyRound re-drives the closed groups' fetch effects
+    // below (§5.3 "reconnects re-drive it"); the claim gate keeps it to one fetch per run.
+    var classifyRound by remember { mutableIntStateOf(0) }
+    LaunchedEffect(conn.live) {
+        if (conn.live) {
+            chat.onReconnected()
+            classifyRound += 1
         }
     }
 
@@ -876,11 +920,12 @@ fun ChatScreen(
                     is TranscriptItem.UserMessage -> UserBubble(item.message, onToast = onToast)
                     is TranscriptItem.AssistantGroup -> {
                         val live = item.key == liveGroupKey
-                        // CU-02/03: the ask-ending layout is derived per render — a widget
-                        // fence in the final row or a pending ask for this run's id flips the
-                        // group's narration behind the expander and puts the widget/ask in
-                        // focus. Live groups never collapse.
-                        val askFocus = !item.isLive && isAskEnding(item.final.content, item.runId, askRunIds)
+                        // CU-12 (D-AC-5): the ask-focus layout is derived per render from the
+                        // group's VISIBLE rows — a choice fence in any answer row (or a
+                        // pending ask for this run's id) lifts the choice widget below the
+                        // visible rows as the focus; only progress rows ever collapse. Live
+                        // groups never collapse and never lift.
+                        val askFocus = !item.isLive && isAskEndingGroup(item, askRunIds)
                         // CU-04: the live "Thinking…" bubble rides the group whose run is
                         // streaming reasoning; the finished chip uses the probe rule (§5.3).
                         val thinkingBuffer = thinkingBuffers[item.runId].orEmpty()
@@ -905,6 +950,10 @@ fun ChatScreen(
                                 thinkingChipVisible(thinkingBuffer, item.runId, thinkingProbed),
                             onOpenThinking = { thinkingOpen = item.runId },
                             onProbeThinking = { fetchThinkingHistory(item.runId) },
+                            // CU-11 fetch hook (§5.3): closed groups lazily ask the host for
+                            // their label set; classifyRound re-drives after a reconnect.
+                            onClassify = { requestClassification(item.runId) },
+                            classifyRound = classifyRound,
                             onWidgetSend = { text -> setComposer(text); doSend(interrupt = true) },
                             onOpenFile = { previewPath = it },
                             onToast = onToast,
@@ -1624,14 +1673,18 @@ private fun UserBubble(message: ChatMessageUi, onToast: (String) -> Unit) {
  * free to use the full bubble width (CHAT-15). Below the bubble: the run's tool-call chip
  * line (R1-09) and the "Done" exit for text-selection mode.
  *
- * CU-03 (docs/CHAT_UX_PLAN.md §4.3): a CLOSED group collapses its interim narration behind
- * an "▸ Earlier updates (N)" expander above the final bubble (collapsed default, state per
- * group via rememberSaveable — the item key scopes it); the final row is the answer bubble.
- * Ask-ending groups (D-CU-6/7) collapse ALL text rows and put the final row's widget cards
- * below the expander as the focus — a pending ask keeps its own pinned surface above the
- * composer and is never re-rendered here. Live groups render exactly as before (§4.4).
- * The expander lives INSIDE this one transcript item, so item keys, the follow effects and
- * the "↓ New messages" pill are untouched — expanding changes one item's height only (§4.5).
+ * CU-11 (docs/ANSWER_CLASSIFIER_PLAN.md §5.3, superseding CU-03's final/earlier expander):
+ * a CLOSED group renders its [TranscriptItem.AssistantGroup.answerRows] visible through the
+ * same segment path as the live bubble. The "▸ Earlier updates (N)" expander exists ONLY
+ * when a ready label set folded [TranscriptItem.AssistantGroup.progressRows] — before
+ * labels arrive, and on any classification failure, every row is visible and there is no
+ * expander (D-AC-1 visibility-first). Collapsed default, state per group via
+ * rememberSaveable (the item key + labels-presence scope it). Ask-focus groups (CU-12,
+ * D-AC-5) keep their answer text visible and render the group's CHOICE widget(s) once
+ * below the visible rows as the focus — a pending ask keeps its own pinned surface above
+ * the composer and is never re-rendered here. Live groups render exactly as before. The
+ * expander lives INSIDE this one transcript item, so item keys, the follow effects and
+ * the "↓ New messages" pill are untouched — expanding changes one item's height only.
  */
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -1644,7 +1697,8 @@ private fun AssistantGroupRow(
     // on it…" sentinel would be a third working indicator saying nothing new, so it is
     // not drawn until real text streams (the blinking cursor takes over from there).
     suppressPlaceholder: Boolean = false,
-    // CU-02/03: this closed group ended by handing the owner a widget/ask (D-CU-6).
+    // CU-12: this closed group ended by handing the owner a choice widget/ask (D-AC-5) —
+    // answer text stays visible, the choice widget lifts below it as the focus.
     askFocus: Boolean = false,
     // CU-04: the live "Thinking…" bubble (this run is streaming reasoning) …
     thinkingActive: Boolean = false,
@@ -1653,6 +1707,12 @@ private fun AssistantGroupRow(
     thinkingChip: Boolean = false,
     onOpenThinking: () -> Unit = {},
     onProbeThinking: () -> Unit = {},
+    // CU-11 fetch hook (§5.3): lazily asks the host for this run's label set. Fired from
+    // a LaunchedEffect whenever the group enters the closed layout.
+    onClassify: () -> Unit = {},
+    // CU-10: bumped per SSE reconnect — re-drives the fetch effect so Unavailable runs
+    // get their one-per-reconnect retry; the store's claim gate keeps it idempotent.
+    classifyRound: Int = 0,
     onWidgetSend: (String) -> Unit,
     onOpenFile: (String) -> Unit,
     onToast: (String) -> Unit,
@@ -1696,28 +1756,36 @@ private fun AssistantGroupRow(
     val streamingCursor = group.isLive && tail != null && tail.pending &&
         !tail.placeholder && !isPlaceholder(true, tail.content)
 
-    // ---- CU-02/03: the closed group's final/earlier pieces (§4.3) ----
-    // The final bubble renders ONLY the final row; the earlier rows render inside the
-    // expander (dimmed, original order, placeholder suppression included — sentinel rows
-    // are dropped entirely, they are status not narration).
-    val finalSegments = remember(group.key, group.final) { splitContent(group.final.content) }
-    val earlierSegments = remember(group.key, group.earlier) {
-        splitContent(group.earlier.joinToString("\n\n") { it.content })
+    // ---- CU-11: the closed group's label-driven fold pieces (§5.2/§5.3) ----
+    // The visible answer rows render as one bubble through the same segment path; the
+    // expander renders ONLY the progress rows the ready labels folded (dimmed, original
+    // order, placeholder suppression included — the fold already excluded sentinel rows,
+    // this mirrors the old segment-level belt-and-braces). With no fold, both lists
+    // collapse to "everything visible" and the expander never renders (D-AC-1).
+    val answerSegments = remember(group.key, group.answerRows) {
+        splitContent(group.answerRows.joinToString("\n\n") { it.content })
             .filterNot { it.widget == null && isPlaceholder(pending = false, content = it.text) }
     }
-    // Ask-ending: ALL text collapses (final included) — the final row's widget segments are
-    // left OUT of the expanded content because they render below as the focus; a widget is
-    // never duplicated into two surfaces (D-CU-7, AC-CU-3).
-    val askExpandedSegments = remember(earlierSegments, finalSegments) {
-        earlierSegments + finalSegments.filter { it.widget == null }
+    val progressSegments = remember(group.key, group.progressRows) {
+        splitContent(group.progressRows.joinToString("\n\n") { it.content })
+            .filterNot { it.widget == null && isPlaceholder(pending = false, content = it.text) }
     }
-    // N counts the message rows actually hidden inside the expander at this moment
-    // (D-CU-15): placeholders excluded; ask-ending adds the final row it swallowed.
-    val expanderCount = visibleRowCount(group.earlier) +
-        (if (askFocus && visibleRowCount(listOf(group.final)) > 0) 1 else 0)
-    // D-CU-14: collapsed by default; the transcript's item key scopes the state across
-    // reloads and tab switches inside the shell's SaveableStateProvider.
-    var earlierOpen by rememberSaveable(key = "${group.key}-earlier-open") { mutableStateOf(false) }
+    // Ask-focus lift (CU-12, D-AC-5): only CHOICE widget segments move out of the answer
+    // bubble to render once below the visible rows; the rows' text segments stay visible
+    // (no duplication — a widget is never in two surfaces). Chips/products/… stay inline
+    // (answer content, never ask triggers); progressRows' widgets never lift.
+    val askLiftedSegments = remember(answerSegments) {
+        answerSegments.filter { it.widget != null && isAskWidget(it.widget) }
+    }
+    val answerInlineSegments = remember(answerSegments, askLiftedSegments) {
+        answerSegments.filterNot { it in askLiftedSegments }
+    }
+    // D-CU-14: collapsed by default. The key carries the labels-presence (dispatch note on
+    // §5.3): when a fold arrives on a refetch, the state re-scopes and re-collapses —
+    // placement, counting and wording are unchanged.
+    var earlierOpen by rememberSaveable(key = "${group.key}-earlier-open-${group.progressRows.isNotEmpty()}") {
+        mutableStateOf(false)
+    }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -1777,29 +1845,39 @@ private fun AssistantGroupRow(
                             }
                         }
                     } else {
-                        // ---- closed group: expander above the final bubble (CU-03) ----
-                        if (expanderCount > 0) {
-                            // The header carries the long-press menu in the ask-ending layout
-                            // (there is no final bubble to long-press); the menu itself still
-                            // operates on the full group content regardless of collapse state.
+                        // CU-11 fetch hook (§5.3): fires whenever this group enters the closed
+                        // layout — the run just finished, the item re-entered composition (a
+                        // chat revisit), or a reconnect bumped classifyRound. The store's
+                        // claim/dedupe makes repeat fires no-ops: one lazy request per
+                        // trigger, never a retry loop (§5.1).
+                        LaunchedEffect(group.runId, classifyRound) { onClassify() }
+                        // ---- closed group: expander above the visible answer rows (CU-11) ----
+                        // The expander exists ONLY when a ready label set folded progress rows
+                        // (D-AC-1): before labels arrive, and on any classification failure,
+                        // progressRows is empty and this renders nothing at all.
+                        if (group.progressRows.isNotEmpty()) {
+                            // The header carries the long-press menu only when no visible
+                            // answer bubble exists to carry it (a pure-widget ask focus);
+                            // the menu itself operates on the full group content.
                             EarlierUpdatesHeader(
-                                count = expanderCount,
+                                count = group.progressRows.size,
                                 expanded = earlierOpen,
                                 onToggle = { earlierOpen = !earlierOpen },
-                                onLongPress = if (askFocus) {
+                                onLongPress = if (askFocus && answerInlineSegments.isEmpty()) {
                                     { menuOpen = true }
                                 } else {
                                     null
                                 },
                             )
                             if (earlierOpen) {
-                                // Expanded: the hidden rows render dimmed, original order, same
-                                // segment path — no streaming cursor (the group is closed).
+                                // Expanded: the folded rows render dimmed, original order,
+                                // same segment path — no streaming cursor (the group is
+                                // closed); their widgets stay inside, never lifting.
                                 Box(modifier = Modifier.padding(top = 2.dp)) {
                                     AssistantBubble(textMax = textMax, onLongPress = {}, dimmed = true) {
-                                        val expandedContent: @Composable () -> Unit = {
+                                        val progressContent: @Composable () -> Unit = {
                                             GroupSegmentList(
-                                                segments = if (askFocus) askExpandedSegments else earlierSegments,
+                                                segments = progressSegments,
                                                 groupIsLive = false,
                                                 liveModifier = Modifier,
                                                 showCursor = false,
@@ -1809,30 +1887,21 @@ private fun AssistantGroupRow(
                                                 online = online,
                                             )
                                         }
-                                        if (selecting) SelectionContainer(content = expandedContent) else expandedContent()
+                                        if (selecting) SelectionContainer(content = progressContent) else progressContent()
                                     }
                                 }
                             }
                         }
-                        if (askFocus) {
-                            // Ask-ending focus: the final row's widget card(s) render expanded,
-                            // below the expander — the first thing the eye lands on. The pending
-                            // ask itself stays on its pinned surface above the composer; nothing
-                            // is drawn for it here (D-CU-7).
-                            for (segment in finalSegments) {
-                                segment.widget?.let { json ->
-                                    WidgetCard(json, onWidgetSend, onToast, api = api, online = online)
-                                }
-                            }
-                        } else if (finalSegments.isNotEmpty()) {
-                            // Non-ask-ending: the final bubble is the answer. The long-press
-                            // menu stays attached here and operates on the FULL group content
-                            // regardless of collapse state (§4.3).
+                        // The visible answer rows, in order, through the same segment path
+                        // as the live bubble (§5.3). The long-press menu stays attached here
+                        // and operates on the FULL group content regardless of collapse (§4.3).
+                        val inlineSegments = if (askFocus) answerInlineSegments else answerSegments
+                        if (inlineSegments.isNotEmpty()) {
                             Box {
                                 AssistantBubble(textMax = textMax, onLongPress = { menuOpen = true }) {
-                                    val finalContent: @Composable () -> Unit = {
+                                    val answerContent: @Composable () -> Unit = {
                                         GroupSegmentList(
-                                            segments = finalSegments,
+                                            segments = inlineSegments,
                                             groupIsLive = false,
                                             liveModifier = Modifier,
                                             showCursor = false,
@@ -1842,7 +1911,7 @@ private fun AssistantGroupRow(
                                             online = online,
                                         )
                                     }
-                                    if (selecting) SelectionContainer(content = finalContent) else finalContent()
+                                    if (selecting) SelectionContainer(content = answerContent) else answerContent()
                                 }
                                 GroupLongPressMenu(
                                     expanded = menuOpen,
@@ -1854,6 +1923,18 @@ private fun AssistantGroupRow(
                                     onToggleSelecting = { selecting = !selecting },
                                     onToast = onToast,
                                 )
+                            }
+                        }
+                        if (askFocus) {
+                            // Ask-focus (CU-12, D-AC-5): the group's CHOICE widget(s) render
+                            // ONCE below the visible rows — the first thing the eye lands on;
+                            // the answer rows' text stays visible above. The pending ask
+                            // itself stays on its pinned surface above the composer; nothing
+                            // is drawn for it here (D-CU-7).
+                            for (segment in askLiftedSegments) {
+                                segment.widget?.let { json ->
+                                    WidgetCard(json, onWidgetSend, onToast, api = api, online = online)
+                                }
                             }
                         }
                     }
@@ -2014,9 +2095,10 @@ private fun GroupLongPressMenu(
 }
 
 /**
- * CU-03 expander header (D-CU-14): "▸ Earlier updates (N)" ABOVE the final bubble,
- * collapsed by default, ≥ 48 dp tap target. N is counted, never guessed (D-CU-15).
- * In the ask-ending layout this row also carries the long-press menu.
+ * CU-03 expander header (D-CU-14), now fed by the CU-11 label fold: "▸ Earlier updates (N)"
+ * ABOVE the visible answer rows, collapsed by default, ≥ 48 dp tap target. N is the fold's
+ * progressRows.size — counted, never guessed (D-CU-15). The header carries the long-press
+ * menu only when no visible answer bubble exists to carry it (a pure-widget ask focus).
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable

@@ -570,3 +570,100 @@ describe('skills + plugins device routes (HW-20/HW-21)', () => {
     store.close();
   });
 });
+
+// Final-answer classification (owner-review list 2026-12-13,
+// docs/ANSWER_CLASSIFIER_PLAN.md §4): the ONE new tailnet rule GET /runs/:id/classification.
+// The positive case below rides the cache-hit path only (saveRunClassification first), so
+// the provider config is never read and this file needs no BOTBUDDY_ZCODE_DIR fixture.
+describe('run classification device route (HW-26)', () => {
+  function seedClassifiedRun(store: Store) {
+    const bot = store.createBot({ slug: 'classify-bot', name: 'Buddy', workspacePath: 'C:\\tmp' });
+    const session = store.createSession(bot.id, 'Classify');
+    const run = store.createRun({ sessionId: session.id, botId: bot.id, mode: 'chat', prompt: 'test request' });
+    store.updateRun(run.id, { status: 'completed', endedAt: new Date().toISOString() });
+    const row1 = store.insertMessage({ sessionId: session.id, role: 'assistant', content: 'first' });
+    const row2 = store.insertMessage({ sessionId: session.id, role: 'assistant', content: 'second' });
+    const row3 = store.insertMessage({ sessionId: session.id, role: 'assistant', content: 'third' });
+    for (const row of [row1, row2, row3]) store.updateMessage(row.id, row.content, false);
+    return { runId: run.id, rows: [row1, row2, row3] };
+  }
+
+  it('admits the cache-hit positive with the exact ready shape (messageId-keyed, rowid order)', async () => {
+    const store = tempStore();
+    const server = tempServer(store);
+    const tailnet = tailnetOf(server, store);
+    const device = store.createDevice({ name: 'Test Phone', tokenHash: hashToken('devtoken') });
+    const headers = { authorization: 'Bearer devtoken', 'x-bb-device': device.id };
+    const { runId, rows } = seedClassifiedRun(store);
+
+    store.saveRunClassification(
+      runId,
+      [
+        { messageId: rows[0].id, label: 'progress' },
+        { messageId: rows[1].id, label: 'answer' },
+        { messageId: rows[2].id, label: 'answer' },
+      ],
+      'prov-a/m1',
+    );
+
+    const res = await tailnet.inject({ method: 'GET', url: `/runs/${runId}/classification`, headers });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(Object.keys(body).sort()).toEqual(['cached', 'labels', 'model', 'status']);
+    expect(body.status).toBe('ready');
+    expect(body.cached).toBe(true);
+    expect(body.model).toBe('prov-a/m1');
+    // Rowid order preserved; keyed by messageId only — no `n` indices anywhere.
+    expect(body.labels).toEqual([
+      { messageId: rows[0].id, label: 'progress' },
+      { messageId: rows[1].id, label: 'answer' },
+      { messageId: rows[2].id, label: 'answer' },
+    ]);
+    for (const entry of body.labels as any[]) {
+      expect(Object.keys(entry).sort()).toEqual(['label', 'messageId']);
+    }
+
+    // Bare-id regression pin: the pre-existing bare-id rule stays unbroken.
+    const bare = await tailnet.inject({ method: 'GET', url: `/runs/${runId}`, headers });
+    expect(bare.statusCode).toBe(200);
+
+    // Query-string pin: the matcher strips it before testing.
+    const withQuery = await tailnet.inject({
+      method: 'GET',
+      url: `/runs/${runId}/classification?x=1`,
+      headers,
+    });
+    expect(withQuery.statusCode).toBe(200);
+    expect(withQuery.json().status).toBe('ready');
+
+    await server.app.close();
+    await tailnet.close();
+    store.close();
+  });
+
+  it('holds every near-miss at the allowlist (403), never at a handler', async () => {
+    const store = tempStore();
+    const server = tempServer(store);
+    const tailnet = tailnetOf(server, store);
+    const device = store.createDevice({ name: 'Test Phone', tokenHash: hashToken('devtoken') });
+    const headers = { authorization: 'Bearer devtoken', 'x-bb-device': device.id };
+    const { runId } = seedClassifiedRun(store);
+
+    const refused: Array<[string, string]> = [
+      ['POST', `/runs/${runId}/classification`],
+      ['PUT', `/runs/${runId}/classification`],
+      ['DELETE', `/runs/${runId}/classification`],
+      ['GET', `/runs/${runId}/classification/extra`],
+      ['GET', `/runs/${runId}/events`],
+      ['GET', `/runs/${runId}/labels`],
+    ];
+    for (const [method, url] of refused) {
+      const res = await tailnet.inject({ method, url, headers });
+      expect(res.statusCode, `${method} ${url}`).toBe(403);
+    }
+
+    await server.app.close();
+    await tailnet.close();
+    store.close();
+  });
+});

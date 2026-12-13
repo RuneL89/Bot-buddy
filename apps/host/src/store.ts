@@ -183,6 +183,19 @@ CREATE TABLE IF NOT EXISTS process_registry (
 );
 `;
 
+export type RunClassificationLabel = 'answer' | 'progress';
+
+export interface RunClassificationEntry {
+  messageId: string;
+  label: RunClassificationLabel;
+}
+
+export interface RunClassificationRecord {
+  labels: RunClassificationEntry[];
+  model: string | null;
+  createdAt: string;
+}
+
 export class Store {
   readonly db: DatabaseSync;
   readonly ftsEnabled: boolean;
@@ -255,6 +268,22 @@ export class Store {
         }
       }
       this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (5, ?)').run(nowIso());
+    }
+    const v6 = this.db.prepare('SELECT version FROM schema_migrations WHERE version = 6').get() as
+      | { version: number }
+      | undefined;
+    if (!v6) {
+      // v6: smart final-answer classification cache (docs/ANSWER_CLASSIFIER_PLAN.md §3.1) —
+      // one cached label set per run_id, persisted forever, served free to all clients.
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS run_classifications (
+          run_id TEXT PRIMARY KEY,
+          labels_json TEXT NOT NULL,
+          model TEXT,
+          created_at TEXT NOT NULL
+        );
+      `);
+      this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (6, ?)').run(nowIso());
     }
   }
 
@@ -440,6 +469,68 @@ export class Store {
       queued: Boolean(r.queued),
       placeholder: r.content === MESSAGE_PLACEHOLDER_TEXT,
     }));
+  }
+
+  listRunAssistantRows(runId: string): ChatMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE run_id = ? AND role = 'assistant' ORDER BY rowid ASC")
+      .all(runId) as any[];
+    return rows.map((r) => ({
+      id: r.id,
+      sessionId: r.session_id,
+      role: r.role,
+      content: r.content,
+      createdAt: r.created_at,
+      runId: r.run_id ?? undefined,
+      pending: Boolean(r.pending),
+      queued: Boolean(r.queued),
+      placeholder: r.content === MESSAGE_PLACEHOLDER_TEXT,
+    }));
+  }
+
+  getRunClassification(runId: string): RunClassificationRecord | undefined {
+    const row = this.db
+      .prepare('SELECT labels_json, model, created_at FROM run_classifications WHERE run_id = ?')
+      .get(runId) as { labels_json: string; model: string | null; created_at: string } | undefined;
+    if (!row) return undefined;
+    try {
+      const parsed = JSON.parse(row.labels_json);
+      if (!Array.isArray(parsed)) return undefined;
+      const labels: RunClassificationEntry[] = [];
+      for (const item of parsed) {
+        if (
+          !item ||
+          typeof item !== 'object' ||
+          typeof item.messageId !== 'string' ||
+          (item.label !== 'answer' && item.label !== 'progress')
+        ) {
+          return undefined;
+        }
+        labels.push({ messageId: item.messageId, label: item.label });
+      }
+      return {
+        labels,
+        model: typeof row.model === 'string' ? row.model : null,
+        createdAt: row.created_at,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  saveRunClassification(runId: string, labels: RunClassificationEntry[], model: string | null): void {
+    const labelsJson = canonicalJson(labels);
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO run_classifications (run_id, labels_json, model, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(run_id) DO UPDATE SET
+           labels_json = excluded.labels_json,
+           model = excluded.model,
+           created_at = excluded.created_at`,
+      )
+      .run(runId, labelsJson, model, ts);
   }
 
   // ---------- runs / events ----------
