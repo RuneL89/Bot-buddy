@@ -20,10 +20,10 @@ android {
         applicationId = "com.botbuddy.mobile"
         minSdk = 34
         targetSdk = 35
-        // Skills & plugins on the phone (docs/SKILLS_PHONE_PLAN.md SP-07): released
-        // 1.1.0 stays code 19.
-        versionCode = 20
-        versionName = "1.2.0"
+        // Chat UX on the phone (docs/CHAT_UX_PLAN.md CU-06): released 1.2.0 stays
+        // code 20.
+        versionCode = 21
+        versionName = "1.3.0"
     }
 
     signingConfigs {

@@ -42,6 +42,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -92,6 +93,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
@@ -114,6 +116,9 @@ import com.botbuddy.mobile.data.SessionUi
 import com.botbuddy.mobile.data.ToolCallUi
 import com.botbuddy.mobile.data.TranscriptItem
 import com.botbuddy.mobile.data.VaultRequestsStore
+import com.botbuddy.mobile.data.THINKING_CAP_CHARS
+import com.botbuddy.mobile.data.WIDGET_RE
+import com.botbuddy.mobile.data.isAskEnding
 import com.botbuddy.mobile.data.isHighStakes
 import com.botbuddy.mobile.data.needsYouCount
 import com.botbuddy.mobile.data.attachmentLimitReason
@@ -130,12 +135,15 @@ import com.botbuddy.mobile.data.groupSessionsByDate
 import com.botbuddy.mobile.data.humaniseToolName
 import com.botbuddy.mobile.data.isPlaceholder
 import com.botbuddy.mobile.data.isOpen
+import com.botbuddy.mobile.data.latestSentencePreview
 import com.botbuddy.mobile.data.mascotMoodFor
 import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.parseModelOptions
 import com.botbuddy.mobile.data.resolveActiveBotId
 import com.botbuddy.mobile.data.sentTimeHeader
 import com.botbuddy.mobile.data.sessionRelativeTime
+import com.botbuddy.mobile.data.thinkingChipVisible
+import com.botbuddy.mobile.data.visibleRowCount
 import com.botbuddy.mobile.ui.theme.CoralDeep
 import com.botbuddy.mobile.ui.theme.Danger
 import com.botbuddy.mobile.ui.theme.success
@@ -149,8 +157,6 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-
-private val WIDGET_RE = Regex("```bb-widget\\s*\\n([\\s\\S]*?)```")
 
 /** A chat bubble is text plus optional widget cards parsed from bb-widget fences. */
 private data class Segment(val text: String, val widget: JSONObject? = null)
@@ -241,6 +247,11 @@ fun ChatScreen(
     val outcome by chat.outcome.collectAsState()
     // Buddy's own update lines (CHAT-13) — memory-only, rendered as muted centred rows.
     val notices by chat.notices.collectAsState()
+    // CU-04 (docs/CHAT_UX_PLAN.md §5): per-run thinking buffers (64 000-char tails), the
+    // runId currently streaming reasoning, and the lazy-probe memory behind the chip.
+    val thinkingBuffers by chat.thinkingBuffers.collectAsState()
+    val thinkingLiveRunId by chat.thinkingLive.collectAsState()
+    val thinkingProbed by chat.thinkingProbed.collectAsState()
     val pendingCards by approvals.pending.collectAsState()
     val attachments by chat.attachments.collectAsState()
     val models by chat.models.collectAsState()
@@ -262,6 +273,10 @@ fun ChatScreen(
     var modelsError by remember { mutableStateOf("") }
     var modelsOpen by remember { mutableStateOf(false) }
     var sessionsOpen by remember { mutableStateOf(false) }
+    // CU-04 (D-CU-11): the ThinkingSheet's state is hoisted here — the ISSUE-4 lesson
+    // (:1347-1369) forbids hosting dialogs/sheets inside LazyColumn-item unstable slots.
+    // Holds the runId whose thought process is open, null when closed.
+    var thinkingOpen by remember { mutableStateOf<String?>(null) }
     var uploading by remember { mutableStateOf(false) }
     var attachMenu by remember { mutableStateOf(false) }
     var previewPath by remember { mutableStateOf<String?>(null) }
@@ -271,9 +286,19 @@ fun ChatScreen(
     val context = LocalContext.current
     val density = LocalDensity.current
 
+    // CU-02/03 (docs/CHAT_UX_PLAN.md §4.2): runIds of PENDING asks — approvals + vault
+    // requests; blank-runId cards never enter the set (they cannot be attributed to a run).
+    // The set rides in the transcript's remember keys so a card arriving or resolving
+    // re-renders the group's ask-ending layout — derived, never persisted. (vaultPending
+    // is collected here, above its other use below, so the ask set can include it.)
+    val vaultPending by vaultRequests.pending.collectAsState()
+    val askRunIds = remember(pendingCards, vaultPending) {
+        (pendingCards.map { it.runId } + vaultPending.map { it.runId }).filter { it.isNotBlank() }.toSet()
+    }
     // R1-01: the desktop-shaped transcript. Recomputed per delta — buildTranscript is a
-    // single pure list pass, cheap enough to run on every streamed token.
-    val transcript = remember(messages, outcome) { buildTranscript(messages, outcome) }
+    // single pure list pass, cheap enough to run on every streamed token. The final/earlier
+    // split is part of that recompute, which is what makes it retroactive for old chats.
+    val transcript = remember(messages, outcome, askRunIds) { buildTranscript(messages, outcome) }
     val streaming = messages.any { it.role == "assistant" && it.pending }
     // The happy hold expires on its own; one delayed tick flips the mood back to idle
     // instead of a polling loop recomposing the whole screen.
@@ -320,8 +345,7 @@ fun ChatScreen(
     // V-14 (docs/VAULT_PLAN.md §8): the same session-scoping for pending vault captures —
     // a request whose run belongs to the open conversation pins the compact capture card
     // above the composer; the rest stay reachable via the pill and the Vault screen's
-    // requests list.
-    val vaultPending by vaultRequests.pending.collectAsState()
+    // requests list. (`vaultPending` itself is collected up with the ask-run-ids above.)
     val sessionRequests = remember(vaultPending, sessionRunId) {
         vaultPending.filter { it.runId.isBlank() || it.runId == sessionRunId }
     }
@@ -405,6 +429,25 @@ fun ChatScreen(
     // a first-try failure at composition time must never leave an empty picker.
     LaunchedEffect(modelsOpen) {
         if (modelsOpen || models.isEmpty()) fetchModels()
+    }
+
+    /**
+     * CU-04 lazy history (D-CU-12): one `GET /runs/:id` per unknown runId, on IO. The store
+     * parses the persisted `reasoning.delta` rows (pure [parseThinkingHistory]) into the
+     * in-memory buffer and records the probe either way, so a runId with no reasoning — or
+     * a dead runId — never retries. Blank runIds never fetch; the in-flight set keeps a
+     * chip probe and a sheet open from racing into two concurrent fetches for one runId.
+     */
+    val thinkingFetchInFlight = remember { mutableSetOf<String>() }
+    fun fetchThinkingHistory(runId: String) {
+        if (runId.isBlank() || chat.isThinkingProbed(runId) || !thinkingFetchInFlight.add(runId)) return
+        scope.launch {
+            val body = runCatching {
+                withContext(Dispatchers.IO) { api.request("/runs/$runId") }
+            }.getOrNull()
+            chat.onThinkingProbed(runId, body)
+            thinkingFetchInFlight.remove(runId)
+        }
     }
 
     fun displayName(uri: Uri): String =
@@ -833,6 +876,14 @@ fun ChatScreen(
                     is TranscriptItem.UserMessage -> UserBubble(item.message, onToast = onToast)
                     is TranscriptItem.AssistantGroup -> {
                         val live = item.key == liveGroupKey
+                        // CU-02/03: the ask-ending layout is derived per render — a widget
+                        // fence in the final row or a pending ask for this run's id flips the
+                        // group's narration behind the expander and puts the widget/ask in
+                        // focus. Live groups never collapse.
+                        val askFocus = !item.isLive && isAskEnding(item.final.content, item.runId, askRunIds)
+                        // CU-04: the live "Thinking…" bubble rides the group whose run is
+                        // streaming reasoning; the finished chip uses the probe rule (§5.3).
+                        val thinkingBuffer = thinkingBuffers[item.runId].orEmpty()
                         AssistantGroupRow(
                             group = item,
                             mood = if (live) liveMood else Mood.IDLE,
@@ -847,6 +898,13 @@ fun ChatScreen(
                             tools = if (live) toolCalls else emptyList(),
                             // F-32: the run card narrates — the sentinel row stays hidden.
                             suppressPlaceholder = live && runCard != null,
+                            askFocus = askFocus,
+                            thinkingActive = item.isLive && item.runId == thinkingLiveRunId,
+                            thinkingPreview = if (item.isLive) latestSentencePreview(thinkingBuffer) else "",
+                            thinkingChip = !item.isLive &&
+                                thinkingChipVisible(thinkingBuffer, item.runId, thinkingProbed),
+                            onOpenThinking = { thinkingOpen = item.runId },
+                            onProbeThinking = { fetchThinkingHistory(item.runId) },
                             onWidgetSend = { text -> setComposer(text); doSend(interrupt = true) },
                             onOpenFile = { previewPath = it },
                             onToast = onToast,
@@ -1282,6 +1340,21 @@ fun ChatScreen(
             )
         }
 
+        // CU-04 thinking sheet (D-CU-11): hosted ONCE at this stable composition point —
+        // the same ISSUE-4 lesson as the full-screen image dialog above; a sheet living
+        // inside a LazyColumn item died on poll/refetch recompositions. Raw monospace
+        // text only — reasoning is untrusted model output and is never markdown-rendered.
+        thinkingOpen?.let { runId ->
+            ThinkingSheet(
+                runId = runId,
+                sessionTitle = sessions.firstOrNull { it.id == sessionId }?.title.orEmpty(),
+                text = thinkingBuffers[runId].orEmpty(),
+                probed = runId in thinkingProbed,
+                onProbe = { fetchThinkingHistory(runId) },
+                onDismiss = { thinkingOpen = null },
+            )
+        }
+
         // The decision sheet (R2-04, plan §4.4 route 2): every pending card with full
         // actions inline; the always-flow opens the hold-to-confirm dialog from here.
         if (decisionsOpen) {
@@ -1550,6 +1623,15 @@ private fun UserBubble(message: ChatMessageUi, onToast: (String) -> Unit) {
  * group, its segments in one tailed panel-gradient bubble — text capped at 82 %, widgets
  * free to use the full bubble width (CHAT-15). Below the bubble: the run's tool-call chip
  * line (R1-09) and the "Done" exit for text-selection mode.
+ *
+ * CU-03 (docs/CHAT_UX_PLAN.md §4.3): a CLOSED group collapses its interim narration behind
+ * an "▸ Earlier updates (N)" expander above the final bubble (collapsed default, state per
+ * group via rememberSaveable — the item key scopes it); the final row is the answer bubble.
+ * Ask-ending groups (D-CU-6/7) collapse ALL text rows and put the final row's widget cards
+ * below the expander as the focus — a pending ask keeps its own pinned surface above the
+ * composer and is never re-rendered here. Live groups render exactly as before (§4.4).
+ * The expander lives INSIDE this one transcript item, so item keys, the follow effects and
+ * the "↓ New messages" pill are untouched — expanding changes one item's height only (§4.5).
  */
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -1562,6 +1644,15 @@ private fun AssistantGroupRow(
     // on it…" sentinel would be a third working indicator saying nothing new, so it is
     // not drawn until real text streams (the blinking cursor takes over from there).
     suppressPlaceholder: Boolean = false,
+    // CU-02/03: this closed group ended by handing the owner a widget/ask (D-CU-6).
+    askFocus: Boolean = false,
+    // CU-04: the live "Thinking…" bubble (this run is streaming reasoning) …
+    thinkingActive: Boolean = false,
+    thinkingPreview: String = "",
+    // … and the finished "✦ Thought process" chip (probe rule, ChatStore).
+    thinkingChip: Boolean = false,
+    onOpenThinking: () -> Unit = {},
+    onProbeThinking: () -> Unit = {},
     onWidgetSend: (String) -> Unit,
     onOpenFile: (String) -> Unit,
     onToast: (String) -> Unit,
@@ -1605,6 +1696,29 @@ private fun AssistantGroupRow(
     val streamingCursor = group.isLive && tail != null && tail.pending &&
         !tail.placeholder && !isPlaceholder(true, tail.content)
 
+    // ---- CU-02/03: the closed group's final/earlier pieces (§4.3) ----
+    // The final bubble renders ONLY the final row; the earlier rows render inside the
+    // expander (dimmed, original order, placeholder suppression included — sentinel rows
+    // are dropped entirely, they are status not narration).
+    val finalSegments = remember(group.key, group.final) { splitContent(group.final.content) }
+    val earlierSegments = remember(group.key, group.earlier) {
+        splitContent(group.earlier.joinToString("\n\n") { it.content })
+            .filterNot { it.widget == null && isPlaceholder(pending = false, content = it.text) }
+    }
+    // Ask-ending: ALL text collapses (final included) — the final row's widget segments are
+    // left OUT of the expanded content because they render below as the focus; a widget is
+    // never duplicated into two surfaces (D-CU-7, AC-CU-3).
+    val askExpandedSegments = remember(earlierSegments, finalSegments) {
+        earlierSegments + finalSegments.filter { it.widget == null }
+    }
+    // N counts the message rows actually hidden inside the expander at this moment
+    // (D-CU-15): placeholders excluded; ask-ending adds the final row it swallowed.
+    val expanderCount = visibleRowCount(group.earlier) +
+        (if (askFocus && visibleRowCount(listOf(group.final)) > 0) 1 else 0)
+    // D-CU-14: collapsed by default; the transcript's item key scopes the state across
+    // reloads and tab switches inside the shell's SaveableStateProvider.
+    var earlierOpen by rememberSaveable(key = "${group.key}-earlier-open") { mutableStateOf(false) }
+
     Column(modifier = Modifier.fillMaxWidth()) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             // Captured: `maxWidth` inside the nested Row lambda cannot be resolved implicitly.
@@ -1620,93 +1734,128 @@ private fun AssistantGroupRow(
                 )
                 Spacer(Modifier.width(AVATAR_GAP_DP.dp))
                 Column(modifier = Modifier.weight(1f, fill = false)) {
-                    // F-32: a fully-suppressed group (card up, sentinel only, no widgets)
-                    // draws nothing at all — an empty gradient bubble would be worse.
-                    if (visibleSegments.isNotEmpty() || streamingCursor) {
-                        Box {
-                            Box(
-                                modifier = Modifier
-                                    .widthIn(max = textMax)
-                                    .clip(BubbleShape(TailSide.Left))
-                                    .background(
-                                        // panel gradient (plan §5.1): surfaceVariant fading into surface.
-                                        Brush.verticalGradient(listOf(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.surface)),
-                                    )
-                                // Long-press opens the copy/select menu (CHAT-05). indication is
-                                // suppressed — the bubble must not flash like a button.
-                                    .combinedClickable(
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        indication = null,
-                                        onLongClick = { menuOpen = true },
-                                        onClick = {},
-                                    )
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                            ) {
-                                val segmentContent: @Composable () -> Unit = {
-                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        for (segment in visibleSegments) {
-                                            if (segment.text.isNotBlank()) {
-                                                // CHAT-14: the pending flag decides; the literal string
-                                                // only covers rows the host saved with the sentinel inside.
-                                                if (isPlaceholder(pending = group.isLive, content = segment.text)) {
-                                                    Text(
-                                                        segment.text.trim(),
-                                                        style = MaterialTheme.typography.bodyLarge,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    )
-                                                } else {
-                                                    // Assistant text is real markdown on the desktop — render it
-                                                    // the same way; while streaming, new text is announced politely.
-                                                    MarkdownText(
-                                                        segment.text.trim(),
-                                                        modifier = liveModifier,
-                                                        onToast = onToast,
-                                                    )
-                                                }
-                                            }
-                                            segment.widget?.let { json -> WidgetCard(json, onWidgetSend, onToast, api = api, online = online) }
-                                        }
-                                        if (streamingCursor) StreamingCursor()
+                    if (group.isLive) {
+                        // CU-04: the live thinking bubble sits next to the mascot, above the
+                        // reply bubble; it hides the moment the run finishes (the chip takes
+                        // over) and never renders for closed groups (§5.2).
+                        if (thinkingActive) {
+                            ThinkingLiveBubble(preview = thinkingPreview, onOpen = onOpenThinking)
+                            Spacer(Modifier.height(4.dp))
+                        }
+                        // F-32: a fully-suppressed group (card up, sentinel only, no widgets)
+                        // draws nothing at all — an empty gradient bubble would be worse.
+                        if (visibleSegments.isNotEmpty() || streamingCursor) {
+                            Box {
+                                AssistantBubble(
+                                    textMax = textMax,
+                                    onLongPress = { menuOpen = true },
+                                ) {
+                                    val segmentContent: @Composable () -> Unit = {
+                                        GroupSegmentList(
+                                            segments = visibleSegments,
+                                            groupIsLive = true,
+                                            liveModifier = liveModifier,
+                                            showCursor = streamingCursor,
+                                            onToast = onToast,
+                                            onWidgetSend = onWidgetSend,
+                                            api = api,
+                                            online = online,
+                                        )
                                     }
+                                    if (selecting) SelectionContainer(content = segmentContent) else segmentContent()
                                 }
-                                if (selecting) SelectionContainer(content = segmentContent) else segmentContent()
-                            }
-                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                            // F-22: the group's time leads the menu, non-selectable.
-                            sentTimeHeader(group.messages.firstOrNull()?.createdAtMs ?: 0L).takeIf { it.isNotEmpty() }?.let { stamp ->
-                                Text(
-                                    stamp,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                GroupLongPressMenu(
+                                    expanded = menuOpen,
+                                    onDismiss = { menuOpen = false },
+                                    stampMs = group.messages.firstOrNull()?.createdAtMs ?: 0L,
+                                    plainText = plainText,
+                                    markdown = content,
+                                    selecting = selecting,
+                                    onToggleSelecting = { selecting = !selecting },
+                                    onToast = onToast,
                                 )
                             }
-                            DropdownMenuItem(
-                                text = { Text("Copy text") },
-                                onClick = {
-                                    menuOpen = false
-                                    clipboard.setText(AnnotatedString(plainText))
-                                    onToast("Copied")
-                                },
-                            )
-                            // Desktop parity (App.tsx msg-copy): the raw markdown, fences included.
-                            DropdownMenuItem(
-                                text = { Text("Copy markdown") },
-                                onClick = {
-                                    menuOpen = false
-                                    clipboard.setText(AnnotatedString(content))
-                                    onToast("Copied markdown")
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text(if (selecting) "Stop selecting" else "Select text") },
-                                onClick = {
-                                    menuOpen = false
-                                    selecting = !selecting
-                                },
-                            )
                         }
-                    }
+                    } else {
+                        // ---- closed group: expander above the final bubble (CU-03) ----
+                        if (expanderCount > 0) {
+                            // The header carries the long-press menu in the ask-ending layout
+                            // (there is no final bubble to long-press); the menu itself still
+                            // operates on the full group content regardless of collapse state.
+                            EarlierUpdatesHeader(
+                                count = expanderCount,
+                                expanded = earlierOpen,
+                                onToggle = { earlierOpen = !earlierOpen },
+                                onLongPress = if (askFocus) {
+                                    { menuOpen = true }
+                                } else {
+                                    null
+                                },
+                            )
+                            if (earlierOpen) {
+                                // Expanded: the hidden rows render dimmed, original order, same
+                                // segment path — no streaming cursor (the group is closed).
+                                Box(modifier = Modifier.padding(top = 2.dp)) {
+                                    AssistantBubble(textMax = textMax, onLongPress = {}, dimmed = true) {
+                                        val expandedContent: @Composable () -> Unit = {
+                                            GroupSegmentList(
+                                                segments = if (askFocus) askExpandedSegments else earlierSegments,
+                                                groupIsLive = false,
+                                                liveModifier = Modifier,
+                                                showCursor = false,
+                                                onToast = onToast,
+                                                onWidgetSend = onWidgetSend,
+                                                api = api,
+                                                online = online,
+                                            )
+                                        }
+                                        if (selecting) SelectionContainer(content = expandedContent) else expandedContent()
+                                    }
+                                }
+                            }
+                        }
+                        if (askFocus) {
+                            // Ask-ending focus: the final row's widget card(s) render expanded,
+                            // below the expander — the first thing the eye lands on. The pending
+                            // ask itself stays on its pinned surface above the composer; nothing
+                            // is drawn for it here (D-CU-7).
+                            for (segment in finalSegments) {
+                                segment.widget?.let { json ->
+                                    WidgetCard(json, onWidgetSend, onToast, api = api, online = online)
+                                }
+                            }
+                        } else if (finalSegments.isNotEmpty()) {
+                            // Non-ask-ending: the final bubble is the answer. The long-press
+                            // menu stays attached here and operates on the FULL group content
+                            // regardless of collapse state (§4.3).
+                            Box {
+                                AssistantBubble(textMax = textMax, onLongPress = { menuOpen = true }) {
+                                    val finalContent: @Composable () -> Unit = {
+                                        GroupSegmentList(
+                                            segments = finalSegments,
+                                            groupIsLive = false,
+                                            liveModifier = Modifier,
+                                            showCursor = false,
+                                            onToast = onToast,
+                                            onWidgetSend = onWidgetSend,
+                                            api = api,
+                                            online = online,
+                                        )
+                                    }
+                                    if (selecting) SelectionContainer(content = finalContent) else finalContent()
+                                }
+                                GroupLongPressMenu(
+                                    expanded = menuOpen,
+                                    onDismiss = { menuOpen = false },
+                                    stampMs = group.messages.firstOrNull()?.createdAtMs ?: 0L,
+                                    plainText = plainText,
+                                    markdown = content,
+                                    selecting = selecting,
+                                    onToggleSelecting = { selecting = !selecting },
+                                    onToast = onToast,
+                                )
+                            }
+                        }
                     }
                     // FILE-04: laptop paths Buddy produced render as ONE deliverables card
                     // (type glyphs, open/share) instead of a scatter of bare chips.
@@ -1729,7 +1878,322 @@ private fun AssistantGroupRow(
                 }
             }
         }
+        if (!group.isLive && thinkingChip) {
+            // CU-04 (§5.3/§5.5): the chip's own probe — an unknown historical runId resolves
+            // the moment the chip appears; a probe that finds none turns the chip off (the
+            // store's probed set drives recomposition, so this cannot loop).
+            LaunchedEffect(group.runId) { onProbeThinking() }
+            ThinkingChipRow(onOpen = onOpenThinking)
+        }
         if (tools.isNotEmpty()) ToolChipsRow(tools)
+    }
+}
+
+/**
+ * The group's bubble shell (the tailed panel-gradient box, text capped at 82 %) — shared by
+ * the live phase, the final answer and the dimmed expander content. Long-press opens the
+ * copy/select menu (CHAT-05); indication is suppressed so the bubble never flashes like a
+ * button. [dimmed] renders the expander's earlier rows at reduced alpha (CU-03).
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun AssistantBubble(
+    textMax: androidx.compose.ui.unit.Dp,
+    onLongPress: () -> Unit,
+    dimmed: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .alpha(if (dimmed) 0.62f else 1f)
+            .widthIn(max = textMax)
+            .clip(BubbleShape(TailSide.Left))
+            .background(
+                // panel gradient (plan §5.1): surfaceVariant fading into surface.
+                Brush.verticalGradient(listOf(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.surface)),
+            )
+        // Long-press opens the copy/select menu (CHAT-05). indication is
+        // suppressed — the bubble must not flash like a button.
+            .combinedClickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onLongClick = onLongPress,
+                onClick = {},
+            )
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        content()
+    }
+}
+
+/** The bubble's segment path (§4.3 "same segment path"): muted sentinel text, markdown
+ *  (live groups announce politely), widget cards, and the streaming cursor when asked. */
+@Composable
+private fun GroupSegmentList(
+    segments: List<Segment>,
+    groupIsLive: Boolean,
+    liveModifier: Modifier,
+    showCursor: Boolean,
+    onToast: (String) -> Unit,
+    onWidgetSend: (String) -> Unit,
+    api: ApiClient,
+    online: Boolean,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (segment in segments) {
+            if (segment.text.isNotBlank()) {
+                // CHAT-14: the pending flag decides; the literal string
+                // only covers rows the host saved with the sentinel inside.
+                if (isPlaceholder(pending = groupIsLive, content = segment.text)) {
+                    Text(
+                        segment.text.trim(),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    // Assistant text is real markdown on the desktop — render it
+                    // the same way; while streaming, new text is announced politely.
+                    MarkdownText(
+                        segment.text.trim(),
+                        modifier = liveModifier,
+                        onToast = onToast,
+                    )
+                }
+            }
+            segment.widget?.let { json -> WidgetCard(json, onWidgetSend, onToast, api = api, online = online) }
+        }
+        if (showCursor) StreamingCursor()
+    }
+}
+
+/** The bubble's long-press menu (CHAT-05/F-22): stamp, copy text, copy markdown, select. */
+@Composable
+private fun GroupLongPressMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    stampMs: Long,
+    plainText: String,
+    markdown: String,
+    selecting: Boolean,
+    onToggleSelecting: () -> Unit,
+    onToast: (String) -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        // F-22: the group's time leads the menu, non-selectable.
+        sentTimeHeader(stampMs).takeIf { it.isNotEmpty() }?.let { stamp ->
+            Text(
+                stamp,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+        }
+        DropdownMenuItem(
+            text = { Text("Copy text") },
+            onClick = {
+                onDismiss()
+                clipboard.setText(AnnotatedString(plainText))
+                onToast("Copied")
+            },
+        )
+        // Desktop parity (App.tsx msg-copy): the raw markdown, fences included.
+        DropdownMenuItem(
+            text = { Text("Copy markdown") },
+            onClick = {
+                onDismiss()
+                clipboard.setText(AnnotatedString(markdown))
+                onToast("Copied markdown")
+            },
+        )
+        DropdownMenuItem(
+            text = { Text(if (selecting) "Stop selecting" else "Select text") },
+            onClick = onToggleSelecting,
+        )
+    }
+}
+
+/**
+ * CU-03 expander header (D-CU-14): "▸ Earlier updates (N)" ABOVE the final bubble,
+ * collapsed by default, ≥ 48 dp tap target. N is counted, never guessed (D-CU-15).
+ * In the ask-ending layout this row also carries the long-press menu.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun EarlierUpdatesHeader(
+    count: Int,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onLongPress: (() -> Unit)?,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .combinedClickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onToggle,
+                onLongClick = onLongPress,
+            )
+            .padding(horizontal = 4.dp)
+            .semantics {
+                contentDescription = if (expanded) "Hide earlier updates" else "Show $count earlier updates"
+            },
+    ) {
+        Text(
+            (if (expanded) "▾" else "▸") + " Earlier updates ($count)",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/**
+ * CU-04 live bubble (D-CU-10): "Thinking…" + the latest-sentence preview (≤ 2 lines,
+ * ellipsised) for the run currently streaming reasoning, next to the mascot. Tapping opens
+ * the ThinkingSheet. ≥ 48 dp tap target; coexists with the run card and the cursor.
+ */
+@Composable
+private fun ThinkingLiveBubble(preview: String, onOpen: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable(onClick = onOpen)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .semantics { contentDescription = "Buddy is thinking. Tap to read the thought process" },
+    ) {
+        Column {
+            Text(
+                "Thinking…",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.secondary,
+            )
+            if (preview.isNotBlank()) {
+                Text(
+                    preview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * CU-04 finished chip (D-CU-10/12): a small muted "✦ Thought process" chip below the
+ * bubble of a closed group whose run has (or may have) recorded thinking — the probe rule
+ * lives in [com.botbuddy.mobile.data.thinkingChipVisible]. ≥ 48 dp tap target.
+ */
+@Composable
+private fun ThinkingChipRow(onOpen: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .padding(top = 2.dp)
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onOpen)
+            .padding(horizontal = 12.dp)
+            .semantics { contentDescription = "Read Buddy's thought process" },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Text(
+            "✦ Thought process",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/**
+ * CU-04 ThinkingSheet (D-CU-11/12): the run's reasoning as RAW monospace text — never
+ * markdown-interpreted (AC-CU-6; reasoning is untrusted model output) — inside a vertically
+ * scrollable column that opens at the top (oldest first). "Jump to latest" is the only
+ * scroll driver; there is no auto-follow. History recovery: an empty in-memory buffer with
+ * a non-blank runId triggers the lazy `GET /runs/:id` probe ([onProbe]); while it is in
+ * flight the sheet says so, and a probe that found nothing says so honestly. A buffer
+ * trimmed at the 64 000-character tail cap says so ([THINKING_CAP_CHARS]).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ThinkingSheet(
+    runId: String,
+    sessionTitle: String,
+    text: String,
+    probed: Boolean,
+    onProbe: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    LaunchedEffect(runId) { onProbe() }
+    val scrollState = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp)
+                .navigationBarsPadding(),
+        ) {
+            Text(
+                "Thought process",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text(
+                listOf(
+                    sessionTitle.ifBlank { "This chat" },
+                    if (runId.isBlank()) "" else "run …${runId.takeLast(6)}",
+                ).filter { it.isNotBlank() }.joinToString(" · "),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+            Spacer(Modifier.height(8.dp))
+            when {
+                text.isNotBlank() -> Text(
+                    // Raw text, monospace, never MarkdownText — reasoning renders as data.
+                    text,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(scrollState),
+                )
+                probed -> Text(
+                    "Thinking history unavailable.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                else -> Text(
+                    "Loading Buddy's earlier thinking…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (text.isNotBlank()) {
+                TextButton(
+                    onClick = { scope.launch { scrollState.animateScrollTo(scrollState.maxValue) } },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text("Jump to latest") }
+            }
+            if (text.length >= THINKING_CAP_CHARS) {
+                Text(
+                    "Showing the most recent ${THINKING_CAP_CHARS / 1000},000 characters — earlier thoughts were trimmed.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }
 

@@ -32,6 +32,62 @@ const val PLACEHOLDER_TEXT = "Working on it…"
 fun isPlaceholder(pending: Boolean, content: String): Boolean =
     (pending && content.isBlank()) || content.trim() == PLACEHOLDER_TEXT
 
+/**
+ * Row-level form of [isPlaceholder] (D-CU-8): the host's HW-7 `placeholder` flag is primary,
+ * the literal sentinel string stays as the fallback for rows saved before the flag existed.
+ * Placeholder rows are excluded from the final/earlier split and never counted in the
+ * expander's N — sentinels are status, not updates.
+ */
+fun isPlaceholderRow(message: ChatMessageUi): Boolean =
+    message.placeholder || isPlaceholder(message.pending, message.content)
+
+/**
+ * The one `bb-widget` fence regex for the whole app (CU-02): ChatScreen's bubble splitter
+ * and the transcript's ask-ending classifier share this single object, so a fence either
+ * renders as a widget everywhere or nowhere.
+ */
+val WIDGET_RE = Regex("```bb-widget\\s*\\n([\\s\\S]*?)```")
+
+/** Notification snippet length (D-CU-16): what a results notification shows of the answer. */
+const val NOTIFICATION_SNIPPET_CHARS = 120
+
+/**
+ * CU-05 (D-CU-16): the run-finished notification body — a ~120-character snippet of the
+ * final assistant text. Pure so the JVM suite pins the shape: whitespace (newlines included)
+ * collapses to single spaces, the cut lands on a word boundary at or under [maxChars], a
+ * truncated snippet ends in "…", and blank input maps to "" (the caller keeps its generic
+ * "Tap to open the chat" line). Never logs, never re-sends — text renders as data only.
+ */
+fun notificationSnippet(content: String, maxChars: Int = NOTIFICATION_SNIPPET_CHARS): String {
+    val collapsed = content.replace(Regex("\\s+"), " ").trim()
+    if (collapsed.isEmpty() || collapsed.length <= maxChars) return collapsed
+    val cut = collapsed.substring(0, maxChars)
+    // The last space inside the cut is the word boundary; a single word longer than the
+    // budget has none and takes the hard cut (still ≤ maxChars).
+    val boundary = cut.lastIndexOf(' ')
+    val clipped = if (boundary > 0) cut.substring(0, boundary) else cut
+    return "$clipped…"
+}
+
+/** Live thinking-preview budget (docs/CHAT_UX_PLAN.md §5.2). */
+const val THINKING_PREVIEW_CHARS = 160
+
+/**
+ * CU-04 (D-CU-10): the "Thinking…" bubble's one-to-two-line preview — the text after the
+ * last sentence terminator (`.` `!` `?` or newline) of the capped buffer. A blank fragment
+ * (the stream's last character WAS a terminator) falls back to the buffer's own tail;
+ * anything longer than [maxChars] is cropped to its last [maxChars] characters behind a
+ * leading "…". Pure, JVM-tested.
+ */
+fun latestSentencePreview(buffer: String, maxChars: Int = THINKING_PREVIEW_CHARS): String {
+    val clean = buffer.trim()
+    if (clean.isEmpty()) return ""
+    val cut = clean.indexOfLast { it == '.' || it == '!' || it == '?' || it == '\n' }
+    val fragment = if (cut >= 0 && cut < clean.length - 1) clean.substring(cut + 1).trim() else ""
+    val tail = fragment.ifEmpty { clean }
+    return if (tail.length <= maxChars) tail else "…" + tail.takeLast(maxChars)
+}
+
 /** One tool call of the current run, accumulated from SSE `run.event` payloads (R1-09). */
 data class ToolCallUi(
     val toolCallId: String,

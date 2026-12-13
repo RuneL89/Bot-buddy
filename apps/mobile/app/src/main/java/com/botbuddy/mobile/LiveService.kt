@@ -18,6 +18,8 @@ import com.botbuddy.mobile.data.VAULT_BACKGROUND_ORIGINS
 import com.botbuddy.mobile.data.classInWords
 import com.botbuddy.mobile.data.humaniseToolName
 import com.botbuddy.mobile.data.isFinished
+import com.botbuddy.mobile.data.isPlaceholder
+import com.botbuddy.mobile.data.notificationSnippet
 import com.botbuddy.mobile.data.optText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -302,32 +304,41 @@ class LiveService : Service() {
     }
 
     /**
-     * Plan §4.11 Results content: "Done: {first line}" / "Failed: {reason}". The first
-     * assistant line comes from one small messages fetch (backgrounded only, best-effort —
-     * any failure falls back to the generic text). Returns title to text.
+     * Plan §4.11 Results content: "Done: {first line}" / "Failed: {reason}". The final
+     * assistant row comes from one small messages fetch (backgrounded only, best-effort —
+     * any failure falls back to the generic text). CU-05 (D-CU-16): the body now carries a
+     * ~120-character snippet of that row's full text ([notificationSnippet]) instead of the
+     * generic line; the title keeps "Done: {first line}" from the same row, so one fetch
+     * serves both. The backward scan skips placeholder sentinel rows (host flag + literal
+     * fallback), so the row it finds is the run's final answer once the host flushed it.
      */
     private suspend fun resultContent(status: String, error: String, session: String?): Pair<String, String> {
         if (status == "failed") {
             val reason = error.lineSequence().firstOrNull { it.isNotBlank() } ?: "The run failed"
             return "Failed: $reason" to reason.take(180)
         }
-        var firstLine = ""
+        var content = ""
         if (session != null) {
             runCatching {
                 withContext(Dispatchers.IO) {
                     val rows = org.json.JSONArray(AppGraph.api.request("/messages?sessionId=$session"))
                     for (i in rows.length() - 1 downTo 0) {
                         val row = rows.optJSONObject(i) ?: continue
-                        if (row.optString("role") == "assistant" && row.optString("content").isNotBlank()) {
-                            firstLine = row.optString("content").lineSequence().firstOrNull { it.isNotBlank() } ?: ""
+                        if (row.optText("role") != "assistant") continue
+                        val text = row.optText("content")
+                        val placeholder = row.optBoolean("placeholder") || isPlaceholder(pending = false, content = text)
+                        if (text.isNotBlank() && !placeholder) {
+                            content = text
                             break
                         }
                     }
                 }
             }
         }
+        val firstLine = content.lineSequence().firstOrNull { it.isNotBlank() } ?: ""
         val title = if (firstLine.isNotBlank()) "Done: $firstLine" else "Buddy finished the task"
-        return title to "Tap to open the chat"
+        val body = if (content.isNotBlank()) notificationSnippet(content) else "Tap to open the chat"
+        return title to body
     }
 
     private fun idFor(payload: org.json.JSONObject): Int =

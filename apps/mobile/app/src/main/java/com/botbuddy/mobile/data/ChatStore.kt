@@ -67,6 +67,63 @@ fun attachmentLimitReason(currentCount: Int, nextSizeBytes: Long): String? = whe
  */
 data class ChatNotice(val id: String, val text: String, val atMs: Long)
 
+/**
+ * CU-04 (docs/CHAT_UX_PLAN.md §5.1): how much of one run's reasoning stream the chat may
+ * hold — a TAIL, 4× the run card's 16 KB peek (`REASONING_CAP_CHARS`), because the owner
+ * reads the whole thought in the sheet, not just the latest line.
+ */
+const val THINKING_CAP_CHARS = 64_000
+
+/**
+ * Append to a run's thinking buffer keeping only the last [cap] characters (D-CU-9). Same
+ * fold shape as [appendReasoning]; pure so append, cap and fold are pinned without store
+ * state or wall clock.
+ */
+fun appendThinkingTail(existing: String, delta: String, cap: Int = THINKING_CAP_CHARS): String {
+    val grown = existing + delta
+    return if (grown.length <= cap) grown else grown.substring(grown.length - cap)
+}
+
+/**
+ * One persisted `run_events` row (the host's `GET /runs/:id` event list) reduced to its
+ * reasoning text: null for every other event type and for rows whose `payload_json` does
+ * not parse. The payload's `text` field carries the delta (runner.ts emits it per token).
+ */
+fun reasoningDeltaText(row: JSONObject): String? {
+    if (row.optText("type") != "reasoning.delta") return null
+    val payload = runCatching { JSONObject(row.optText("payload_json")) }.getOrNull() ?: return null
+    return payload.optText("text")
+}
+
+/**
+ * CU-04 lazy history (D-CU-12): concatenate the `reasoning.delta` rows of a `GET /runs/:id`
+ * body (`{run, events}`, events in seq order) through the same 64 000 tail cap. Null means
+ * the body is not a run record (offline, 404, garbage) — the honest "history unavailable"
+ * case; "" means the run genuinely streamed no reasoning. Pure, JVM-tested.
+ */
+fun parseThinkingHistory(body: String): String? {
+    val root = runCatching { JSONObject(body) }.getOrNull() ?: return null
+    if (!root.has("run") || !root.has("events")) return null
+    val events = root.optJSONArray("events") ?: return null
+    var text = ""
+    for (index in 0 until events.length()) {
+        val row = events.optJSONObject(index) ?: continue
+        val delta = reasoningDeltaText(row) ?: continue
+        text = appendThinkingTail(text, delta)
+    }
+    return text
+}
+
+/**
+ * The finished-group chip's visibility rule (docs/CHAT_UX_PLAN.md §5.3, probe resolution):
+ * thinking "exists" is knowable only for the just-finished run (buffer non-empty); for a
+ * historical run the state is unknown until the lazy probe runs, so the chip shows while
+ * the runId is not yet probed. A probe that found no reasoning — or failed — turns the chip
+ * off thereafter ([probed]). A blank runId has nothing attributable to fetch, so no chip.
+ */
+fun thinkingChipVisible(buffer: String, runId: String, probed: Set<String>): Boolean =
+    buffer.isNotEmpty() || (runId.isNotBlank() && runId !in probed)
+
 /** One live run per session (WORK-06: running is per chat, not global). */
 data class RunInfo(val runId: String, val startedAt: Long)
 
@@ -179,6 +236,65 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
      */
     val toolCalls = MutableStateFlow<List<ToolCallUi>>(emptyList())
 
+    /**
+     * CU-04 (D-CU-9): per-runId thinking buffers fed by SSE `run.event` `reasoning.delta`
+     * payloads, each a 64 000-character tail ([appendThinkingTail]). Kept after the run
+     * finishes (the finished chip needs it); cleared when a new run starts in this chat,
+     * on chat switch, and on transcript reloads like the delta buffers — memory-only
+     * (the host's own run_events is the durable copy; the sheet recovers from there).
+     */
+    private val _thinkingBuffers = MutableStateFlow<Map<String, String>>(emptyMap())
+    val thinkingBuffers: StateFlow<Map<String, String>> = _thinkingBuffers
+
+    /** The runId currently receiving reasoning deltas; null when none is streaming. */
+    val thinkingLive = MutableStateFlow<String?>(null)
+
+    /**
+     * CU-04 (D-CU-12): runIds whose lazy `GET /runs/:id` probe RESOLVED (found reasoning,
+     * found none, or failed) — a bounded in-memory LRU (≤ 32, [THINKING_PROBED_MAX]), never
+     * persisted. Guards the chip's on/off rule and stops dead runIds from retrying forever.
+     */
+    private val _thinkingProbed = MutableStateFlow<Set<String>>(emptySet())
+    val thinkingProbed: StateFlow<Set<String>> = _thinkingProbed
+    private val probedOrder = LinkedHashMap<String, Boolean>()
+
+    fun thinkingFor(runId: String): String = _thinkingBuffers.value[runId].orEmpty()
+
+    fun isThinkingProbed(runId: String): Boolean = runId in _thinkingProbed.value
+
+    /**
+     * Record a probe's outcome: a parseable run record with reasoning fills the buffer
+     * (so the chip/sheet stop re-fetching); a null body (fetch failed) or reasoning-free
+     * run still marks the runId probed. Pure parse lives in [parseThinkingHistory].
+     */
+    fun onThinkingProbed(runId: String, body: String?) {
+        if (runId.isBlank()) return
+        if (body != null) {
+            val text = parseThinkingHistory(body)
+            if (!text.isNullOrEmpty()) {
+                _thinkingBuffers.value = _thinkingBuffers.value + (runId to text)
+            }
+        }
+        probedOrder[runId] = true
+        while (probedOrder.size > THINKING_PROBED_MAX) {
+            val eldest = probedOrder.keys.firstOrNull() ?: break
+            probedOrder.remove(eldest)
+        }
+        _thinkingProbed.value = probedOrder.keys.toSet()
+    }
+
+    /** CU-04: clear the buffers + live flag (new run in this chat / chat switch / reload). */
+    private fun clearThinking() {
+        _thinkingBuffers.value = emptyMap()
+        thinkingLive.value = null
+    }
+
+    /** Chat switch also forgets which runs were probed — the next visit probes afresh. */
+    private fun clearThinkingProbes() {
+        probedOrder.clear()
+        _thinkingProbed.value = emptySet()
+    }
+
     fun selectSession(id: String) {
         // A different chat must not inherit the old chat's outcome row/mood. `loadMessages`
         // calls this on every refetch of the SAME session, so only a real switch clears.
@@ -186,6 +302,10 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
             outcome.value = null
             toolCalls.value = emptyList()
             notices.value = emptyList()
+            // CU-04: thinking buffers and the probe memory are this chat's context — a
+            // different chat starts clean; reopening the old one probes afresh (D-CU-12).
+            clearThinking()
+            clearThinkingProbes()
         }
         sessionId.value = id
         // F-47: the composer swaps to THIS chat's own draft (or empties).
@@ -252,6 +372,10 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         buffers.clear()
         lastEmitAt.clear()
         notices.value = emptyList() // the laptop owns the transcript; Buddy lines are memory-only
+        // CU-04: the reload is the laptop's word on the transcript — streamed thinking goes
+        // with the deltas. The probe memory stays, so finished groups don't re-fetch; the
+        // host's run_events recovers the text lazily when a chip/sheet asks (D-CU-12).
+        clearThinking()
         // F-32: the reload is the laptop's word that the run's calls are settled — a chip
         // left open by a missed `tool.result` must not keep spinning under the reply group.
         closeAllOpenToolCalls()
@@ -332,6 +456,10 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         buffers.clear()
         lastEmitAt.clear()
         notices.value = emptyList()
+        // CU-04: nothing carries into the fresh chat (selectSession cleared on a real
+        // switch; this covers the empty-session edge) — including the probe memory.
+        clearThinking()
+        clearThinkingProbes()
         draft.value = ""
     }
 
@@ -355,6 +483,21 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
             "tool.result" -> {
                 _thinking.value = null
                 closeToolCall(payload.optText("toolCallId"), payload.optBoolean("ok", true))
+            }
+            "reasoning.delta" -> {
+                // CU-04 (D-CU-9): the model's reasoning stream gets its own per-run surface
+                // (live bubble + finished chip + sheet) — the run card's 16 KB peek is
+                // untouched and keeps consuming the same payloads via RunStore. Every
+                // run.event payload carries the runId (the host's emit wrapper stamps it);
+                // blank text is ignored, mirroring RunStore. Unknown types still fall
+                // through silently (HOST-01 doctrine — no else branch).
+                val runId = payload.optText("runId")
+                val text = payload.optText("text")
+                if (runId.isNotEmpty() && text.isNotEmpty()) {
+                    _thinkingBuffers.value = _thinkingBuffers.value +
+                        (runId to appendThinkingTail(_thinkingBuffers.value[runId].orEmpty(), text))
+                    thinkingLive.value = runId
+                }
             }
             "error" -> {
                 // CHAT-12: a run-fatal CLI error must not look like silence — mark the
@@ -411,10 +554,13 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         }
         if (session.isEmpty() || session == sessionId.value) {
             // A fresh run in this chat retires the previous outcome row (and its mood) and
-            // resets the chip line — the new run's calls replace the old run's.
+            // resets the chip line — the new run's calls replace the old run's. CU-04: the
+            // previous run's thinking buffer retires with it (the finished chip lives until
+            // the next run, mirroring the chip line).
             outcome.value = null
             toolCalls.value = emptyList()
             runAsks = 0
+            clearThinking()
         }
         if (sessionId.value.isEmpty() && session.isNotEmpty()) selectSession(session)
         recomputeRunning()
@@ -578,5 +724,8 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     private companion object {
         const val KEY_DRAFT = "composer_draft"
         const val KEY_DRAFTS = "composer_drafts_by_session"
+
+        /** CU-04: probed-runIds LRU bound (docs/CHAT_UX_PLAN.md §5.3). */
+        const val THINKING_PROBED_MAX = 32
     }
 }

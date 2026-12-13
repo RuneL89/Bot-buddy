@@ -508,6 +508,13 @@ attribution on that write (`phone:<device-id>`), and the host gate. The phone's
 Hub ▸ Skills & plugins screen (browse + per-bot toggles) shipped against them.
 HW-1…HW-8 remain the table above; HW-9…HW-19 remain in `docs/VAULT_PLAN.md` §12.
 
+**Chat UX extension (2026-12-13):** the chat-ux loop (contract `docs/CHAT_UX_PLAN.md`
+rev 1) added **NO HW items — zero host changes** (locked decision D-CU-17: phone-only
+territory; every route/field/SSE event it needed already existed). The numbering split
+stands exactly as above: HW-1…HW-8 in this §7 table, HW-9…HW-19 in `docs/VAULT_PLAN.md`
+§12, HW-20…HW-22 in `docs/SKILLS_PHONE_PLAN.md` §9; nothing was renumbered and no
+future loop may file new host work under those ranges retroactively.
+
 ---
 
 ## 8. Roadmap

@@ -3,6 +3,7 @@ package com.botbuddy.mobile.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,10 +11,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import com.botbuddy.mobile.data.buildTableData
 import com.botbuddy.mobile.ui.theme.Danger
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -35,6 +36,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
@@ -42,7 +44,6 @@ import coil.compose.AsyncImagePainter
 import coil.compose.rememberAsyncImagePainter
 import com.mikepenz.markdown.compose.elements.MarkdownCodeBlock
 import com.mikepenz.markdown.compose.elements.MarkdownCodeFence
-import com.mikepenz.markdown.compose.elements.MarkdownDivider
 import com.mikepenz.markdown.compose.elements.MarkdownTable
 import com.mikepenz.markdown.compose.components.MarkdownComponentModel
 import com.mikepenz.markdown.compose.components.markdownComponents
@@ -58,16 +59,12 @@ import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.graphics.painter.Painter
 import com.mikepenz.markdown.utils.getUnescapedTextInNode
 import org.intellij.markdown.MarkdownElementTypes
-import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.findChildOfType
 import org.intellij.markdown.flavours.gfm.GFMElementTypes
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 
 /** Blocks longer than this many rendered lines start collapsed (desktop parity: 12). */
 private const val CODE_COLLAPSE_LINES = 12
-
-/** Minimum rendered width of one table cell — narrower tables stay inside the bubble. */
-private val TABLE_MIN_CELL_WIDTH = 96.dp
 
 /**
  * GFM markdown for chat bubbles — bold, lists, tables, code — matching the desktop's
@@ -76,9 +73,11 @@ private val TABLE_MIN_CELL_WIDTH = 96.dp
  * `surfaceVariant`.
  *
  * Sprint 4 (R1-02): the library's default block renderers are swapped for the ones below —
- * code fences gain a language label + copy + collapse (CHAT-07), tables scroll sideways
- * instead of crushing (CHAT-08), and markdown images render via Coil instead of alt text
- * (CHAT-09). The caller-provided [onToast] carries the "Copied" confirmation.
+ * code fences gain a language label + copy + collapse (CHAT-07) and markdown images render
+ * via Coil instead of alt text (CHAT-09). CU-01 (docs/CHAT_UX_PLAN.md §3) replaces the old
+ * sideways-scrolling table with the phone-native card stack: a themed header strip plus one
+ * themed card per data row, no horizontal scrolling anywhere in the table path. The
+ * caller-provided [onToast] carries the "Copied" confirmation.
  */
 @Composable
 fun MarkdownText(content: String, modifier: Modifier = Modifier, onToast: (String) -> Unit = {}) {
@@ -279,10 +278,14 @@ private fun CodeBlockShell(code: String, language: String, onToast: (String) -> 
 }
 
 /**
- * Tables (CHAT-08): the whole table scrolls sideways as one unit instead of crushing cells;
- * cells keep a [TABLE_MIN_CELL_WIDTH] floor and wrap their text, the header row is bold on
- * a emphasised background. Cell content renders as plain text — replies carry simple cells,
- * and inline markup inside a cell is rare enough to accept literally on the phone.
+ * Tables (CU-01, D-CU-1/2): the card stack. The AST walk stays exactly as before (D-CU-3) —
+ * the HEADER child's CELL tokens and each ROW child's CELL tokens, unescaped via
+ * [getUnescapedTextInNode] — and feeds the pure [buildTableData] mapper. No HEADER child
+ * (e.g. a bare separator row) falls back to the library renderer unchanged; a table with
+ * the expected shape renders as a themed header strip plus one themed card per data row of
+ * label:value pairs that fits the bubble — no sideways scrolling anywhere. Cell content
+ * renders as plain text — replies carry simple cells, and inline markup inside a cell is
+ * rare enough to accept literally on the phone (D-CU non-goal).
  */
 @Composable
 private fun BuddyMarkdownTable(model: MarkdownComponentModel) {
@@ -293,44 +296,91 @@ private fun BuddyMarkdownTable(model: MarkdownComponentModel) {
         MarkdownTable(model.content, model.node, style = model.typography.text)
         return
     }
+    val headerCells = header.children
+        .filter { it.type == GFMTokenTypes.CELL }
+        .map { it.getUnescapedTextInNode(model.content).trim() }
+    val rowCells = rows.map { row ->
+        row.children
+            .filter { it.type == GFMTokenTypes.CELL }
+            .map { it.getUnescapedTextInNode(model.content).trim() }
+    }
+    val table = remember(headerCells, rowCells) { buildTableData(headerCells, rowCells) }
+    if (table == null) {
+        // Malformed beyond the mapper's repair (no usable header cells) — library branch.
+        MarkdownTable(model.content, model.node, style = model.typography.text)
+        return
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .horizontalScroll(rememberScrollState()),
+            .background(MaterialTheme.colorScheme.surfaceVariant),
     ) {
-        Row(modifier = Modifier.background(MaterialTheme.colorScheme.surface)) {
-            header.children
-                .filter { it.type == GFMTokenTypes.CELL }
-                .forEach { cell -> TableCell(cell, model, emphasised = true) }
+        // Header strip: one entry per column, today's header-row look applied column-wise.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surface),
+        ) {
+            for (label in table.headers) {
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
         }
-        MarkdownDivider()
-        for (row in rows) {
-            Row(modifier = Modifier.background(MaterialTheme.colorScheme.surfaceVariant)) {
-                row.children
-                    .filter { it.type == GFMTokenTypes.CELL }
-                    .forEach { cell -> TableCell(cell, model, emphasised = false) }
+        // One card per data row; label:value pairs inside. Zero data rows → header strip only.
+        for (row in table.rows) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                for (column in table.headers.indices) {
+                    val label = table.headers[column]
+                    val value = row.getOrElse(column) { "" }
+                    Row(verticalAlignment = Alignment.Top) {
+                        if (label.isNotBlank()) {
+                            // Label bounded to ≤ 40 % of the card (weight split — the single
+                            // uniform choice), value wraps in the rest (D-CU-2).
+                            Text(
+                                label,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .weight(0.4f)
+                                    .padding(end = 8.dp),
+                            )
+                        }
+                        Text(
+                            // Blank values render as an em dash so a pair never collapses
+                            // into an empty row (D-CU-2).
+                            value.ifBlank { "—" },
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                            color = if (value.isBlank()) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            modifier = Modifier.weight(if (label.isNotBlank()) 0.6f else 1f),
+                        )
+                    }
+                }
             }
         }
     }
-}
-
-@Composable
-private fun TableCell(cell: ASTNode, model: MarkdownComponentModel, emphasised: Boolean) {
-    Text(
-        cell.getUnescapedTextInNode(model.content).trim(),
-        style = if (emphasised) {
-            MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
-        } else {
-            MaterialTheme.typography.bodyMedium
-        },
-        color = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier
-            .widthIn(min = TABLE_MIN_CELL_WIDTH)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-    )
 }
 
 /**

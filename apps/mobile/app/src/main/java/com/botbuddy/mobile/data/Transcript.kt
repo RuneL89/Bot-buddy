@@ -44,11 +44,20 @@ sealed interface TranscriptItem {
     /**
      * Consecutive assistant messages of one run, drawn as a single bubble with one mascot
      * (CHAT-01, REQ-01). [isLive] is true while any of its messages is still streaming.
+     *
+     * CU-02 (docs/CHAT_UX_PLAN.md §4.1): closed groups carry the final/earlier split —
+     * [final] is the last settled assistant row (the answer) and [earlier] is every other
+     * row in original order (interim narration, trailing non-assistant rows). The split is
+     * precomputed here on every transcript recompute, which is what makes it retroactive
+     * for old chats with no migration (D-CU-13); the renderer uses it only when [isLive]
+     * is false — while a run streams, the group renders exactly as before.
      */
     data class AssistantGroup(
         val runId: String,
         val messages: List<ChatMessageUi>,
         val isLive: Boolean,
+        val final: ChatMessageUi,
+        val earlier: List<ChatMessageUi>,
     ) : TranscriptItem {
         override val key: String get() = "group-${messages.first().id}"
     }
@@ -101,10 +110,13 @@ fun buildTranscript(
         val group = open
         open = null
         if (group.isNullOrEmpty()) return
+        val split = splitFinalEarlier(group) ?: return
         items += TranscriptItem.AssistantGroup(
             runId = group.first().runId,
             messages = group.toList(),
             isLive = group.any { it.pending },
+            final = split.final,
+            earlier = split.earlier,
         )
     }
 
@@ -179,3 +191,48 @@ private fun dayLabel(day: LocalDate, today: LocalDate, locale: Locale): String =
     today.minusDays(1) -> "Yesterday"
     else -> day.format(DateTimeFormatter.ofPattern("d MMM", locale))
 }
+
+/**
+ * One closed group's final/earlier split (CU-02, docs/CHAT_UX_PLAN.md §4.1): [final] is the
+ * last row with `role == "assistant"`, not pending and not a placeholder — the run's answer,
+ * and never a sentinel. [earlier] is every OTHER row of the group in original order,
+ * including trailing non-assistant rows (the host writes system rows like
+ * "Owner follow-ups delivered" after the answer) — D-CU-5's "all others are earlier".
+ *
+ * Pure over the `/messages` rows, so it re-derives on every transcript recompute: old
+ * chats re-render collapsed on open with no migration and no stored flag (D-CU-13).
+ * Failure rows are ordinary settled assistant rows, so `Run failed: …` IS the final row
+ * and is never hidden behind the expander (D-CU-8).
+ */
+data class FinalEarlier(val final: ChatMessageUi, val earlier: List<ChatMessageUi>)
+
+fun splitFinalEarlier(messages: List<ChatMessageUi>): FinalEarlier? {
+    if (messages.isEmpty()) return null
+    val finalIndex = messages.indexOfLast { it.role == "assistant" && !it.pending && !isPlaceholderRow(it) }
+    if (finalIndex < 0) {
+        // Degenerate carve (§4.1/D-CU-8): a group with no settled assistant row (e.g. a
+        // sentinel-only closed group) keeps today's shape — the last row stands alone as
+        // final and nothing goes to the expander.
+        return FinalEarlier(final = messages.last(), earlier = emptyList())
+    }
+    val earlier = messages.filterIndexed { index, _ -> index != finalIndex }
+    return FinalEarlier(final = messages[finalIndex], earlier = earlier)
+}
+
+/**
+ * Rows that actually render (D-CU-8/D-CU-15): placeholder rows are excluded from the
+ * expander's count, so "Earlier updates (N)" never counts a sentinel. Counted, never guessed.
+ */
+fun visibleRowCount(messages: List<ChatMessageUi>): Int = messages.count { !isPlaceholderRow(it) }
+
+/**
+ * The ask-ending heuristic (CU-02, docs/CHAT_UX_PLAN.md §4.2): a closed group ENDED by
+ * handing the owner something to act on when EITHER its final row carries a `bb-widget`
+ * fence (the same [WIDGET_RE] the bubble splitter uses — one source of truth) OR a pending
+ * approval/vault request exists for this run at finish ([askRunIds] holds the run ids of
+ * the pending asks, collected in ChatScreen; blank-runId cards never enter the set because
+ * they cannot be attributed to a run). Pure — the layout it drives is derived, never
+ * persisted, so the group re-renders per the plain rule once the ask resolves.
+ */
+fun isAskEnding(finalRowContent: String, runId: String, askRunIds: Set<String>): Boolean =
+    WIDGET_RE.containsMatchIn(finalRowContent) || (runId.isNotBlank() && runId in askRunIds)

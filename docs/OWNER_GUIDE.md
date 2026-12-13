@@ -188,6 +188,31 @@ Cards that start from the phone never expire; background cards from the laptop k
   MCP servers, and authoring skills are desktop-only actions — the phone is browse +
   toggle, never install.
 
+### Chat on the phone (added v1.3.0)
+
+How Buddy's replies read on the phone now:
+
+- **Tables render as cards**: a markdown table in a reply becomes a themed header strip
+  plus one card per row (each row a label:value list) that fits the bubble — no more
+  sideways scrolling, and values wrap. Old chats get the same treatment automatically
+  the next time you open them.
+- **The answer is the bubble**: when a run finishes, its interim narration ("Looking that
+  up…", progress lines) collapses behind **"▸ Earlier updates (N)"** above the final
+  answer. Tap it to read the earlier updates (dimmed); tap again to hide. This applies
+  to every chat, old and new. If a reply ends by asking you something (a widget or an
+  approval), the question/widget stays in view below the expander and the decision card
+  stays pinned above the composer as usual — nothing is ever hidden behind the collapse.
+- **Buddy's thinking**: while a run works you'll see a small **"Thinking…"** line with a
+  peek at the latest thought next to the mascot — tap it for the full thought. After a
+  run finishes, a muted **"✦ Thought process"** chip sits under the reply for the same
+  purpose. The sheet shows the raw text in monospace (it's model output, rendered as
+  data — never interpreted), with **"Jump to latest"** to scroll to the end. On old
+  chats (or after restarting the app) the chip fetches the saved thinking from the
+  laptop the first time it's needed; runs that never streamed thinking show no chip.
+- **Smarter notifications**: a finished run's notification now shows what was delivered
+  — a snippet of the final reply (about 120 characters) instead of the generic "Tap to
+  open the chat". The title is still "Done: …".
+
 Entry points worth knowing:
 
 - **Long-press the app icon** for two shortcuts: **New chat** and **Approvals**.
