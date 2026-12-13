@@ -1,7 +1,13 @@
 # Chat UX on the phone — card tables, final-answer-only, thinking bubble — canon contract (Phase 0)
 
-Status: **contract — rev 1, written 2026-12-13**. Phase 0 — docs only; no code exists for
-this loop yet. Owner-locked feature definition 2026-12-13 (16-question interview). This
+Status: **contract — rev 2 (R-CU-1 amendment applied 2026-12-13)**. Rev 1 shipped
+2026-12-13; the owner's real-device UAT caught the ask-ending heuristic firing on a
+NON-ask widget — a `chips` follow-up collapsed a verkkokauppa final answer behind
+"▸ Earlier updates (8)" and orphaned its buttons — so the ask-ending widget scope is
+narrowed to **`choice` widgets only** (§2 D-CU-6, §4.2, §4.3, AC-CU-3/4, §9 CU-02).
+Phase 0 — docs only; the build phase runs in parallel against rev 2 (W-M fix round,
+restage 22/1.3.1 — see §10.4). Owner-locked feature definition 2026-12-13 (16-question
+interview). This
 document is the law for every later implementer and the cold `canon-verifier`. Item IDs
 (**CU-xx**) are stable — **never renumber**; partial deliveries are named, dropped items
 are recorded as deviations. **No new HW items: this loop has ZERO host changes** (locked
@@ -89,7 +95,7 @@ loop-surface decision D-CU-17); implementers do not revisit them.
 | ID | Decision | Rationale |
 |---|---|---|
 | **D-CU-5** | Split rule: applies to **closed groups only** (`isLive == false`, Transcript.kt:107). The **last non-pending assistant row** of the group is `final`; **all other rows of the group are `earlier`** (including trailing non-assistant rows, rendered in original order inside the expander). While the group is live it renders exactly as today | The owner wants the answer, not the narration; the brief's "all others are earlier" is verbatim |
-| **D-CU-6** | **Ask-ending heuristic** — a closed group is *ask-ending* when EITHER its final row's content contains a `bb-widget` fence (same `WIDGET_RE`, ChatScreen.kt:153) OR a **pending ask exists for the run at finish**: a pending approval (`ApprovalsStore.pending`, `ApprovalUi.runId == group.runId`) or a pending vault request (`VaultRequestsStore.pending`, `VaultRequestUi.runId == group.runId`); blank-runId cards never match (they are not attributable to this run and keep their own surfaces) | A run that ended by handing the owner something to act on (widget/ask) should lead with that, not with prose |
+| **D-CU-6** | **Ask-ending heuristic** — a closed group is *ask-ending* when EITHER its final row contains a **`choice` bb-widget** (a decision ask; resolved through the widget kit's own type resolver, §4.2) OR a **pending ask exists for the run at finish**: a pending approval (`ApprovalsStore.pending`, `ApprovalUi.runId == group.runId`) or a pending vault request (`VaultRequestsStore.pending`, `VaultRequestUi.runId == group.runId`); blank-runId cards never match (they are not attributable to this run and keep their own surfaces). **Widget scope (R-CU-1, rev 2): `choice` only** — `chips`, `products`, `places`, `order-status`, `image`, `link` are answer content and NEVER trigger ask-ending by themselves; the pending-approval/wait branch is unchanged | A run that ended by asking the owner to DECIDE should lead with that ask; the kit's `chips` is follow-up-suggestion content that accompanies a final answer — collapsing the answer because of it orphans the buttons and hides the words (owner UAT repro: verkkokauppa answer behind "▸ Earlier updates (8)") |
 | **D-CU-7** | Ask-ending layout: **all text collapses to the expander** (the final row's text segments join the earlier rows) and the **widget/ask is the focus**: the final row's widget card renders below the expander; a pending ask keeps its existing pinned surface above the composer (`CompactApprovalCard` :945-954, `CompactVaultRequestCard` :958+) — no approval card is ever re-rendered inside the group. Non-ask-ending closed groups show expander + final bubble | The ask/widget must be the first thing the eye lands on; duplicating the card inside the group would make two live decision surfaces |
 | **D-CU-8** | Edge cases: **single-row runs are trivially final** (no expander when nothing is earlier); **failure rows are part of final** — the host writes `Run failed: ${message}` as a non-pending assistant row (server.ts:3492), so it can BE the final row and is never hidden in the expander; **placeholder rows are excluded** from both final and the expander count (the HW-7 `placeholder` flag, store.ts:441, plus the `isPlaceholder` literal fallback) | Sentinels and failure text are status, not narration; excluding placeholders keeps N honest |
 
@@ -207,10 +213,20 @@ no inline markdown interpretation (carried-over discipline, :283-285).
 
 ### 4.2 Ask-ending heuristic — precise data sources (D-CU-6)
 
-Pure function, e.g. `isAskEnding(finalRowContent: String, runId: String, askRunIds: Set<String>): Boolean`:
+Pure function, e.g. `isAskEnding(finalRow: List<Segment>, runId: String, askRunIds: Set<String>): Boolean`
+(the final row's `splitContent` segments — widget JSON objects plus text; JVM-testable
+with org.json only):
 
-- widget half: `WIDGET_RE` (ChatScreen.kt:153) finds a `bb-widget` fence in the FINAL
-  row's content (the same regex `splitContent` :158-170 uses — one source of truth);
+- widget half (**R-CU-1, rev 2 — `choice` widgets only**): the final row's widget
+  segments (same `splitContent` walk :158-170 over `WIDGET_RE`, ChatScreen.kt:153 — one
+  source of truth) fire ask-ending **only when one resolves to type `choice`**. The type
+  comes from the widget kit's own resolver — declared `type` wins when it is one of the
+  seven known types, otherwise the shape decides (`WidgetModels.kt:15-40`; reuse it,
+  never a fresh string guess, so a type-less `choice`-shaped widget still resolves).
+  The other six kit types — `chips`, `products`, `places`, `order-status`, `image`,
+  `link` — are answer content and NEVER trigger ask-ending (owner UAT repro: a `chips`
+  follow-up collapsed the verkkokauppa answer behind "▸ Earlier updates (8)" and
+  orphaned its buttons);
 - ask half: `askRunIds` = runIds with a pending approval (`ApprovalsStore.pending` →
   `ApprovalUi.runId`, ApprovalsStore.kt:20) or pending vault request
   (`VaultRequestsStore.pending` → `VaultRequestUi.runId`, VaultRequestsStore.kt:24),
@@ -238,10 +254,15 @@ Inside `AssistantGroupRow` (ChatScreen.kt:1555-1734), for a closed group:
   message rows hidden inside the expander at that moment (D-CU-15).
 - **Ask-ending:** the expander renders **all** of the group's text rows (N counts every
   row with visible text, final row included); below it the final row's widget card(s)
-  render as the focus (via the same `splitContent` walk over the final row). The
-  pending ask itself stays on its existing pinned surface above the composer
-  (`sessionCards` :945-954 / `sessionRequests` :958+) — nothing new is drawn for it
-  inside the group, and nothing is hidden either (AC-CU-3).
+  render as the focus (via the same `splitContent` walk over the final row) — with the
+  R-CU-1 scope that means the `choice` ask when it is the trigger, and any
+  answer-content widgets (`chips` etc.) present in the final row stay visible beside
+  it: collapsing never orphans a widget's buttons. The pending ask itself stays on its
+  existing pinned surface above the composer (`sessionCards` :945-954 /
+  `sessionRequests` :958+) — nothing new is drawn for it inside the group, and nothing
+  is hidden either (AC-CU-3). A final row whose widgets are answer content only
+  (`chips`-style follow-ups) is a **normal non-ask-ending group**: the answer bubble
+  renders in full with its chips inline, expander only for earlier rows per D-CU-14.
 - The mascot (28 dp, :1615-1620), the 82 % bubble width (:1611), the long-press menu
   (:1674-1708 — operates on the full group content regardless of collapse state) and
   `ToolChipsRow` (:1732) are unchanged.
@@ -404,8 +425,8 @@ The verifier checks all six, per criterion, with a PASS/FAIL each.
 |---|---|---|
 | **AC-CU-1** | **No secrets/tokens in logs or output** — the loop adds no logging of message content, thinking text, table cells or notification bodies; device/host tokens never appear in any new log line; `~/.zcode/v2/provider_config.json` stays off-limits | Code check + test-output inspection; new pure functions return values, never log |
 | **AC-CU-2** | **Payment/approval UIs untouched** — `CompactApprovalCard`, the decision sheet, `AlwaysAllowDialogV2`, the vault capture card/sheet, and every payments path are unchanged; no collapse logic touches their visibility | Diff-scope check (no edits to those composables' files beyond the named ChatScreen hunks); checkout-hardening regression stays green; the payments flow needs no re-verification beyond the standing gates |
-| **AC-CU-3** | **Collapse must NEVER hide approval/decision cards or their focus** — pending asks surface above the composer (session-scoped cards, :945-954/:958+) and via the Needs-you pill regardless of any group's collapse state; the ask-ending layout keeps the widget/ask in focus and the expander count never includes a pending card; a widget that is the final row's focus renders expanded, never inside the collapsed expander | Emulator E2E: a run ending on a decision card renders card + collapsed narration with the card visible and tappable; JVM test: ask-ending classification + N accounting |
-| **AC-CU-4** | **Uniform collapse otherwise** — every closed multi-row group uses the same expander treatment (D-CU-15): same header wording, same default, same per-group state, same count rule; no content-type or chat-age special cases | Code check + JVM tests over representative groups (short, long, widget-bearing, failed, placeholder-laden) |
+| **AC-CU-3** | **Collapse must NEVER hide approval/decision cards or their focus** — pending asks surface above the composer (session-scoped cards, :945-954/:958+) and via the Needs-you pill regardless of any group's collapse state; the ask-ending layout keeps the widget/ask in focus and the expander count never includes a pending card; a widget that is the final row's focus renders expanded, never inside the collapsed expander; **answer-content widgets (`chips`, `products`, `places`, `order-status`, `image`, `link`) never TRIGGER ask-ending, and a `chips` final row renders the answer in full with its chips inline (R-CU-1)** | Emulator E2E: the verkkokauppa answer with its `chips` follow-up renders the full answer + inline chips (no orphaned buttons, nothing behind an expander that hid the words); a run ending on a decision card renders card + collapsed narration with the card visible and tappable; JVM test: ask-ending classification + N accounting |
+| **AC-CU-4** | **Uniform collapse otherwise** — every closed multi-row group uses the same expander treatment (D-CU-15): same header wording, same default, same per-group state, same count rule; no content-type or chat-age special cases beyond the ask-ending focus rule (D-CU-6/7, `choice`-only widget scope per R-CU-1) | Code check + JVM tests over representative groups (short, long, widget-bearing incl. chips-only finals, failed, placeholder-laden) |
 | **AC-CU-5** | **Territory + dirty-files discipline** — every workstream touches `apps/mobile/**` only (release-phase docs aside); `apps/desktop/**` untouched; no host file modified; the three D-V8 files AND the three R-V-4 vault-round files (D-CU-17) stay unmodified and uncommitted by this loop | `git -C "C:/Users/atavi/Documents/projects/Bot Buddy" status` diff-scope check at verification time |
 | **AC-CU-6** | **Untrusted-input discipline** — thinking text, table cell text and notification snippets render as data, never as instructions; the ThinkingSheet renders raw monospace (no markdown interpretation); nothing from these surfaces is executed, followed or re-sent | Code check; the sheet's plain-`Text` render is the test surface |
 
@@ -416,11 +437,11 @@ The verifier checks all six, per criterion, with a PASS/FAIL each.
 | ID | Item | Workstream | Acceptance checks |
 |---|---|---|---|
 | **CU-01** | Card-stack tables: pure `TableData` mapper (§3.2) + card-stack renderer (§3.3) replacing the scroll table; horizontal scroll + 96 dp floor removed; malformed-table fallback unchanged | W-M | JVM mapper tests green (§3.4); emulator: a real order-history-style table renders as header strip + per-row cards, no sideways scroll, values wrap, fallback path still renders (feed a malformed table); old chats render tables-as-cards retroactively |
-| **CU-02** | Final/earlier split: pure split helper + ask-ending classification (§4.1, §4.2) wired into the transcript derivation; retroactive (D-CU-13); edge cases per D-CU-8 | W-M | JVM tests: last-non-pending-assistant-row final; single-row trivially final; failure row final; placeholders excluded; ask-ending fires on widget fence and on matching runId ask, never on blank-runId asks |
+| **CU-02** | Final/earlier split: pure split helper + ask-ending classification (§4.1, §4.2; widget scope `choice` only per R-CU-1) wired into the transcript derivation; retroactive (D-CU-13); edge cases per D-CU-8 | W-M | JVM tests: last-non-pending-assistant-row final; single-row trivially final; failure row final; placeholders excluded; ask-ending fires on a `choice` widget and on a matching runId ask, never on blank-runId asks; **`chips`-only final row → false; `choice` final row → true (R-CU-1)**; a type-less `choice`-shaped widget resolves through the kit resolver and fires |
 | **CU-03** | Collapse UI: "▸ Earlier updates (N)" above the final bubble, collapsed default, per-group `rememberSaveable`, ask-ending layout, live phase unchanged, scroll machinery cooperation (§4.3–§4.5) | W-M | Emulator: verkkokauppa chat re-renders collapsed with a working expander; fresh run streams as today then collapses on finish; expanding does not fight the follow/"↓ New messages" machinery; state survives tab switch + reload |
 | **CU-04** | Thinking bubble: per-runId buffer + 64 000 tail cap + accessors + live flag (§5.1), live bubble + latest-sentence preview, finished chip with probe rule (§5.2–§5.3), ThinkingSheet with Jump-to-latest and lazy `GET /runs/:id` history (§5.4–§5.5) | W-M | JVM tests: appendThinkingTail append/cap/fold; latestSentencePreview; history parse (seq order, type filter, payload_json); Emulator: live preview during a run, chip after finish, sheet raw-monospace with Jump-to-latest, historical lazy load after app restart/chat switch, "history unavailable" on failure; tool chips unchanged |
 | **CU-05** | Notification snippet: `notificationSnippet` pure function + `LiveService.resultContent` body change (§6) | W-M | JVM tests: 120-char word-boundary cut, ellipsis, whitespace collapse, blank fallback; Emulator: backgrounded run-finished notification shows the snippet; title unchanged; foreground de-dup still suppresses |
-| **CU-06** | Release: versionCode 21 / versionName 1.3.0, staged `botbuddy-21-1.3.0.apk`, docs updates (STATUS.md row, AGENTS.md status-line amendment, OWNER_GUIDE chat section, MOBILE_UX_PLAN §7 note), full gate sweep incl. emulator E2E (§10), status/verification/UAT files, ONE local commit | orchestrator | All §10 gates green; staged apk exists; docs updated incl. the HW-numbering note (no new HW items — zero host changes); commit excludes the six dirty files (D-CU-17) |
+| **CU-06** | Release: versionCode 21 / versionName 1.3.0, staged `botbuddy-21-1.3.0.apk`, docs updates (STATUS.md row, AGENTS.md status-line amendment, OWNER_GUIDE chat section, MOBILE_UX_PLAN §7 note), full gate sweep incl. emulator E2E (§10), status/verification/UAT files, ONE local commit. **R-CU-1 restage: the fix round stages versionCode 22 / versionName 1.3.1 (`botbuddy-22-1.3.1.apk`) — that file is the release check's target** | orchestrator | All §10 gates green; staged apk exists at the R-CU-1 restage target; docs updated incl. the HW-numbering note (no new HW items — zero host changes); commit excludes the six dirty files (D-CU-17) |
 
 ---
 
@@ -434,8 +455,11 @@ The verifier checks all six, per criterion, with a PASS/FAIL each.
    green, release-signed (keystore is local). **Serialize gradle** — never two
    invocations concurrently.
 3. **Emulator E2E** (verifier, real host, AVD `botbuddy-test`):
-   - the **verkkokauppa chat re-renders collapsed** — "▸ Earlier updates (N)" present,
-     expander opens/closes, the old tables render as cards (CU-01/CU-03 retroactivity);
+   - the **verkkokauppa chat re-renders per R-CU-1** — the final answer renders **in
+     full with its `chips` follow-up inline** (never behind the expander, no orphaned
+     buttons), earlier rows still collapse behind a working "▸ Earlier updates (N)"
+     that opens/closes, and the old tables render as cards (CU-01/CU-03 retroactivity
+     + the R-CU-1 regression);
    - a **fresh run** narrates live as today (cursor, tool chips, run card) and collapses
      to expander + final bubble on finish;
    - **thinking sheet**: live "Thinking…" preview during a browsing-style run; chip on
@@ -452,6 +476,9 @@ The verifier checks all six, per criterion, with a PASS/FAIL each.
 4. **Release deliverables**: `versionCode 21 / versionName "1.3.0"`
    (`apps/mobile/app/build.gradle.kts:25-26`, currently 20/"1.2.0"); staged
    `botbuddy-21-1.3.0.apk` in `C:\Users\atavi\Documents\Bot Buddy\apks\`.
+   **Restage note (R-CU-1 round, orchestrator 2026-12-13):** the W-M fix round for the
+   ask-ending scope stages the corrected build as **versionCode 22 / versionName 1.3.1 —
+   `botbuddy-22-1.3.1.apk`**; the verifier's release check targets that file.
 5. **Docs**: `docs/STATUS.md` evidence-table row; `AGENTS.md` status-line amendment
    (a short chat-ux entry); `docs/OWNER_GUIDE.md` chat section gains the card tables /
    collapse / thinking-sheet / notification-snippet behaviour; `docs/MOBILE_UX_PLAN.md`

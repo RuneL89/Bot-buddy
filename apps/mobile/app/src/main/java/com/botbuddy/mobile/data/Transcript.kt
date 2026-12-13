@@ -1,5 +1,6 @@
 package com.botbuddy.mobile.data
 
+import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -226,13 +227,42 @@ fun splitFinalEarlier(messages: List<ChatMessageUi>): FinalEarlier? {
 fun visibleRowCount(messages: List<ChatMessageUi>): Int = messages.count { !isPlaceholderRow(it) }
 
 /**
- * The ask-ending heuristic (CU-02, docs/CHAT_UX_PLAN.md §4.2): a closed group ENDED by
- * handing the owner something to act on when EITHER its final row carries a `bb-widget`
- * fence (the same [WIDGET_RE] the bubble splitter uses — one source of truth) OR a pending
+ * The widget type that counts as a genuine DECISION ask (§4.2 as amended, fix rounds 2-3):
+ * a `choice` fence hands the owner a decision to make, so the group ends on an ask.
+ * Everything else in the widget kit (products, places, image, link, order-status, chips)
+ * is ANSWER content — a verkkokauppa answer ending in a follow-up `chips` row used to
+ * collapse the WHOLE final answer behind "▸ Earlier updates (N)", leaving only orphaned
+ * chip buttons. A chips row never ends a run as an ask on its own.
+ */
+const val ASK_WIDGET_TYPE = "choice"
+
+/**
+ * True when [content] carries a `bb-widget` fence of the ask kind ([ASK_WIDGET_TYPE]).
+ * The type resolves through the kit's OWN [inferWidgetType] (D-CU-6, fix round 3): the
+ * declared `type` wins when it is a known one, otherwise the SHAPE decides — so a type-less
+ * `{"options":[…]}` widget and an unknown-declared-type choice shape both fire ask-ending,
+ * exactly as the chat renders them. Parses the fence bodies with the same shape the bubble
+ * splitter uses (same [WIDGET_RE], same trim + JSONObject-or-skip), so a fence the chat
+ * renders as a widget is exactly a fence this reads — a fence that is not a JSON object
+ * renders as text and is never an ask.
+ */
+fun askWidgetFence(content: String): Boolean {
+    for (match in WIDGET_RE.findAll(content)) {
+        val json = runCatching { JSONObject(match.groupValues[1].trim()) }.getOrNull() ?: continue
+        if (inferWidgetType(json) == ASK_WIDGET_TYPE) return true
+    }
+    return false
+}
+
+/**
+ * The ask-ending heuristic (CU-02, docs/CHAT_UX_PLAN.md §4.2 as amended by the owner-UAT
+ * fix round 2): a closed group ENDED by handing the owner something to act on when EITHER
+ * its final row carries an ASK widget fence ([askWidgetFence] — `choice` only; chips/
+ * products/… are answer content and never trigger it on their own) OR a pending
  * approval/vault request exists for this run at finish ([askRunIds] holds the run ids of
  * the pending asks, collected in ChatScreen; blank-runId cards never enter the set because
  * they cannot be attributed to a run). Pure — the layout it drives is derived, never
  * persisted, so the group re-renders per the plain rule once the ask resolves.
  */
 fun isAskEnding(finalRowContent: String, runId: String, askRunIds: Set<String>): Boolean =
-    WIDGET_RE.containsMatchIn(finalRowContent) || (runId.isNotBlank() && runId in askRunIds)
+    askWidgetFence(finalRowContent) || (runId.isNotBlank() && runId in askRunIds)

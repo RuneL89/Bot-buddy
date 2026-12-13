@@ -20,10 +20,13 @@ android {
         applicationId = "com.botbuddy.mobile"
         minSdk = 34
         targetSdk = 35
-        // Chat UX on the phone (docs/CHAT_UX_PLAN.md CU-06): released 1.2.0 stays
-        // code 20.
-        versionCode = 21
-        versionName = "1.3.0"
+        // Chat UX on the phone (docs/CHAT_UX_PLAN.md CU-06) released 1.3.0 / code 21 —
+        // that build carried the owner-UAT ask-ending misfire (a `chips` ANSWER widget
+        // collapsed the whole final answer behind the expander). 1.3.1 / 22 is the fix
+        // round: ask-ending narrowed to `choice` ask widgets (Transcript.kt
+        // ASK_WIDGET_TYPE); the pending-ask branch is unchanged.
+        versionCode = 22
+        versionName = "1.3.1"
     }
 
     signingConfigs {
