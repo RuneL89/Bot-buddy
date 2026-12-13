@@ -35,6 +35,10 @@ object AppGraph {
         private set
     lateinit var vaultRequests: VaultRequestsStore
         private set
+    // Hub ▸ Skills & plugins (docs/SKILLS_PHONE_PLAN.md §4.4): the read-only lists plus
+    // the per-bot tools matrix and its one admitted write, shared with any future pull.
+    lateinit var skills: SkillsStore
+        private set
     lateinit var live: LiveConnection
         private set
 
@@ -86,6 +90,7 @@ object AppGraph {
         // capture store — vault.requested/vault.resolved land in it through the connection.
         vault = VaultStore()
         vaultRequests = VaultRequestsStore()
+        skills = SkillsStore()
         live = LiveConnection(store, chat, approvals, activity, runs, tasks, routines, vaultRequests)
         // Remember the last open chat (an id, not content) so a restart reopens it, and
         // keep the run card pointed at the open chat — the card is keyed per session.

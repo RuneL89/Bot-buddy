@@ -358,16 +358,14 @@ describe('vault + addresses device routes (HW-12)', () => {
       expect(res.statusCode, `${method} ${url}`).toBe(403);
     }
 
-    // Desktop-only surfaces stay desktop-only.
+    // Desktop-only surfaces stay desktop-only. (HW-20, docs/SKILLS_PHONE_PLAN.md §3.2:
+    // GET/PUT /bots/:id/tools, GET /zcode/mcp and GET /skills moved OUT of this list into
+    // the named migration below — they are now device-admitted with per-rule tests.)
     for (const [method, url] of [
       ['GET', '/vault/cards'],
       ['POST', '/vault/cards'],
       ['GET', '/vault/logins'],
       ['POST', '/vault/logins'],
-      ['GET', `/bots/${device.id}/tools`],
-      ['PUT', `/bots/${device.id}/tools`],
-      ['GET', '/zcode/mcp'],
-      ['GET', '/skills'],
     ] as Array<[string, string]>) {
       const res = await tailnet.inject({ method, url, headers, payload: method === 'GET' ? undefined : {} });
       expect(res.statusCode, `${method} ${url}`).toBe(403);
@@ -419,6 +417,153 @@ describe('vault + addresses device routes (HW-12)', () => {
     expect(strayRequests.json()).toEqual({ ok: true });
     // Two-segment paths still cannot pass (the rule matches one segment only).
     expect((await tailnet.inject({ method: 'DELETE', url: '/vault/items/some-id', headers })).statusCode).toBe(403);
+
+    await server.app.close();
+    await tailnet.close();
+    store.close();
+  });
+});
+
+// HW-20/HW-21 (docs/SKILLS_PHONE_PLAN.md §3.2–§3.4): the six skills/plugins device
+// admissions — five reads + the ONE write (PUT /bots/:id/tools, full-list replace,
+// <=200 entries, audited `permission` with device attribution). The four assertions that
+// used to pin these routes inside the "Desktop-only surfaces" 403 list above were
+// migrated into these positives as a named, reviewable test change (contract §3.2 note).
+describe('skills + plugins device routes (HW-20/HW-21)', () => {
+  it('admits each of the six rules and keeps every near-miss at the allowlist (403)', async () => {
+    const store = tempStore();
+    const server = tempServer(store);
+    const tailnet = tailnetOf(server, store);
+    const device = store.createDevice({ name: 'Test Phone', tokenHash: hashToken('devtoken') });
+    const headers = { authorization: 'Bearer devtoken', 'x-bb-device': device.id };
+    const bot = store.createBot({ slug: 'toggle-bot', name: 'Buddy', workspacePath: 'C:\\tmp' });
+
+    // Rule 1: GET /skills — bare array (the phone renders name + description only).
+    const skills = await tailnet.inject({ method: 'GET', url: '/skills', headers });
+    expect(skills.statusCode).toBe(200);
+    expect(Array.isArray(skills.json())).toBe(true);
+
+    // Rule 2: GET /zcode/mcp — { servers }; env key NAMES only, never values (AC-SP-5).
+    const mcp = await tailnet.inject({ method: 'GET', url: '/zcode/mcp', headers });
+    expect(mcp.statusCode).toBe(200);
+    expect(Array.isArray(mcp.json().servers)).toBe(true);
+    for (const entry of mcp.json().servers as any[]) {
+      expect(Object.keys(entry).sort()).toEqual(['args', 'botbuddy', 'command', 'envKeys', 'name']);
+      expect(Array.isArray(entry.envKeys)).toBe(true);
+    }
+
+    // Rule 3: GET /zcode/plugins — { installed, marketplaces }.
+    const plugins = await tailnet.inject({ method: 'GET', url: '/zcode/plugins', headers });
+    expect(plugins.statusCode).toBe(200);
+    expect(Array.isArray(plugins.json().installed)).toBe(true);
+    expect(Array.isArray(plugins.json().marketplaces)).toBe(true);
+
+    // Rule 4: GET /zcode/plugins/available — the marketplace id travels in the query
+    // string, which the matcher strips, so the bare path passes; an unknown marketplace
+    // gets the route's own 400, which proves allowlist passage (a refusal would be 403).
+    const available = await tailnet.inject({
+      method: 'GET',
+      url: '/zcode/plugins/available?marketplace=not-a-cached-marketplace',
+      headers,
+    });
+    expect(available.statusCode).toBe(400);
+
+    // Rule 5: GET /bots/:id/tools — the seeded bot's current disabled list.
+    const getTools = await tailnet.inject({ method: 'GET', url: `/bots/${bot.id}/tools`, headers });
+    expect(getTools.statusCode).toBe(200);
+    expect(getTools.json()).toEqual({ disabledTools: [] });
+
+    // Rule 6: PUT /bots/:id/tools — full-list replace, audited `permission` with device
+    // attribution (HW-21/D-SP-3: the route used to hardcode actor 'owner').
+    const putTools = await tailnet.inject({
+      method: 'PUT',
+      url: `/bots/${bot.id}/tools`,
+      headers,
+      payload: { disabledTools: ['mcp__wordcraft', 'some_non_server_entry'] },
+    });
+    expect(putTools.statusCode).toBe(200);
+    expect(putTools.json()).toEqual({ disabledTools: ['mcp__wordcraft', 'some_non_server_entry'] });
+    expect(store.getBotDisabledTools(bot.id)).toEqual(['mcp__wordcraft', 'some_non_server_entry']);
+    // listAudit is newest-first (ORDER BY rowid DESC) — [0] is the row this PUT appended.
+    const deviceAudit = store.listAudit().filter((row) => row.decision === 'permission')[0];
+    expect(deviceAudit?.actor).toBe(`phone:${device.id}`); // D-SP-3/D-V14
+    expect(deviceAudit?.resultSummary).toContain('mcp__wordcraft');
+    expect(deviceAudit?.resultSummary).toContain('some_non_server_entry');
+
+    // HW-21 acceptance: a desktop-bearer PUT on loopback (no device header) audits 'owner'.
+    const desktopPut = await server.app.inject({
+      method: 'PUT',
+      url: `/bots/${bot.id}/tools`,
+      headers: DESKTOP,
+      payload: { disabledTools: ['mcp__gridcraft'] },
+    });
+    expect(desktopPut.statusCode).toBe(200);
+    const ownerAudit = store.listAudit().filter((row) => row.decision === 'permission')[0];
+    expect(ownerAudit?.actor).toBe('owner');
+
+    // Near-misses: every one dies at the allowlist (403), never at a handler — no write
+    // verb on this surface is device-admitted beyond the one tools PUT (AC-SP-1).
+    const refused: Array<[string, string]> = [
+      // skills: authoring stays desktop-only
+      ['POST', '/skills'],
+      ['DELETE', '/skills/skill_1'],
+      // mcp: add/remove and single-server reads stay desktop-only
+      ['POST', '/zcode/mcp'],
+      ['DELETE', '/zcode/mcp/wordcraft'],
+      ['GET', '/zcode/mcp/wordcraft'],
+      // plugins: install/toggle/marketplace-add stay desktop-only; no trailing segments
+      ['POST', '/zcode/plugins'],
+      ['POST', '/zcode/plugins/marketplace'],
+      ['POST', '/zcode/plugins/install'],
+      ['POST', '/zcode/plugins/toggle'],
+      ['GET', '/zcode/plugins/available/extra'],
+      // tools: the write is method- and path-pinned (bare /tools only)
+      ['GET', `/bots/${bot.id}/tools/extra`],
+      ['PUT', `/bots/${bot.id}/tools/extra`],
+      ['POST', `/bots/${bot.id}/tools`],
+      ['DELETE', `/bots/${bot.id}/tools`],
+    ];
+    for (const [method, url] of refused) {
+      const res = await tailnet.inject({ method, url, headers, payload: method === 'GET' ? undefined : {} });
+      expect(res.statusCode, `${method} ${url}`).toBe(403);
+    }
+
+    await server.app.close();
+    await tailnet.close();
+    store.close();
+  });
+
+  // D-SP-2 / AC-SP-3 (orchestrator ruling R-SP-2): the host ACCEPTS a device PUT whose
+  // list contains a stored payment-family entry — 200, persisted verbatim, no 400
+  // refusal (desktop parity: the desktop must be able to re-send such a list; the phone
+  // renders it loud with re-enable on next pull). Pure-subtraction invariant: the list
+  // reaches spawn only as --disallowed-tools, so a disabled tool can never be
+  // auto-allowed — the A5 policy engine, not this list, keeps payments carded, and
+  // payments.test.ts stays green.
+  it('accepts a stored payment tool entry verbatim (200; subtract-only at spawn)', async () => {
+    const store = tempStore();
+    const server = tempServer(store);
+    const tailnet = tailnetOf(server, store);
+    const device = store.createDevice({ name: 'Test Phone', tokenHash: hashToken('devtoken') });
+    const headers = { authorization: 'Bearer devtoken', 'x-bb-device': device.id };
+    const bot = store.createBot({ slug: 'payment-bot', name: 'Buddy', workspacePath: 'C:\\tmp' });
+
+    const put = await tailnet.inject({
+      method: 'PUT',
+      url: `/bots/${bot.id}/tools`,
+      headers,
+      payload: { disabledTools: ['mcp__botbuddy-browser__pay_with_saved_card', 'mcp__wordcraft'] },
+    });
+    expect(put.statusCode).toBe(200);
+
+    // Persisted verbatim — a stored payment entry survives; it is never silently dropped.
+    const get = await tailnet.inject({ method: 'GET', url: `/bots/${bot.id}/tools`, headers });
+    expect(get.statusCode).toBe(200);
+    expect(get.json()).toEqual({ disabledTools: ['mcp__botbuddy-browser__pay_with_saved_card', 'mcp__wordcraft'] });
+    // Audit carries tool names only — no tokens, no secrets (AC-SP-5).
+    const audit = store.listAudit().filter((row) => row.decision === 'permission')[0];
+    expect(audit?.actor).toBe(`phone:${device.id}`);
+    expect(audit?.resultSummary).toContain('pay_with_saved_card');
 
     await server.app.close();
     await tailnet.close();

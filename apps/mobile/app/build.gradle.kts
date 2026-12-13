@@ -20,10 +20,10 @@ android {
         applicationId = "com.botbuddy.mobile"
         minSdk = 34
         targetSdk = 35
-        // Fix-round builds (sprint 13 V-3): code 18+ per the status file's version note;
-        // the released 1.0.0 stays code 17.
-        versionCode = 19
-        versionName = "1.1.0"
+        // Skills & plugins on the phone (docs/SKILLS_PHONE_PLAN.md SP-07): released
+        // 1.1.0 stays code 19.
+        versionCode = 20
+        versionName = "1.2.0"
     }
 
     signingConfigs {

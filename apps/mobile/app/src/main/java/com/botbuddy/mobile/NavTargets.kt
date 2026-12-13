@@ -48,6 +48,11 @@ object NavTargets {
     const val TAB_ROUTINES = "routines"
     const val TAB_VAULT = "vault"
 
+    // Skills & plugins (docs/SKILLS_PHONE_PLAN.md §4.1): reachable from the Hub only — no
+    // notification or deep link targets it this loop, the constant keeps resolveTarget's
+    // mapping complete for any future sender.
+    const val TAB_SKILLS = "skills"
+
     /**
      * Map raw intent fields to a navigation target. Priority follows the senders: a
      * shortcut action wins, then the most specific item (conversation → decision → task

@@ -31,6 +31,10 @@ object Destinations {
     // notes, IDs — masked until an explicit hold-to-confirm reveal. Round B adds the
     // capture card the vault/<id> deep link will focus.
     const val VAULT = 18
+    // Hub ▸ Skills & plugins (docs/SKILLS_PHONE_PLAN.md §4): read-only browse of MCP
+    // servers / plugins / skills plus the per-bot tool toggles matrix (the one admitted
+    // write, PUT /bots/:id/tools). No deep link this loop — no notification targets it.
+    const val SKILLS_PLUGINS = 19
 
     /** Anything at 10+ renders above the Hub, not as one of the three bottom tabs. */
     fun isHubSubScreen(tab: Int): Boolean = tab >= 10
@@ -52,6 +56,7 @@ object Destinations {
         NavTargets.TAB_TASKS -> TASKS
         NavTargets.TAB_ROUTINES -> ROUTINES
         NavTargets.TAB_VAULT -> VAULT
+        NavTargets.TAB_SKILLS -> SKILLS_PLUGINS
         else -> CHAT
     }
 }

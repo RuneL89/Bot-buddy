@@ -56,6 +56,7 @@ class DestinationsTest {
             Destinations.APPROVALS, Destinations.ACTIVITY, Destinations.LAPTOP,
             Destinations.SETTINGS, Destinations.ROUTINES, Destinations.CODING,
             Destinations.REMOTE, Destinations.ABOUT, Destinations.VAULT,
+            Destinations.SKILLS_PLUGINS,
         )) {
             assertEquals("tab $tab", Destinations.HUB, Destinations.backTarget(tab))
         }
@@ -76,8 +77,16 @@ class DestinationsTest {
             Destinations.APPROVALS, Destinations.ACTIVITY, Destinations.LAPTOP,
             Destinations.SETTINGS, Destinations.ROUTINES, Destinations.CODING,
             Destinations.REMOTE, Destinations.ABOUT, Destinations.VAULT,
+            Destinations.SKILLS_PLUGINS,
         )) {
             assertTrue("tab $tab", tab >= 10)
         }
+    }
+
+    @Test
+    fun `skills and plugins is the next hub sub-screen after vault`() {
+        // SP-01 (docs/SKILLS_PHONE_PLAN.md §4.1): 19 directly after VAULT = 18.
+        assertEquals(Destinations.VAULT + 1, Destinations.SKILLS_PLUGINS)
+        assertEquals(Destinations.SKILLS_PLUGINS, Destinations.resolveTarget("skills"))
     }
 }

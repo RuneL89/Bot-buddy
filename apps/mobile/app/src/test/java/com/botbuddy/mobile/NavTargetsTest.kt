@@ -88,6 +88,9 @@ class NavTargetsTest {
         assertEquals("chat", parse(tab = "chat"))
         assertEquals("tasks", parse(tab = "tasks"))
         assertEquals("routines", parse(tab = "routines"))
+        // SP-01 (docs/SKILLS_PHONE_PLAN.md §4.1): the skills tab constant exists for any
+        // future sender; no notification or deep link targets it this loop.
+        assertEquals("skills", parse(tab = NavTargets.TAB_SKILLS))
     }
 
     @Test

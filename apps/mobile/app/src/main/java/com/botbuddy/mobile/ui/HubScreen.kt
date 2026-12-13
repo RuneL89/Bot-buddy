@@ -194,6 +194,13 @@ fun HubScreen(
                 value = "Start full-auto runs on the laptop",
                 onClick = { onOpen(Destinations.CODING) },
             )
+            // Skills & plugins (docs/SKILLS_PHONE_PLAN.md §4.1): between Coding and Settings.
+            HubRow(
+                icon = R.drawable.ic_row_skills,
+                label = "Skills & plugins",
+                value = "What Buddy can use — browse; toggle tools per bot",
+                onClick = { onOpen(Destinations.SKILLS_PLUGINS) },
+            )
             HubRow(
                 icon = R.drawable.ic_row_settings,
                 label = "Settings",
@@ -378,6 +385,9 @@ fun HubSettingsScreen(
     pendingCount: Int,
     onOpenDecisions: () -> Unit,
     onBack: () -> Unit = {},
+    // SP-02 (docs/SKILLS_PHONE_PLAN.md §4.1): the stale "tools are desktop-managed" claim
+    // ends here — the Tool-permissions row now points at Skills & plugins and opens it.
+    onOpenSkills: () -> Unit = {},
 ) {
     // F-03: bar first, content below it in the same Column (weight(1f)) — not siblings
     // where the scroll draws over the bar.
@@ -434,7 +444,8 @@ fun HubSettingsScreen(
             SettingsRow(
                 label = "Tool permissions",
                 value = permissionCount?.let { "$it rule${if (it == 1) "" else "s"}" } ?: "…",
-                caption = "Allow/ask rules per tool. Managed on the desktop.",
+                caption = "Allow/ask rules per tool stay on the desktop. Per-bot tool toggles live in Skills & plugins.",
+                onClick = onOpenSkills,
             )
             if (error.isNotEmpty()) {
                 Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
@@ -445,9 +456,16 @@ fun HubSettingsScreen(
 }
 
 @Composable
-private fun SettingsRow(label: String, value: String, caption: String) {
+private fun SettingsRow(label: String, value: String, caption: String, onClick: (() -> Unit)? = null) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-        Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                // SP-02: the Tool-permissions row is the one clickable row — it opens
+                // Skills & plugins, where per-bot tool toggles actually live.
+                .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+                .padding(14.dp),
+        ) {
             // A11Y-02: each managed setting reads as its own heading + value + caption.
             Text(label, style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
             Text(value, style = MaterialTheme.typography.bodyLarge)

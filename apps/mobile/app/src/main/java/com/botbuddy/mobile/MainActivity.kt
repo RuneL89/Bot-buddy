@@ -73,6 +73,7 @@ import com.botbuddy.mobile.ui.LaptopScreen
 import com.botbuddy.mobile.ui.PairScreen
 import com.botbuddy.mobile.ui.RemoteScreen
 import com.botbuddy.mobile.ui.RoutinesScreen
+import com.botbuddy.mobile.ui.SkillsScreen
 import com.botbuddy.mobile.ui.StatusScreen
 import com.botbuddy.mobile.ui.TasksScreen
 import com.botbuddy.mobile.ui.VaultScreen
@@ -570,6 +571,8 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             pendingCount = pendingCount,
                             onOpenDecisions = ::openNeedsYou,
                             onBack = { tab = Destinations.HUB },
+                            // SP-02: the Tool-permissions row opens Skills & plugins.
+                            onOpenSkills = { tab = Destinations.SKILLS_PLUGINS },
                         )
                         Destinations.ROUTINES -> RoutinesScreen(
                             api = AppGraph.api,
@@ -623,6 +626,15 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             onOpenDecisions = ::openNeedsYou,
                             onBack = { tab = Destinations.HUB },
                             vaultRequests = AppGraph.vaultRequests,
+                        )
+                        Destinations.SKILLS_PLUGINS -> SkillsScreen(
+                            api = AppGraph.api,
+                            skills = AppGraph.skills,
+                            onToast = { toast = it },
+                            linkLive = uiConn.live,
+                            pendingCount = pendingCount,
+                            onOpenDecisions = ::openNeedsYou,
+                            onBack = { tab = Destinations.HUB },
                         )
                     }
                 }

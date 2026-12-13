@@ -133,6 +133,21 @@ const ALLOWED: Array<{ m: string; re: RegExp }> = [
   { m: 'GET',    re: /^\/addresses$/ },
   { m: 'PUT',    re: /^\/addresses\/[\w-]+$/ },
   { m: 'DELETE', re: /^\/addresses\/[\w-]+$/ },
+  // Skills & plugins (owner-review list 2026-12-13, docs/SKILLS_PHONE_PLAN.md §3): the
+  // phone's Hub ▸ Skills & plugins — read-only browse of what the laptop's runs can use
+  // (MCP servers, installed plugins with availability/marketplace info, skills) plus the
+  // ONE admitted write: PUT /bots/:id/tools, the per-bot disabled-tool list (full-list
+  // replace, <=200 entries, audited `permission`). The list only ever SUBTRACTS tools at
+  // spawn (--disallowed-tools); payment/A5 tools stay carded by the policy engine no
+  // matter what it contains, and the phone renders them non-toggleable too. Plugin
+  // install/toggle, marketplace add, MCP add/remove and skills authoring stay desktop
+  // only; /internal/* stays hard-404 below.
+  { m: 'GET',    re: /^\/skills$/ },
+  { m: 'GET',    re: /^\/zcode\/mcp$/ },
+  { m: 'GET',    re: /^\/zcode\/plugins$/ },
+  { m: 'GET',    re: /^\/zcode\/plugins\/available$/ },
+  { m: 'GET',    re: /^\/bots\/[\w-]+\/tools$/ },
+  { m: 'PUT',    re: /^\/bots\/[\w-]+\/tools$/ },
 ];
 
 /** Remote GUI + app updates join in later phases; kept explicit here. */

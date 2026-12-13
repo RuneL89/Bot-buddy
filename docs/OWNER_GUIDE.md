@@ -169,6 +169,25 @@ the entry and continues the task (see §5).
 Cards that start from the phone never expire; background cards from the laptop keep the
 30-minute clock.
 
+### Skills & plugins on the phone (added v1.2.0)
+
+**Hub ▸ Skills & plugins** shows what Buddy can use and lets you toggle tools per bot:
+
+- **Browse (read-only)**: every MCP server (with its command and env-key *names* — never
+  values), every installed plugin (version, which marketplace it came from, on/off), the
+  marketplaces themselves, and your skills (name + description only — skill text is
+  edited on the desktop). Tapping **Browse** under a marketplace lists its plugins and
+  marks each `installed` or "not installed — install on the desktop".
+- **Per-bot tool toggles**: pick a bot, flip a server's switch. Off means the tool list
+  rides that bot's runs as `--disallowed-tools` (Buddy cannot call it); the switch moves
+  only after the laptop confirms, and every write is audited as coming from your phone.
+- **The payment row is always on**: `pay_with_saved_card` renders "Always on · carded"
+  and cannot be switched off from anywhere — payments stay behind approval cards even if
+  some other list contains a payment entry (then the phone shows a loud re-enable card).
+- **Installs stay on the desktop**: installing/enabling plugins, adding marketplaces or
+  MCP servers, and authoring skills are desktop-only actions — the phone is browse +
+  toggle, never install.
+
 Entry points worth knowing:
 
 - **Long-press the app icon** for two shortcuts: **New chat** and **Approvals**.

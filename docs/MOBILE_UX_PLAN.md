@@ -500,6 +500,14 @@ SSE → fulfill/deny/expiry with D-V1 auto-save and D-V3 origin-conditional expi
 phone's vault manager (V-09…V-13), capture UI (V-14) and the Needs-you pill merge shipped
 against them; the pill count is now `approvals + pending captures` on every surface.
 
+**Skills & plugins extension (2026-12-13):** the skills-phone loop shipped its own host
+changes — they are numbered **HW-20…HW-22 and live in `docs/SKILLS_PHONE_PLAN.md` §9**
+(do not renumber this table, the vault's, or those): the six-rule skills allowlist family
+(five reads + the one `PUT /bots/:id/tools` write, method- and path-pinned), device
+attribution on that write (`phone:<device-id>`), and the host gate. The phone's
+Hub ▸ Skills & plugins screen (browse + per-bot toggles) shipped against them.
+HW-1…HW-8 remain the table above; HW-9…HW-19 remain in `docs/VAULT_PLAN.md` §12.
+
 ---
 
 ## 8. Roadmap

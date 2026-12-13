@@ -791,10 +791,14 @@ export class HostServer {
     });
 
     // ---- per-bot tool toggles (docs/VAULT_PLAN.md §4.3, HW-13) ----
-    // Desktop-only (D-V13 — deliberately NOT in the tailnet allowlist). The list only ever
-    // SUBTRACTS tools at spawn time via --disallowed-tools; it can never move anything
-    // into an auto-allowed set, so A5-classified tools (payments) stay carded by the
-    // policy engine no matter what is disabled here.
+    // Device-admitted since 2026-12-13 (owner-review list, docs/SKILLS_PHONE_PLAN.md §3 —
+    // the phone's Hub ▸ Skills & plugins): GET reads plus the ONE write, PUT /bots/:id/tools
+    // (full-list replace, <=200 entries); every other surface here (skills/zcode authoring,
+    // plugin install/toggle, marketplace add) stays desktop-only (D-V13 doctrine). The list
+    // only ever SUBTRACTS tools at spawn time via --disallowed-tools; it can never move
+    // anything into an auto-allowed set, so A5-classified tools (payments) stay carded by
+    // the policy engine no matter what is disabled here. Device writes audit actor
+    // phone:<device-id> (D-SP-3, D-V14 convention).
 
     api.get('/bots/:id/tools', async (req, reply) => {
       const { id } = req.params as { id: string };
@@ -824,7 +828,7 @@ export class HostServer {
       const tools = list.map((entry) => (entry as string).trim()).filter(Boolean);
       this.store.setBotDisabledTools(id, tools);
       this.store.appendAudit({
-        actor: 'owner',
+        actor: vaultActor(req),
         decision: 'permission',
         resultSummary: `bot ${id} disable ${tools.length} tools: ${tools.join(', ')}`,
       });
