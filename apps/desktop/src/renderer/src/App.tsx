@@ -4,6 +4,7 @@ import { MemoMarkdown } from './components/Markdown';
 import { classInWords, factsFor } from './components/approvalFacts';
 import { VaultManager } from './components/VaultManager';
 import { SkillsPlugins } from './components/SkillsPlugins';
+import { ApprovalRules } from './components/ApprovalRules';
 import { VaultRequestCard, type VaultRequest } from './components/VaultRequestCard';
 import { BotAvatar, BotChip, Mascot } from './components/BotAvatar';
 import { BotInventory } from './components/BotInventory';
@@ -2005,6 +2006,15 @@ export default function App() {
                 <option value="read_only">Read only</option>
                 <option value="run_everything">Run everything</option>
               </select>
+            </section>
+
+            <section className="settings-card">
+              <h3>Approval rules</h3>
+              <p className="muted">
+                Standing allow or ask-first rules applied to tool calls before Auto Review defaults. Ask-first
+                rules always win; payments and the hard deny list are never overridden.
+              </p>
+              <ApprovalRules onToast={setToast} />
             </section>
 
             <section className="settings-card">

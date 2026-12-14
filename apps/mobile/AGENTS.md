@@ -27,7 +27,7 @@ Kotlin/Compose client. UI changes follow `docs/MOBILE_UX_PLAN.md` §5; features 
 
 ## Verification
 
-`./gradlew testReleaseUnitTest --rerun-tasks` and `./gradlew assembleRelease` from `apps/mobile` — full suite green (465+ tests), release build succeeds. Evidence tails with EXIT CODE markers under `.state/evidence/`.
+`./gradlew testReleaseUnitTest --rerun-tasks` and `./gradlew assembleRelease` from `apps/mobile` — full suite green (480+ tests), release build succeeds. Evidence tails with EXIT CODE markers under `.state/evidence/`.
 
 ## Child DOX Index
 

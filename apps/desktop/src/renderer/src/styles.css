@@ -2435,3 +2435,18 @@ textarea:focus-visible {
   overflow-wrap: anywhere;
   margin: 8px 0 12px;
 }
+
+/* ---------- approval rules (APPROVAL_POLICY_PLAN §5) ---------- */
+.approval-rule-main {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.approval-rules-form {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+}

@@ -21,12 +21,24 @@ A personal, local-only version of xAI Grok Bot. Runs entirely on the owner's Win
 | Coding | Full-auto ZCode (yolo) in a chosen project folder; hard guardrails only. |
 | Routines | 08:00 calendar briefing + inbox triage (drafts only); tray + Windows toasts; background cards expire after 30 min. |
 | Office | ArtCraft suite via MCP (WordCraft, GridCraft, DeckCraft, PdfCraft, PhotoCraft); primary bot; Word/Excel/PPT/PDF/images. |
-| Office writes | Card for every write by default; read-only command allowlist auto; per-task/global bypass rules. |
+| Office writes | Amended 2026-12-14 (approval policy — `docs/APPROVAL_POLICY_PLAN.md`): writes inside `Documents\Bot Buddy\Office` are a free zone (auto-allowed), including destructive operations; targets outside follow the §3 card list. Read-only command allowlist and per-task/global rules unchanged. |
 | REA | Built-in MCP toolset (reverse-engineering), per-bot toggle. |
 | UI | Chat-first, bots+routines sidebar, collapsed Activity strip, playful dark Bot Buddy theme with robot mascot. |
 | Background | Tray app, Windows toast approvals, routines run with the window closed. |
 
 ## 3. Approval & safety model
+
+> **Amended 2026-12-14 (approval policy — `docs/APPROVAL_POLICY_PLAN.md` rev 1).** The original bullets below are kept as the 2026-11-25 record; where they conflict with this amendment, the amendment wins. Hard limits are unchanged.
+>
+> - **Free zones:** the acting bot's own folder (`Documents\Bot Buddy\Bots\<slug>\`) and `Documents\Bot Buddy\Office` are auto-allowed — writes, overwrites, edits of the bot's own instruction files (`personality.md`, `purpose.md`, `AGENTS.md`), and deletes/shell confined to them need no card. Another bot's folder is an outside path.
+> - **Cards stay for:** purchases/payments (A5 always carded), sends (email send/reply/forward, calendar invites/RSVP, browser uploads/submits/posts/publish/share), account and security changes, and deletes/overwrites outside the free zones. System-path writes stay carded.
+> - **Outside the free zones:** reads and new-file writes/edits are free; overwriting an existing file and deleting files ask.
+> - **Vault reads are free:** `read_entry` is A0; vault changes/deletes ask.
+> - **Office writes inside the Office folder are free** (destructive office operations included); targets outside it follow the normal card list.
+> - **Global rules page now exists:** Desktop ▸ Settings ▸ Approval rules and Phone ▸ Hub ▸ Approval rules — list, add (bot or global; allow or ask-first; tool/pathPrefix/domain/commandPattern/recipient) and delete standing rules.
+> - **Always allow is target-narrow:** match = tool + derivable target (`recipient`, `pathPrefix`, `domain`, `commandPattern`), falling back to `{ tool }` only when no target exists.
+> - **Upgrade cleanup (migration v8):** old auto-created standing rules are cleared once (including the 2026-11-29 "Always allow Bash"); user rules survive.
+> - **Hard limits unchanged:** tiny unbypassable deny list, A5 payments always carded in every mode/elevation, ask-first wins, 30-minute background expiry.
 
 - **Auto Review** is on by default.
 - Auto-allowed: reads, searches, browsing, GUI navigation, opening apps/files, ordinary shell reads, coding in the chosen folder.

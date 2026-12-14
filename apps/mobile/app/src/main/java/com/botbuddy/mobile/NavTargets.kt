@@ -60,6 +60,10 @@ object NavTargets {
     // mapping complete for any future sender.
     const val TAB_SKILLS = "skills"
 
+    // Approval rules (docs/APPROVAL_POLICY_PLAN.md §6, AP-4): reachable from the Hub only —
+    // same pass-through tab mapping as skills, kept complete for any future sender.
+    const val TAB_RULES = "rules"
+
     /**
      * Map raw intent fields to a navigation target. Priority follows the senders: a
      * shortcut action wins, then the most specific item (conversation → decision → task

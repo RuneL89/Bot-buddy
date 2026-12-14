@@ -56,6 +56,7 @@ import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.parseIsoMs
 import com.botbuddy.mobile.data.parseLaptopStatus
 import com.botbuddy.mobile.data.parseRoutineSpec
+import com.botbuddy.mobile.data.parseRules
 import com.botbuddy.mobile.data.routineNextRunFromCron
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -200,6 +201,14 @@ fun HubScreen(
                 label = "Skills & plugins",
                 value = "What Buddy can use — browse; toggle tools per bot",
                 onClick = { onOpen(Destinations.SKILLS_PLUGINS) },
+            )
+            // Approval rules (docs/APPROVAL_POLICY_PLAN.md §6, AP-4): standing allow /
+            // ask-first rules, listed and managed here (full desktop parity).
+            HubRow(
+                icon = R.drawable.ic_row_rules,
+                label = "Approval rules",
+                value = "Standing allow / ask-first rules — add or remove",
+                onClick = { onOpen(Destinations.APPROVAL_RULES) },
             )
             HubRow(
                 icon = R.drawable.ic_row_settings,
@@ -373,10 +382,10 @@ fun LaptopScreen(
 }
 
 /**
- * Hub ▸ Settings (HOST-04 closes as read-visibility, STAT-04): what the desktop manages —
- * approval mode, the default model, the tool-permission rules — readable from the phone,
- * changeable only on the desktop. Every row says so. HW-4 admits exactly these three reads
- * (plus POST /addresses) to the device allowlist; nothing here writes.
+ * Hub ▸ Settings (HOST-04 closes as read-visibility, STAT-04): the laptop's standing
+ * approval configuration. Approval mode, the default model and per-tool overrides stay
+ * read-only here (managed on the desktop); standing allow/ask rules are readable here and
+ * fully managed in Hub ▸ Approval rules (AP-4).
  */
 @Composable
 fun HubSettingsScreen(
@@ -388,6 +397,9 @@ fun HubSettingsScreen(
     // SP-02 (docs/SKILLS_PHONE_PLAN.md §4.1): the stale "tools are desktop-managed" claim
     // ends here — the Tool-permissions row now points at Skills & plugins and opens it.
     onOpenSkills: () -> Unit = {},
+    // AP-4 (docs/APPROVAL_POLICY_PLAN.md §6): the standing-rule count opens the new
+    // Approval rules screen, where rules are listed, added and removed on the phone.
+    onOpenRules: () -> Unit = {},
 ) {
     // F-03: bar first, content below it in the same Column (weight(1f)) — not siblings
     // where the scroll draws over the bar.
@@ -402,6 +414,7 @@ fun HubSettingsScreen(
         var approvalMode by remember { mutableStateOf<String?>(null) }
         var defaultModel by remember { mutableStateOf<String?>(null) }
         var permissionCount by remember { mutableStateOf<Int?>(null) }
+        var rulesCount by remember { mutableStateOf<Int?>(null) }
         var error by remember { mutableStateOf("") }
         var retryTrigger by remember { mutableIntStateOf(0) }
 
@@ -414,6 +427,9 @@ fun HubSettingsScreen(
                     defaultModel = if (models.isNull("globalDefault")) null else models.optString("globalDefault").ifEmpty { null }
                     val perms = withContext(Dispatchers.IO) { JSONObject(api.request("/tool-permissions")) }
                     permissionCount = perms.length()
+                    // AP-4: the standing-rules count replaces the old read-only "N rules"
+                    // hint; the row now opens Hub ▸ Approval rules where they live.
+                    rulesCount = withContext(Dispatchers.IO) { parseRules(api.request("/rules")).size }
                     error = ""
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
@@ -442,9 +458,15 @@ fun HubSettingsScreen(
                 caption = "Used for new chats. Managed on the desktop.",
             )
             SettingsRow(
+                label = "Approval rules",
+                value = rulesCount?.let { "$it standing rule${if (it == 1) "" else "s"}" } ?: "…",
+                caption = "Allow or ask-first rules — tap to add or remove them.",
+                onClick = onOpenRules,
+            )
+            SettingsRow(
                 label = "Tool permissions",
                 value = permissionCount?.let { "$it rule${if (it == 1) "" else "s"}" } ?: "…",
-                caption = "Allow/ask rules per tool stay on the desktop. Per-bot tool toggles live in Skills & plugins.",
+                caption = "Per-tool permission overrides stay on the desktop. Per-bot tool toggles live in Skills & plugins.",
                 onClick = onOpenSkills,
             )
             if (error.isNotEmpty()) {

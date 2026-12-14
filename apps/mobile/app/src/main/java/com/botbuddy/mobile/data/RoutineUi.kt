@@ -181,3 +181,12 @@ fun routineRunLine(
     val summary = run.optText("summary").lines().firstOrNull { it.isNotBlank() }?.take(80) ?: ""
     return listOfNotNull(glyph, status, stamp.takeIf { it.isNotBlank() }, summary.takeIf { it.isNotBlank() }).joinToString(" · ")
 }
+
+/**
+ * The "Bot:" chip row on the Routines screen filters the list to the selected bot
+ * (2026-12-14 owner report: the chips only picked the bot for new routines, so the list
+ * still showed every bot's routines). Blank botId keeps every row (bots not loaded yet,
+ * or a single-bot setup with no chips).
+ */
+fun filterRoutinesByBot(routines: List<JSONObject>, botId: String): List<JSONObject> =
+    if (botId.isBlank()) routines else routines.filter { it.optText("bot_id") == botId }

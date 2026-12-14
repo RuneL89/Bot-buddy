@@ -45,7 +45,7 @@ import {
   writeBotDocs,
 } from './workspace.js';
 import { codingRoots, listDirectory, recentCodingProjects, rememberCodingProject } from './folders.js';
-import { botsRoot, chromeProfileDir, docsHome, hostFile, screenshotsDir, version } from './paths.js';
+import { botsRoot, chromeProfileDir, docsHome, hostFile, officeRoot, screenshotsDir, version } from './paths.js';
 import { buildTailnetApp, detectTailnetIpv4 } from './tailnet.js';
 import {
   mimeFor,
@@ -1707,6 +1707,166 @@ export class HostServer {
           botAvatarUpdatedAt: bot?.avatar_updated_at ?? null,
         };
       });
+    });
+
+    // Approval rules (docs/APPROVAL_POLICY_PLAN.md §4, D-AP-11): standing allow/ask-first
+    // rules with desktop + phone parity. Match shape is validated before any write; every
+    // add/delete is audited via vaultActor(req) so phone writes carry phone:<device-id>.
+    const ruleJson = (row: any, botName: string | null) => {
+      let match: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(row.match_json ?? '{}');
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) match = parsed;
+      } catch {
+        /* keep {} */
+      }
+      return {
+        id: row.id,
+        scope: row.scope,
+        botId: row.bot_id ?? null,
+        botName,
+        effect: row.effect,
+        match,
+        label: row.label,
+        source: row.source,
+        createdAt: row.created_at,
+        expiresAt: row.expires_at ?? null,
+      };
+    };
+
+    api.get('/rules', async () => {
+      const botsById = new Map<string, any>(this.store.listBots().map((b) => [b.id, b]));
+      return (this.store.listAllRules() as any[]).map((row) =>
+        ruleJson(row, row.bot_id ? botsById.get(row.bot_id)?.name ?? null : null),
+      );
+    });
+
+    api.post('/rules', async (req, reply) => {
+      const body = (req.body ?? {}) as {
+        scope?: string;
+        botId?: string;
+        effect?: string;
+        match?: unknown;
+        label?: string;
+      };
+      if (body.scope !== 'bot' && body.scope !== 'global') {
+        await reply.code(400).send({ error: 'scope must be bot or global' });
+        return;
+      }
+      if (body.effect !== 'allow' && body.effect !== 'ask') {
+        await reply.code(400).send({ error: 'effect must be allow or ask' });
+        return;
+      }
+      let botId: string | null = null;
+      let botName: string | null = null;
+      if (body.scope === 'bot') {
+        const requested = typeof body.botId === 'string' ? body.botId.trim() : '';
+        if (!requested) {
+          await reply.code(400).send({ error: 'botId required for bot-scoped rules' });
+          return;
+        }
+        const bot = this.store.getBot(requested);
+        if (!bot) {
+          await reply.code(404).send({ error: 'bot not found' });
+          return;
+        }
+        botId = bot.id;
+        botName = bot.name;
+      }
+      const rawMatch = body.match;
+      if (!rawMatch || typeof rawMatch !== 'object' || Array.isArray(rawMatch)) {
+        await reply.code(400).send({ error: 'match must be an object' });
+        return;
+      }
+      const matchEntries = Object.entries(rawMatch as Record<string, unknown>);
+      if (matchEntries.length === 0) {
+        await reply.code(400).send({ error: 'match must contain at least one key' });
+        return;
+      }
+      const allowedKeys = new Set([
+        'tool',
+        'server',
+        'actionClass',
+        'pathPrefix',
+        'domain',
+        'commandPattern',
+        'recipient',
+        'amountMax',
+      ]);
+      const match: Record<string, string | number> = {};
+      for (const [key, value] of matchEntries) {
+        if (!allowedKeys.has(key)) {
+          await reply.code(400).send({ error: `unknown match key: ${key}` });
+          return;
+        }
+        if (key === 'amountMax') {
+          if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+            await reply.code(400).send({ error: 'amountMax must be a non-negative number' });
+            return;
+          }
+          match[key] = value;
+        } else {
+          if (typeof value !== 'string' || !value.trim()) {
+            await reply.code(400).send({ error: `${key} must be a non-empty string` });
+            return;
+          }
+          if (key === 'commandPattern') {
+            try {
+              new RegExp(value);
+            } catch {
+              await reply.code(400).send({ error: 'invalid commandPattern' });
+              return;
+            }
+          }
+          match[key] = value;
+        }
+      }
+      let label = '';
+      if (body.label !== undefined) {
+        if (typeof body.label !== 'string') {
+          await reply.code(400).send({ error: 'label must be a string' });
+          return;
+        }
+        label = body.label.trim();
+      }
+      if (!label) {
+        const prefix = body.effect === 'ask' ? 'Ask first' : 'Allow';
+        const key = Object.keys(match)[0];
+        label = `${prefix}: ${key} ${String(match[key])}`;
+      }
+      const id = this.store.insertRule({
+        scope: body.scope,
+        botId: botId ?? undefined,
+        effect: body.effect,
+        matchJson: JSON.stringify(match),
+        label,
+        source: 'user',
+      });
+      const row = this.store.getRule(id);
+      this.store.appendAudit({
+        actor: vaultActor(req),
+        botId: botId ?? undefined,
+        decision: 'rule_add',
+        resultSummary: `rule added: ${row?.label ?? label}`,
+      });
+      return ruleJson(row, botName);
+    });
+
+    api.delete('/rules/:id', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const rule = this.store.getRule(id);
+      if (!rule) {
+        await reply.code(404).send({ error: 'rule not found' });
+        return;
+      }
+      this.store.deleteRule(id);
+      this.store.appendAudit({
+        actor: vaultActor(req),
+        botId: rule.bot_id ?? undefined,
+        decision: 'rule_delete',
+        resultSummary: `rule deleted: ${rule.label}`,
+      });
+      return { ok: true };
     });
 
     api.get('/tasks', async (req) => {
@@ -3604,7 +3764,9 @@ export class HostServer {
       }
       const run = runId ? this.store.getRun(runId) : undefined;
       const task = run?.task_id ? this.store.getTask(run.task_id) : undefined;
-      const existingPath = this.pathExists(toolInput);
+      const bot = this.store.getBot(botId);
+      const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : bot?.workspace_path;
+      const existingPath = this.pathExists(toolInput, cwd);
       const coding =
         run?.mode === 'yolo' && String(input.cwd ?? '').toLowerCase().includes('\\coding\\');
       const result = await this.approvals.authorize({
@@ -3613,6 +3775,9 @@ export class HostServer {
         botId,
         taskId: run?.task_id ?? undefined,
         origin: (task?.origin as PolicyInput['origin']) ?? 'chat',
+        workspacePath: bot?.workspace_path,
+        officeRoot,
+        cwd,
         existingPath,
         coding,
         toolCallId: input.tool_use_id,
@@ -3639,11 +3804,12 @@ export class HostServer {
     });
   }
 
-  private pathExists(input: Record<string, unknown>): boolean | undefined {
-    const candidate = input.file_path ?? input.path ?? input.filePath;
+  private pathExists(input: Record<string, unknown>, cwd?: string): boolean | undefined {
+    const candidate = input.file_path ?? input.path ?? input.filePath ?? input.target_file;
     if (typeof candidate !== 'string' || !candidate) return undefined;
     try {
-      return existsSync(path.resolve(candidate));
+      const resolved = cwd ? path.resolve(cwd, candidate) : path.resolve(candidate);
+      return existsSync(resolved);
     } catch {
       return undefined;
     }

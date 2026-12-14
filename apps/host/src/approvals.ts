@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
-import { canonicalJson, redactObject } from '@botbuddy/shared';
-import type { PolicyEngine, PolicyInput } from './policy.js';
+import { canonicalJson, normalizeToolName, redactObject } from '@botbuddy/shared';
+import type { PolicyEngine, PolicyInput, RuleMatch } from './policy.js';
 import type { Store } from './store.js';
 import { log } from './logger.js';
 
@@ -10,6 +10,159 @@ export interface AuthorizeResult {
   approvalId?: string;
   reason: string;
   actionClass: string;
+}
+
+export interface AuthorizeInput extends PolicyInput {
+  toolCallId?: string;
+  runId?: string;
+}
+
+const REGEX_META = /[.*+?^${}()|[\]\\]/g;
+
+function escapeRegExp(value: string): string {
+  return value.replace(REGEX_META, '\\$&');
+}
+
+function firstRecipient(value: unknown): string | undefined {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = firstRecipient(item);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (typeof value === 'string') {
+    const first = value
+      .split(/[,;]+/)
+      .map((part) => part.trim())
+      .find(Boolean);
+    if (!first) return undefined;
+    const angle = /<([^>]+)>/.exec(first);
+    return (angle ? angle[1] : first).trim() || undefined;
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    if (typeof record.email === 'string') return firstRecipient(record.email);
+    if (typeof record.address === 'string') return firstRecipient(record.address);
+  }
+  return undefined;
+}
+
+function firstFilePath(args: Record<string, unknown>): string | undefined {
+  for (const key of ['file_path', 'path', 'filePath', 'target_file']) {
+    const value = args[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+function commandString(args: Record<string, unknown>): string | undefined {
+  const value = args.command ?? args.cmd ?? args.script;
+  if (Array.isArray(value)) {
+    const joined = value.join(' ');
+    return joined.trim() ? joined : undefined;
+  }
+  if (typeof value === 'string' && value.trim()) return value;
+  return undefined;
+}
+
+function hostnameOf(raw: string): string {
+  const trimmed = raw.trim();
+  try {
+    return new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`).hostname || trimmed.slice(0, 120);
+  } catch {
+    return trimmed.slice(0, 120);
+  }
+}
+
+function displayToolName(toolName: string): string {
+  const { server, tool } = normalizeToolName(toolName);
+  if (!server) return tool || toolName;
+  const serverLabel = server.replace(/^botbuddy[-_]/i, '').replace(/[-_]+/g, ' ').trim();
+  const toolLabel = tool.replace(/[_]+/g, ' ').trim();
+  const combined = `${serverLabel} ${toolLabel}`.trim();
+  if (!combined) return toolName;
+  return combined.charAt(0).toUpperCase() + combined.slice(1);
+}
+
+export interface AlwaysAllowRule {
+  match: RuleMatch;
+  label: string;
+}
+
+/**
+ * D-AP-10: "Always allow" is narrow — match the tool plus its derivable target
+ * (recipient, file path, URL domain, exact Bash command), falling back to `{ tool }`
+ * only when no target exists.
+ */
+export function alwaysAllowMatch(toolName: string, args: Record<string, unknown>): AlwaysAllowRule {
+  const { server, tool } = normalizeToolName(toolName);
+  const serverLower = (server ?? '').toLowerCase();
+  const toolLower = tool.toLowerCase();
+  const display = displayToolName(toolName);
+
+  const isGmail = serverLower.includes('gmail') || toolLower.startsWith('gmail');
+  const gmailAction = toolLower.startsWith('gmail') ? toolLower.replace(/^gmail[_-]?/i, '') : toolLower;
+  if (isGmail && /^(send|reply|forward)/.test(gmailAction)) {
+    const recipient = firstRecipient(args.to) ?? firstRecipient(args.cc);
+    if (recipient) {
+      return {
+        match: { tool: toolName, recipient },
+        label: `Always allow ${display}: to ${recipient}`,
+      };
+    }
+  }
+
+  const isCalendar = serverLower.includes('calendar') || toolLower.startsWith('calendar');
+  if (isCalendar) {
+    const attendee = firstRecipient(args.attendees);
+    if (attendee) {
+      return {
+        match: { tool: toolName, recipient: attendee },
+        label: `Always allow ${display}: to ${attendee}`,
+      };
+    }
+  }
+
+  const isBrowser = serverLower.includes('browser') || toolLower.startsWith('browser');
+  if (isBrowser) {
+    const rawUrl =
+      typeof args.url === 'string' && args.url.trim()
+        ? args.url
+        : typeof args.domain === 'string' && args.domain.trim()
+          ? args.domain
+          : undefined;
+    if (rawUrl) {
+      const domain = hostnameOf(rawUrl);
+      if (domain) {
+        return {
+          match: { tool: toolName, domain },
+          label: `Always allow ${display} on ${domain}`,
+        };
+      }
+    }
+  }
+
+  const filePath = firstFilePath(args);
+  if (filePath) {
+    return {
+      match: { tool: toolName, pathPrefix: filePath },
+      label: `Always allow ${display}: ${filePath}`,
+    };
+  }
+
+  if (toolLower === 'bash' || serverLower === 'bash') {
+    const command = commandString(args);
+    if (command) {
+      const summary = command.replace(/\s+/g, ' ').trim().slice(0, 120);
+      return {
+        match: { tool: toolName, commandPattern: `^${escapeRegExp(command)}$` },
+        label: `Always allow ${display}: ${summary}`,
+      };
+    }
+  }
+
+  return { match: { tool: toolName }, label: `Always allow ${display}` };
 }
 
 /** D-V3: only unattended origins carry the 30-minute card clock; chat/phone never expire. */
@@ -52,9 +205,7 @@ export class ApprovalManager {
     return createHash('sha256').update(canonicalJson(input)).digest('hex');
   }
 
-  async authorize(
-    input: PolicyInput & { toolCallId?: string; runId?: string },
-  ): Promise<AuthorizeResult> {
+  async authorize(input: AuthorizeInput): Promise<AuthorizeResult> {
     const decision = this.policy.evaluate(input);
     const described = this.policy.describe(input);
     const hash = this.argsHash(input.input);
@@ -187,16 +338,16 @@ export class ApprovalManager {
     this.store.updateApproval(id, { status, decidedBy, reason, decidedAt: new Date().toISOString() });
 
     if (decision === 'allow' && scope === 'always') {
-      const input = JSON.parse(approval.args_redacted_json ?? '{}') as Record<string, unknown>;
+      const args = JSON.parse(approval.args_redacted_json ?? '{}') as Record<string, unknown>;
+      const { match, label } = alwaysAllowMatch(approval.tool_name, args);
       this.store.insertRule({
         scope: 'bot',
         botId: this.botIdForApproval(approval),
         effect: 'allow',
-        matchJson: JSON.stringify({ tool: approval.tool_name }),
-        label: `Always allow ${approval.tool_name}`,
+        matchJson: JSON.stringify(match),
+        label,
         source: 'auto',
       });
-      void input;
     }
     if (decision === 'allow' && scope === 'task' && approval.task_id) {
       this.store.updateTask(approval.task_id, { autonomy: 'elevated' });

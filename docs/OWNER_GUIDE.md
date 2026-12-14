@@ -111,7 +111,7 @@ stop the bot from using the saved-card flow at all).
 `autofill` tools that put values into pages without ever printing them. It cannot read a
 password or a card number back — not from any tool, not in chat, not in the audit log. A
 secure note or ID can be read into the conversation, but only when you explicitly approve
-the card that asks for it.
+the card that asks for it. *(Amended 2026-12-14: vault reads are now free — see §10.)*
 
 ## 6. Decisions checklist (reply in chat, any time)
 
@@ -331,4 +331,40 @@ message, its tasks, runs and routine history, its routines, its memory, and its 
 including `files/`, `outputs/` and any custom mascot. There is no undo and no recycle bin.
 The confirmation tells you this; download anything you want to keep from `outputs/` first.
 Bot Buddy itself cannot be deleted.
+
+## 10. What asks for approval now (and the rules screen)
+
+The approval policy was relaxed on 2026-12-14 so bots stop asking about actions with no
+real-world consequence. The short version:
+
+- **Two free zones.** The acting bot's own folder (`Documents\Bot Buddy\Bots\<slug>\`,
+  including `personality.md`, `purpose.md`, `AGENTS.md`, `files/`, `outputs/`, `notes/` and
+  `skills/`) and the shared `Documents\Bot Buddy\Office` folder are free. Writes, edits,
+  overwrites, deletes and shell commands confined to those folders run without a card —
+  including a bot editing its own instruction files and ArtCraft writes inside `Office`.
+  Another bot's folder is not a free zone for it.
+- **What still asks.** Purchases and payments (always), sends (email send/reply/forward,
+  calendar invites and RSVP, browser uploads/submits/posts/publish/share), account and
+  security changes (user accounts, permissions, registry, uninstall, shutdown/taskkill,
+  vault changes), and deletes or overwrites outside the free zones. System-path writes
+  stay carded. Reads and new files outside the free zones are free, and vault reads
+  (`read_entry`) are free.
+- **Always allow is narrow now.** Approving a card with **Always allow** creates a rule for
+  that tool plus its target — a recipient address, a file path, a domain, or the exact
+  shell command — not for the whole tool. The rule's label names the target.
+- **Rules screen on both apps.** Desktop: **Settings ▸ Approval rules**. Phone: **Hub ▸
+  Approval rules**. Both list the standing rules (label, All bots or the bot's name, the
+  match, when it was created), delete a rule behind a confirm, and add one: pick All bots
+  or a single bot, Allow or Ask first, then a match type (Tool, Path prefix, Domain,
+  Command pattern, Recipient) and a value. Adds and deletes are audited; phone changes are
+  recorded as `phone:<your device>`.
+- **What the upgrade removed.** On the first restart after this update, old auto-created
+  standing rules were cleared once — including the old "Always allow Bash" rule — while
+  rules you added yourself were kept. Shell deletes outside the bot folders will therefore
+  ask again; if you want a particular command or path to run without a card, add a narrow
+  rule on the rules screen.
+- **Hard limits are unchanged.** The tiny deny list (disk wipes, registry destruction,
+  disabling security, credential theft) can never be overridden; payments are always
+  carded in every mode and elevation; ask-first rules win; background and routine cards
+  still expire after 30 minutes.
 

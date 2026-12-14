@@ -2,8 +2,9 @@ package com.botbuddy.mobile
 
 /**
  * The destination map for the four-bottom-destination IA (docs/MULTI_BOT_PLAN.md D-MB-2):
- * Bots · Chat · Tasks · Hub on the bottom bar (landing on Bots); Hub sub-screens (10..19)
- * back out to Hub, and Bot sub-screens (20..21: wizard, bot settings) back out to Bots.
+ * Bots · Chat · Tasks · Hub on the bottom bar (landing on Bots); Hub sub-screens (10..22,
+ * excluding the Bot sub-screens 20..21) back out to Hub, and Bot sub-screens (20..21:
+ * wizard, bot settings) back out to Bots.
  *
  * Pure Kotlin on purpose (no Android imports), like [NavTargets] — the deep-link matrix is
  * JVM-pinned. [resolveTarget] maps the strings NavTargets produces onto destinations, so a
@@ -18,7 +19,7 @@ object Destinations {
     const val TASKS = 2
     const val HUB = 3
 
-    // Hub sub-screens — Back returns to the Hub (10..19).
+    // Hub sub-screens — Back returns to the Hub (10..22, except the Bot sub-screens 20..21).
     const val APPROVALS = 10
     const val ACTIVITY = 11
     const val LAPTOP = 12
@@ -38,11 +39,19 @@ object Destinations {
     const val BOT_WIZARD = 20
     const val BOT_SETTINGS = 21
 
+    // Hub ▸ Approval rules (docs/APPROVAL_POLICY_PLAN.md §6, AP-4): standing allow /
+    // ask-first rules — list, delete with confirm, add with scope/effect/match pickers.
+    const val APPROVAL_RULES = 22
+
     /** Bot-owned sub-screens (wizard, per-bot settings) — Back returns to Bots. */
     fun isBotSubScreen(tab: Int): Boolean = tab == BOT_WIZARD || tab == BOT_SETTINGS
 
-    /** Hub-owned sub-screens (10..19) — Back returns to Hub and keeps Hub highlighted. */
-    fun isHubSubScreen(tab: Int): Boolean = tab in 10..19
+    /**
+     * Hub-owned sub-screens (10..22) — Back returns to Hub and keeps Hub highlighted.
+     * The Bot sub-screens sit inside the same numeric span (20..21) and stay Bot-owned,
+     * so the range excludes them explicitly.
+     */
+    fun isHubSubScreen(tab: Int): Boolean = tab in 10..22 && !isBotSubScreen(tab)
 
     /** Any non-bottom sub-screen (10+). */
     fun isSubScreen(tab: Int): Boolean = tab >= 10
@@ -70,6 +79,7 @@ object Destinations {
         NavTargets.TAB_ROUTINES -> ROUTINES
         NavTargets.TAB_VAULT -> VAULT
         NavTargets.TAB_SKILLS -> SKILLS_PLUGINS
+        NavTargets.TAB_RULES -> APPROVAL_RULES
         else -> BOTS
     }
 }

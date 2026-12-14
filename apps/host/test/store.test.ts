@@ -1,6 +1,7 @@
 import { mkdtempSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { Store } from '../src/store.js';
 
@@ -144,6 +145,48 @@ describe('rules', () => {
     });
     expect(store.findRoutineByToken(token)?.id).toBe(routine.id);
     expect(store.findRoutineByToken('wrong-token')).toBeUndefined();
+    store.close();
+  });
+});
+
+describe('migration v8 (D-AP-9)', () => {
+  it('fresh DB stamps v8', () => {
+    const store = tempStore();
+    const v8 = store.db.prepare('SELECT version FROM schema_migrations WHERE version = 8').get() as
+      | { version: number }
+      | undefined;
+    expect(v8?.version).toBe(8);
+    store.close();
+  });
+
+  it('upgrade removes only auto rules, keeps user rules, and stamps v8', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'botbuddy-v7-upgrade-'));
+    const file = path.join(dir, 'legacy.sqlite');
+    const raw = new DatabaseSync(file);
+    raw.exec(`
+      CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+      INSERT INTO schema_migrations (version, applied_at) VALUES
+        (1, '2026-01-01T00:00:00Z'), (2, '2026-01-01T00:00:00Z'), (3, '2026-01-01T00:00:00Z'),
+        (4, '2026-01-01T00:00:00Z'), (5, '2026-01-01T00:00:00Z'), (6, '2026-01-01T00:00:00Z'),
+        (7, '2026-01-01T00:00:00Z');
+      CREATE TABLE rules (
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL, bot_id TEXT, task_id TEXT, effect TEXT NOT NULL,
+        match_json TEXT NOT NULL, label TEXT NOT NULL, source TEXT NOT NULL,
+        created_at TEXT NOT NULL, expires_at TEXT
+      );
+      INSERT INTO rules (id, scope, bot_id, effect, match_json, label, source, created_at) VALUES
+        ('rule_auto', 'bot', 'bot_p', 'allow', '{"tool":"Bash"}', 'Always allow Bash', 'auto', '2026-11-29T00:00:00Z'),
+        ('rule_user', 'global', NULL, 'ask', '{"tool":"Bash"}', 'Ask Bash', 'user', '2026-12-01T00:00:00Z');
+    `);
+    raw.close();
+
+    const store = new Store(file);
+    const rows = store.db.prepare('SELECT id, source FROM rules ORDER BY id').all() as any[];
+    expect(rows).toEqual([{ id: 'rule_user', source: 'user' }]);
+    const v8 = store.db.prepare('SELECT version FROM schema_migrations WHERE version = 8').get() as
+      | { version: number }
+      | undefined;
+    expect(v8?.version).toBe(8);
     store.close();
   });
 });

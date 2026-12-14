@@ -33,8 +33,11 @@ android {
         // 1.5.1 / 25 raises the wizard/mascot read timeout to 300 s so a slow
         // reasoning model is never cut off by the phone before the host's
         // 240 s PhotoCraft mascot cap.
-        versionCode = 25
-        versionName = "1.5.1"
+        // 1.5.2 / 26 filters the Routines list by the selected Bot chip
+        // (2026-12-14 owner report: the chips only picked the owner for new routines).
+        // 1.6.0 / 27 releases the approval-policy relaxation: Hub ▸ Approval rules screen (list/add/delete), narrow Always-allow copy, expiry line.
+        versionCode = 27
+        versionName = "1.6.0"
     }
 
     signingConfigs {

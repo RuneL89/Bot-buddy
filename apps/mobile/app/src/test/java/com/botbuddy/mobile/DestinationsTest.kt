@@ -7,9 +7,9 @@ import org.junit.Test
 
 /**
  * Four-destination IA map (docs/MULTI_BOT_PLAN.md D-MB-2): Bots · Chat · Tasks · Hub on
- * the bottom bar (landing on Bots); Hub sub-screens (10..19) back out to Hub; Bot
- * sub-screens (20..21: wizard, bot settings) back out to Bots; everything unknown falls
- * back to Bots.
+ * the bottom bar (landing on Bots); Hub sub-screens (10..22, excluding the Bot
+ * sub-screens 20..21) back out to Hub; Bot sub-screens (20..21: wizard, bot settings)
+ * back out to Bots; everything unknown falls back to Bots.
  */
 class DestinationsTest {
 
@@ -60,7 +60,7 @@ class DestinationsTest {
             Destinations.APPROVALS, Destinations.ACTIVITY, Destinations.LAPTOP,
             Destinations.SETTINGS, Destinations.ROUTINES, Destinations.CODING,
             Destinations.REMOTE, Destinations.ABOUT, Destinations.VAULT,
-            Destinations.SKILLS_PLUGINS,
+            Destinations.SKILLS_PLUGINS, Destinations.APPROVAL_RULES,
         )) {
             assertEquals("tab $tab", Destinations.HUB, Destinations.backTarget(tab))
         }
@@ -76,8 +76,10 @@ class DestinationsTest {
             assertFalse("tab $tab", Destinations.isHubSubScreen(tab))
             assertEquals("tab $tab", Destinations.BOTS, Destinations.backTarget(tab))
         }
-        // Hub sub-screens are strictly 10..19; higher future ids must not misclassify as Hub.
-        assertFalse(Destinations.isHubSubScreen(22))
+        // AP-4: Hub sub-screens now span 10..22 (bot sub-screens 20..21 stay Bot-owned);
+        // higher future ids and the bottom indexes must not misclassify as Hub.
+        assertTrue(Destinations.isHubSubScreen(22))
+        assertFalse(Destinations.isHubSubScreen(23))
         assertFalse(Destinations.isHubSubScreen(9))
     }
 
@@ -97,7 +99,8 @@ class DestinationsTest {
             Destinations.APPROVALS, Destinations.ACTIVITY, Destinations.LAPTOP,
             Destinations.SETTINGS, Destinations.ROUTINES, Destinations.CODING,
             Destinations.REMOTE, Destinations.ABOUT, Destinations.VAULT,
-            Destinations.SKILLS_PLUGINS, Destinations.BOT_WIZARD, Destinations.BOT_SETTINGS,
+            Destinations.SKILLS_PLUGINS, Destinations.APPROVAL_RULES,
+            Destinations.BOT_WIZARD, Destinations.BOT_SETTINGS,
         )) {
             assertTrue("tab $tab", tab >= 10)
         }
@@ -108,5 +111,18 @@ class DestinationsTest {
         // SP-01 (docs/SKILLS_PHONE_PLAN.md §4.1): 19 directly after VAULT = 18.
         assertEquals(Destinations.VAULT + 1, Destinations.SKILLS_PLUGINS)
         assertEquals(Destinations.SKILLS_PLUGINS, Destinations.resolveTarget("skills"))
+    }
+
+    @Test
+    fun `approval rules is hub sub-screen 22 and backs out to Hub`() {
+        // AP-4 (docs/APPROVAL_POLICY_PLAN.md §6): APPROVAL_RULES = 22, Hub-owned. The
+        // Bot sub-screens occupy 20..21, so 22 is the next free id after them.
+        assertEquals(22, Destinations.APPROVAL_RULES)
+        assertEquals(Destinations.BOT_SETTINGS + 1, Destinations.APPROVAL_RULES)
+        assertTrue(Destinations.isHubSubScreen(Destinations.APPROVAL_RULES))
+        assertFalse(Destinations.isBotSubScreen(Destinations.APPROVAL_RULES))
+        assertEquals(Destinations.HUB, Destinations.backTarget(Destinations.APPROVAL_RULES))
+        assertEquals(Destinations.APPROVAL_RULES, Destinations.resolveTarget("rules"))
+        assertEquals(Destinations.APPROVAL_RULES, Destinations.resolveTarget(NavTargets.TAB_RULES))
     }
 }

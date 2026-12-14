@@ -10,15 +10,22 @@ export interface PolicyInput {
   origin: 'chat' | 'background' | 'routine' | 'trigger' | 'phone';
   existingPath?: boolean;
   coding?: boolean;
+  /** Acting bot's workspace folder — a free zone for its own writes/shell. */
+  workspacePath?: string;
+  /** `Documents\Bot Buddy\Office` — a free zone for office/ArtCraft targets. */
+  officeRoot?: string;
+  /** Run cwd; relative tool paths resolve here. */
+  cwd?: string;
 }
 
-interface RuleMatch {
+export interface RuleMatch {
   tool?: string;
   server?: string;
   actionClass?: string;
   pathPrefix?: string;
   domain?: string;
   commandPattern?: string;
+  recipient?: string;
   amountMax?: number;
 }
 
@@ -30,6 +37,28 @@ const DEFAULTS: Record<string, 'allow' | 'ask'> = {
   A4: 'ask',
   A5: 'ask',
 };
+
+/** Lowercased bare addresses from a to/recipient/attendees value (string, list, or {email}). */
+function recipientAddresses(value: unknown): string[] {
+  if (Array.isArray(value)) return value.flatMap((item) => recipientAddresses(item));
+  if (typeof value === 'string') {
+    return value
+      .split(/[,;]+/)
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map((part) => {
+        const angle = /<([^>]+)>/.exec(part);
+        return (angle ? angle[1] : part).trim().toLowerCase();
+      })
+      .filter(Boolean);
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    if (typeof record.email === 'string') return recipientAddresses(record.email);
+    if (typeof record.address === 'string') return recipientAddresses(record.address);
+  }
+  return [];
+}
 
 function ruleMatches(
   rule: { match_json: string; expires_at?: string | null },
@@ -49,19 +78,39 @@ function ruleMatches(
   if (match.actionClass && match.actionClass !== classification.actionClass) return false;
   const flat = JSON.stringify(input.input).toLowerCase();
   if (match.pathPrefix) {
-    const path = String(input.input.file_path ?? input.input.path ?? '').toLowerCase();
+    const path = String(
+      input.input.file_path ?? input.input.path ?? input.input.filePath ?? input.input.target_file ?? '',
+    ).toLowerCase();
     if (!path.startsWith(match.pathPrefix.toLowerCase())) return false;
   }
   if (match.domain) {
     const url = String(input.input.url ?? input.input.domain ?? '').toLowerCase();
     if (!url.includes(match.domain.toLowerCase())) return false;
   }
+  if (match.recipient) {
+    const wanted = match.recipient.trim().toLowerCase();
+    const candidates = [
+      ...recipientAddresses(input.input.to),
+      ...recipientAddresses(input.input.recipient),
+      ...recipientAddresses(input.input.attendees),
+    ];
+    if (!wanted || !candidates.includes(wanted)) return false;
+  }
   if (match.commandPattern) {
+    let pattern: RegExp;
     try {
-      if (!new RegExp(match.commandPattern, 'i').test(flat)) return false;
+      pattern = new RegExp(match.commandPattern, 'i');
     } catch {
       return false;
     }
+    const rawCommand = (
+      Array.isArray(input.input.command)
+        ? (input.input.command as unknown[]).join(' ')
+        : (input.input.command ?? input.input.cmd ?? '')
+    )
+      .toString()
+      .toLowerCase();
+    if (!pattern.test(flat) && !(rawCommand && pattern.test(rawCommand))) return false;
   }
   if (typeof match.amountMax === 'number') {
     const amount = Number(input.input.amount ?? input.input.total ?? NaN);
@@ -90,6 +139,9 @@ export class PolicyEngine {
   evaluate(input: PolicyInput): PolicyDecision {
     const classification = classifyToolCall(input.toolName, input.input, {
       existingPath: input.existingPath,
+      workspacePath: input.workspacePath,
+      officeRoot: input.officeRoot,
+      baseDir: input.cwd,
     });
 
     if (classification.actionClass === 'DENY') {
@@ -215,7 +267,9 @@ export class PolicyEngine {
         ruleId: askRule.id,
       };
     }
-    const allowRule = matching.find((rule) => rule.effect === 'allow');
+    // A5 payments can never be auto-allowed — not even by an explicit allow rule.
+    const allowRule =
+      classification.actionClass === 'A5' ? undefined : matching.find((rule) => rule.effect === 'allow');
     if (allowRule) {
       return {
         decision: 'allow',
@@ -236,36 +290,10 @@ export class PolicyEngine {
   describe(input: PolicyInput): { classification: Classification; riskSummary: string } {
     const classification = classifyToolCall(input.toolName, input.input, {
       existingPath: input.existingPath,
+      workspacePath: input.workspacePath,
+      officeRoot: input.officeRoot,
+      baseDir: input.cwd,
     });
     return { classification, riskSummary: riskSummary(input, classification) };
-  }
-
-  /** Build an always-allow rule from an approved card. */
-  alwaysAllowRule(input: {
-    botId: string;
-    toolName: string;
-    classification: Classification;
-    rawInput: Record<string, unknown>;
-  }): string {
-    const { server, tool } = normalizeToolName(input.toolName);
-    const match: RuleMatch = { tool, server };
-    const domain = input.rawInput.domain ?? input.rawInput.url;
-    if (typeof domain === 'string') {
-      try {
-        match.domain = new URL(domain).hostname;
-      } catch {
-        match.domain = domain.slice(0, 120);
-      }
-    }
-    const to = input.rawInput.to ?? input.rawInput.contact;
-    if (typeof to === 'string') match.commandPattern = to.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return this.store.insertRule({
-      scope: 'bot',
-      botId: input.botId,
-      effect: 'allow',
-      matchJson: JSON.stringify(match),
-      label: `Always allow ${tool}${match.domain ? ` on ${match.domain}` : ''}`,
-      source: 'auto',
-    });
   }
 }

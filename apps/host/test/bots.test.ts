@@ -1423,3 +1423,127 @@ describe('ArtCraft Mascot mascot-gen.ts (HW-29, D-MB-8)', () => {
     if (!noBase.ok) expect(noBase.error).toContain('base Bot Buddy mascot template');
   });
 });
+
+describe('rules API (D-AP-11)', () => {
+  it('GET/POST/DELETE validates, persists, audits and lists bot names', async () => {
+    const store = tempStore();
+    const server = tempServer(store);
+    const bot = store.createBot({
+      slug: 'rules-bot',
+      name: 'Rules Bot',
+      workspacePath: mkTempDir('botbuddy-rules-ws-'),
+    });
+
+    const initial = await server.app.inject({ method: 'GET', url: '/rules', headers: DESKTOP });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json()).toEqual([]);
+
+    // POST global allow rule with an explicit label.
+    const createdRes = await server.app.inject({
+      method: 'POST',
+      url: '/rules',
+      headers: DESKTOP,
+      payload: { scope: 'global', effect: 'allow', match: { tool: 'Bash' }, label: 'Allow Bash' },
+    });
+    expect(createdRes.statusCode).toBe(200);
+    const created = createdRes.json();
+    expect(created).toMatchObject({
+      scope: 'global',
+      botId: null,
+      botName: null,
+      effect: 'allow',
+      match: { tool: 'Bash' },
+      label: 'Allow Bash',
+      source: 'user',
+      expiresAt: null,
+    });
+    expect(typeof created.id).toBe('string');
+    expect(typeof created.createdAt).toBe('string');
+
+    const addAudit = store.listAudit(10).find((row) => row.resultSummary === 'rule added: Allow Bash');
+    expect(addAudit?.actor).toBe('owner');
+
+    // POST bot ask-first rule with default label derived from match/effect.
+    const botRuleRes = await server.app.inject({
+      method: 'POST',
+      url: '/rules',
+      headers: DESKTOP,
+      payload: {
+        scope: 'bot',
+        botId: bot.id,
+        effect: 'ask',
+        match: { pathPrefix: 'C:\Users\owner\notes', amountMax: 5 },
+      },
+    });
+    expect(botRuleRes.statusCode).toBe(200);
+    const botRule = botRuleRes.json();
+    expect(botRule.botId).toBe(bot.id);
+    expect(botRule.botName).toBe('Rules Bot');
+    expect(botRule.label).toBe('Ask first: pathPrefix C:\Users\owner\notes');
+
+    // GET /rules returns both with parsed match objects.
+    const listRes = await server.app.inject({ method: 'GET', url: '/rules', headers: DESKTOP });
+    expect(listRes.statusCode).toBe(200);
+    const list = listRes.json() as any[];
+    expect(list).toHaveLength(2);
+    const listedBotRule = list.find((row) => row.id === botRule.id);
+    expect(listedBotRule.match).toEqual({ pathPrefix: 'C:\Users\owner\notes', amountMax: 5 });
+    expect(listedBotRule.botName).toBe('Rules Bot');
+    expect(list.find((row) => row.id === created.id).match).toEqual({ tool: 'Bash' });
+
+    // Validation rejects before writing (zero partial writes).
+    const invalidBody: Array<Record<string, unknown>> = [
+      { scope: 'task', effect: 'allow', match: { tool: 'Bash' } },
+      { scope: 'global', effect: 'deny', match: { tool: 'Bash' } },
+      { scope: 'global', effect: 'allow', match: {} },
+      { scope: 'global', effect: 'allow', match: 'Bash' },
+      { scope: 'global', effect: 'allow', match: { unknownKey: 'x' } },
+      { scope: 'global', effect: 'allow', match: { amountMax: '5' } },
+      { scope: 'global', effect: 'allow', match: { tool: '' } },
+      { scope: 'global', effect: 'allow', match: { tool: 'Bash' }, label: 42 },
+      { scope: 'global', effect: 'allow', match: { commandPattern: '(' } },
+    ];
+    for (const payload of invalidBody) {
+      const res = await server.app.inject({ method: 'POST', url: '/rules', headers: DESKTOP, payload });
+      expect(res.statusCode, JSON.stringify(payload)).toBe(400);
+    }
+    const badPattern = await server.app.inject({
+      method: 'POST',
+      url: '/rules',
+      headers: DESKTOP,
+      payload: { scope: 'global', effect: 'allow', match: { commandPattern: '(' } },
+    });
+    expect(badPattern.statusCode).toBe(400);
+    expect(badPattern.json().error).toBe('invalid commandPattern');
+    const missingBot = await server.app.inject({
+      method: 'POST',
+      url: '/rules',
+      headers: DESKTOP,
+      payload: { scope: 'bot', effect: 'allow', match: { tool: 'Bash' } },
+    });
+    expect(missingBot.statusCode).toBe(400);
+    const unknownBot = await server.app.inject({
+      method: 'POST',
+      url: '/rules',
+      headers: DESKTOP,
+      payload: { scope: 'bot', botId: 'bot_missing', effect: 'allow', match: { tool: 'Bash' } },
+    });
+    expect(unknownBot.statusCode).toBe(404);
+    const afterRejected = await server.app.inject({ method: 'GET', url: '/rules', headers: DESKTOP });
+    expect(afterRejected.json()).toHaveLength(2);
+
+    // DELETE unknown -> 404; known -> { ok: true }, row removed, audit appended.
+    const missingDelete = await server.app.inject({ method: 'DELETE', url: '/rules/rule_missing', headers: DESKTOP });
+    expect(missingDelete.statusCode).toBe(404);
+    const delRes = await server.app.inject({ method: 'DELETE', url: `/rules/${created.id}`, headers: DESKTOP });
+    expect(delRes.statusCode).toBe(200);
+    expect(delRes.json()).toEqual({ ok: true });
+    const delAudit = store.listAudit(10).find((row) => row.resultSummary === 'rule deleted: Allow Bash');
+    expect(delAudit?.actor).toBe('owner');
+    const finalList = await server.app.inject({ method: 'GET', url: '/rules', headers: DESKTOP });
+    expect((finalList.json() as any[]).map((row) => row.id)).toEqual([botRule.id]);
+
+    await server.app.close();
+    store.close();
+  });
+});

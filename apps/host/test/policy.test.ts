@@ -209,6 +209,200 @@ describe('policy engine', () => {
   });
 });
 
+describe('free-zone wiring and narrow rule matching (D-AP-2/3/10)', () => {
+  let store: Store;
+  let policy: PolicyEngine;
+
+  beforeEach(() => {
+    store = tempStore();
+    policy = new PolicyEngine(store);
+  });
+
+  it('passes workspacePath/officeRoot/cwd through evaluate and describe', () => {
+    const ws = 'C:\\Users\\owner\\Documents\\Bot Buddy\\Bots\\travel';
+    const inside = policy.evaluate({
+      toolName: 'Write',
+      input: { file_path: `${ws}\\notes.md`, content: 'x' },
+      botId: 'bot_test',
+      origin: 'chat',
+      existingPath: true,
+      workspacePath: ws,
+      cwd: ws,
+    });
+    expect(inside.decision).toBe('allow');
+    expect(inside.actionClass).toBe('A2');
+
+    // Relative path resolved against cwd inside the workspace.
+    const relative = policy.evaluate({
+      toolName: 'Write',
+      input: { file_path: 'outputs\\plan.md', content: 'x' },
+      botId: 'bot_test',
+      origin: 'chat',
+      existingPath: true,
+      workspacePath: ws,
+      cwd: ws,
+    });
+    expect(relative.decision).toBe('allow');
+
+    const outside = policy.evaluate({
+      toolName: 'Write',
+      input: { file_path: 'C:\\Users\\owner\\Desktop\\notes.md', content: 'x' },
+      botId: 'bot_test',
+      origin: 'chat',
+      existingPath: true,
+      workspacePath: ws,
+      cwd: ws,
+    });
+    expect(outside.decision).toBe('ask');
+    expect(outside.actionClass).toBe('A4');
+
+    const described = policy.describe({
+      toolName: 'Write',
+      input: { file_path: `${ws}\\personality.md`, content: 'x' },
+      botId: 'bot_test',
+      origin: 'chat',
+      existingPath: true,
+      workspacePath: ws,
+    });
+    expect(described.classification.actionClass).toBe('A2');
+    expect(described.classification.reason).toBe('write in bot folder');
+
+    const office = 'C:\\Users\\owner\\Documents\\Bot Buddy\\Office';
+    const officeInside = policy.evaluate({
+      toolName: 'mcp__wordcraft__run_command',
+      input: { path: `${office}\\report.docx`, command: 'delete' },
+      botId: 'bot_test',
+      origin: 'chat',
+      officeRoot: office,
+    });
+    expect(officeInside.decision).toBe('allow');
+    expect(officeInside.actionClass).toBe('A2');
+    const officeOutside = policy.evaluate({
+      toolName: 'mcp__wordcraft__run_command',
+      input: { path: 'C:\\Users\\owner\\Desktop\\report.docx', command: 'delete' },
+      botId: 'bot_test',
+      origin: 'chat',
+      officeRoot: office,
+    });
+    expect(officeOutside.decision).toBe('ask');
+    expect(officeOutside.actionClass).toBe('A4');
+    store.close();
+  });
+
+  it('matches recipient rules against to/recipient/attendees (string or array, address extraction)', () => {
+    store.insertRule({
+      scope: 'global',
+      effect: 'allow',
+      matchJson: JSON.stringify({ tool: 'mcp__botbuddy-gmail__send', recipient: 'a@x.com' }),
+      label: 'allow a@x.com',
+    });
+    const allowed = policy.evaluate({
+      toolName: 'mcp__botbuddy-gmail__send',
+      input: { to: 'A@X.com', subject: 'hi' },
+      botId: 'bot_test',
+      origin: 'chat',
+    });
+    expect(allowed.decision).toBe('allow');
+    expect(allowed.reason).toContain('allow rule');
+
+    const named = policy.evaluate({
+      toolName: 'mcp__botbuddy-gmail__send',
+      input: { to: 'Bob <a@x.com>' },
+      botId: 'bot_test',
+      origin: 'chat',
+    });
+    expect(named.decision).toBe('allow');
+
+    const other = policy.evaluate({
+      toolName: 'mcp__botbuddy-gmail__send',
+      input: { to: 'b@x.com' },
+      botId: 'bot_test',
+      origin: 'chat',
+    });
+    expect(other.decision).toBe('ask');
+
+    store.insertRule({
+      scope: 'global',
+      effect: 'allow',
+      matchJson: JSON.stringify({ tool: 'mcp__botbuddy-calendar__create_event', recipient: 'a@x.com' }),
+      label: 'allow a@x.com invites',
+    });
+    expect(
+      policy.evaluate({
+        toolName: 'mcp__botbuddy-calendar__create_event',
+        input: { attendees: ['a@x.com', 'b@x.com'] },
+        botId: 'bot_test',
+        origin: 'chat',
+      }).decision,
+    ).toBe('allow');
+    expect(
+      policy.evaluate({
+        toolName: 'mcp__botbuddy-calendar__create_event',
+        input: { attendees: ['b@x.com'] },
+        botId: 'bot_test',
+        origin: 'chat',
+      }).decision,
+    ).toBe('ask');
+    expect(
+      policy.evaluate({
+        toolName: 'mcp__botbuddy-gmail__send',
+        input: { recipient: 'a@x.com' },
+        botId: 'bot_test',
+        origin: 'chat',
+      }).decision,
+    ).toBe('allow');
+    store.close();
+  });
+
+  it('pathPrefix rules read filePath and target_file', () => {
+    const root = 'C:\\Users\\owner\\Bots\\travel\\';
+    store.insertRule({
+      scope: 'global',
+      effect: 'allow',
+      matchJson: JSON.stringify({ tool: 'Write', pathPrefix: root }),
+      label: 'allow travel writes',
+    });
+    for (const field of ['filePath', 'target_file'] as const) {
+      const decision = policy.evaluate({
+        toolName: 'Write',
+        input: { [field]: `${root}notes.md`, content: 'x' },
+        botId: 'bot_test',
+        origin: 'chat',
+        existingPath: true,
+      });
+      expect(decision.decision, field).toBe('allow');
+      expect(decision.reason, field).toContain('allow rule');
+    }
+    const outside = policy.evaluate({
+      toolName: 'Write',
+      input: { filePath: 'C:\\Users\\owner\\Desktop\\notes.md', content: 'x' },
+      botId: 'bot_test',
+      origin: 'chat',
+      existingPath: true,
+    });
+    expect(outside.decision).toBe('ask');
+    store.close();
+  });
+
+  it('never auto-allows A5 payments via an allow rule', () => {
+    store.insertRule({
+      scope: 'global',
+      effect: 'allow',
+      matchJson: JSON.stringify({ tool: 'mcp__botbuddy-browser__pay_with_saved_card' }),
+      label: 'allow pay',
+    });
+    const pay = policy.evaluate({
+      toolName: 'mcp__botbuddy-browser__pay_with_saved_card',
+      input: {},
+      botId: 'bot_test',
+      origin: 'chat',
+    });
+    expect(pay.actionClass).toBe('A5');
+    expect(pay.decision).toBe('ask');
+    store.close();
+  });
+});
+
 describe('autonomy pause', () => {
   let store: Store;
   let policy: PolicyEngine;

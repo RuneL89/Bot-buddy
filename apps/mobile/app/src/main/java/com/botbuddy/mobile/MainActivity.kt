@@ -62,6 +62,7 @@ import com.botbuddy.mobile.data.needsYouCount
 import com.botbuddy.mobile.ui.AboutScreen
 import com.botbuddy.mobile.ui.ActivityScreen
 import com.botbuddy.mobile.ui.AlwaysAllowDialogV2
+import com.botbuddy.mobile.ui.ApprovalRulesScreen
 import com.botbuddy.mobile.ui.ApprovalsScreen
 import com.botbuddy.mobile.ui.BotInventoryScreen
 import com.botbuddy.mobile.ui.BotSettingsScreen
@@ -693,6 +694,8 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             onBack = { tab = Destinations.HUB },
                             // SP-02: the Tool-permissions row opens Skills & plugins.
                             onOpenSkills = { tab = Destinations.SKILLS_PLUGINS },
+                            // AP-4: the Approval-rules row opens the rules manager.
+                            onOpenRules = { tab = Destinations.APPROVAL_RULES },
                         )
                         Destinations.ROUTINES -> RoutinesScreen(
                             api = AppGraph.api,
@@ -752,6 +755,15 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                         Destinations.SKILLS_PLUGINS -> SkillsScreen(
                             api = AppGraph.api,
                             skills = AppGraph.skills,
+                            onToast = { toast = it },
+                            linkLive = uiConn.live,
+                            pendingCount = pendingCount,
+                            onOpenDecisions = ::openNeedsYou,
+                            onBack = { tab = Destinations.HUB },
+                        )
+                        Destinations.APPROVAL_RULES -> ApprovalRulesScreen(
+                            api = AppGraph.api,
+                            botsStore = AppGraph.bots,
                             onToast = { toast = it },
                             linkLive = uiConn.live,
                             pendingCount = pendingCount,

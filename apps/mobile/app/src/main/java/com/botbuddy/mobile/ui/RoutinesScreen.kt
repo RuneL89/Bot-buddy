@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.BotSummaryUi
 import com.botbuddy.mobile.data.BotsStore
+import com.botbuddy.mobile.data.filterRoutinesByBot
 import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.lastAssistantBriefing
 import com.botbuddy.mobile.data.parseRoutineSpec
@@ -102,6 +103,11 @@ fun RoutinesScreen(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val routines = storeItems
+    // 2026-12-14: the Bot chips filter the list to the selected bot, not just the
+    // default owner for new routines. Blank selection (bots not loaded yet) shows all.
+    val selectedBotId = effectiveCreateBotId
+    val selectedBotName = bots.firstOrNull { it.id == selectedBotId }?.name ?: "this bot"
+    val visibleRoutines = remember(routines, selectedBotId) { filterRoutinesByBot(routines, selectedBotId) }
 
     suspend fun refresh() = withContext(Dispatchers.IO) {
         loading = true
@@ -123,11 +129,18 @@ fun RoutinesScreen(
     LaunchedEffect(retryTrigger, linkLive) { refresh() }
 
     // R0-03: a routine notification deep link lands here — scroll to it and mark it.
-    LaunchedEffect(focusId, routines) {
+    // If the linked routine belongs to another bot, switch the Bot chip to that bot first
+    // so the filtered list actually contains it.
+    LaunchedEffect(focusId, routines, visibleRoutines) {
         if (focusId == null || selectedId != null) return@LaunchedEffect
-        if (routines.any { it.optText("id") == focusId }) listState.animateScrollToItem(
-            routines.indexOfFirst { it.optText("id") == focusId },
-        )
+        val target = routines.firstOrNull { it.optText("id") == focusId } ?: return@LaunchedEffect
+        val targetBot = target.optText("bot_id")
+        if (targetBot.isNotBlank() && targetBot != selectedBotId) {
+            createBotId = targetBot
+            return@LaunchedEffect
+        }
+        val index = visibleRoutines.indexOfFirst { it.optText("id") == focusId }
+        if (index >= 0) listState.animateScrollToItem(index)
     }
 
     fun call(method: String, path: String, body: JSONObject? = null, done: () -> Unit = {}) {
@@ -238,7 +251,16 @@ fun RoutinesScreen(
             modifier = Modifier.fillMaxSize(),
         ) {
             LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
-                items(routines, key = { it.optText("id") }) { routine ->
+                if (visibleRoutines.isEmpty() && routines.isNotEmpty()) {
+                    item {
+                        Text(
+                            "No routines for $selectedBotName yet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                items(visibleRoutines, key = { it.optText("id") }) { routine ->
                     val id = routine.optText("id")
                     val enabled = routine.optBoolean("enabled")
                     val focused = focusId != null && id == focusId
@@ -363,6 +385,9 @@ fun RoutinesScreen(
                             .put("cron", newCron.trim())
                             .put("instructions", newInstructions.trim())
                         if (pickedBotId.isNotEmpty()) body.put("botId", pickedBotId)
+                        // Show the new routine in the filtered list: switch the Bot chip
+                        // to the bot the dialog picked when it differs from the current one.
+                        if (pickedBotId.isNotBlank()) createBotId = pickedBotId
                         createOpen = false
                         call("POST", "/routines", body)
                     },

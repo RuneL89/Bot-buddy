@@ -10,7 +10,7 @@ A personal assistant in your pocket, running on your own Windows PC. It browses,
 
 - A chat app on your phone that drives a real agent on your PC: it opens a browser, checks your mail and calendar, reads and writes files, builds Office documents, and runs commands.
 - A team of bots. Buddy sits at the top of the Bots page as your all-purpose teammate. Specialists you create sit below it, each with its own personality, purpose, folder, model, and drawn mascot.
-- Approval cards for anything sensitive. Purchases, sends, deletes, and logins wait for your decision, and you can make that decision from anywhere.
+- Approval cards for anything with real-world consequences. Purchases, sends, account changes, and deletes outside the bot's own folders wait for your decision, and you can make that decision from anywhere.
 - An encrypted vault that fills itself. The first time a task needs a password you never saved, Buddy asks on your phone, stores it encrypted on your PC, and carries on.
 - Replies that keep the point. Work chatter folds away when a run ends; the reply keeps the table, the notes, and the question Buddy ended with.
 - Your data on your hardware. Files, credentials, and history stay on the PC. The only traffic out goes to the model provider that does the reasoning and to the websites you send Buddy to.
@@ -39,9 +39,9 @@ When it works, the desktop opens on the Bots page with Buddy's card at the top, 
 
 **Ask, and it acts.** Type what you want in plain language. Buddy opens the browser, searches the shop, reads your inbox, moves files, builds the spreadsheet, whatever the task needs. You watch the progress in the chat.
 
-**Approve from your pocket.** When a step is sensitive (a purchase, a send, a delete, a login), the run pauses and an approval card appears, on the desktop if you are there, on the phone if you are not. One tap allows it once, always, or never. Everything Buddy did is written to an audit log you can read.
+**Approve from your pocket.** When a step has real-world consequences (a purchase, a send, an account or security change, a delete outside the bot's own folders), the run pauses and an approval card appears, on the desktop if you are there, on the phone if you are not. One tap allows it once, always, or never. Everything Buddy did is written to an audit log you can read.
 
-**It asks first.** Deny a card and nothing happens; Buddy adjusts and tells you what it will do instead. Purchases are always carded. A hard deny list (disk wipes, registry destruction, disabling security, credential theft) is never approved by anyone.
+**It asks first.** Deny a card and nothing happens; Buddy adjusts and tells you what it will do instead. Purchases are always carded. Each bot works freely inside its own folder (`Documents\Bot Buddy\Bots\<slug>\`) and the shared `Office` folder: writes, edits, and deletes there need no card. Everything else follows the short card list (purchases, sends, account and security changes, deletes or overwrites outside those folders). The Approval rules screen on both apps (desktop Settings, then Approval rules; phone Hub, then Approval rules) lists the standing rules, lets you add one, and deletes one with a confirm; Always allow on a card creates a rule just for that tool and target. A hard deny list (disk wipes, registry destruction, disabling security, credential theft) is never approved by anyone.
 
 **Your vault fills itself.** The first time a task needs credentials you never saved, a card appears asking for them. What you type is stored encrypted on your PC, and the task carries on. After that, Buddy signs in by itself.
 
@@ -87,7 +87,7 @@ Every specialist lives in `Documents\Bot Buddy\Bots\<its slug>\` with `personali
 
 Drop reference documents into `files/` from the settings screen or in Explorer, and the bot reads them first. Deliverables go to `outputs/`, so you can find or download them from either device.
 
-**One bot per job.** Routines have a bot picker when you create or edit them, and starting a coding run lets you pick which bot does it. Approvals, Tasks, Activity, and notifications carry the bot's name and mascot. Chat history and memory are private to each bot; the approval rules and the vault are shared, and every bot has the same access to the laptop that Buddy has. Bots do not hand work to each other; each works for you directly.
+**One bot per job.** Routines have a bot picker when you create or edit them, and starting a coding run lets you pick which bot does it. Approvals, Tasks, Activity, and notifications carry the bot's name and mascot. Chat history and memory are private to each bot; the approval rules and the vault are shared, and every bot has the same access to the laptop that Buddy has. Each bot's own folder is a free zone for it; another bot's folder is not. Bots do not hand work to each other; each works for you directly.
 
 **Deleting is permanent.** Delete bot cancels anything that bot is running and removes its whole world: every chat and message, its tasks, runs, and routine history, its routines, its memory, and its PC folder with `files/`, `outputs/`, and its mascot. There is no undo and no recycle bin. Buddy itself cannot be deleted.
 
@@ -112,7 +112,6 @@ A small service on your PC owns the brain, the rules, and the keys. Your phone a
 
 - **Google needs you once.** Reading your Gmail and calendar requires your own Google OAuth client. The flow works; the consent clicks are yours. The guide walks you through it in about ten minutes.
 - **Real purchases are yours.** The checkout path is tested against a mock shop. A real purchase runs the same code, supervised by you.
-- **Shell commands ride a standing rule.** The owner's "always allow shell commands" setting is still on, so shell commands run without a card. Everything else waits.
 - **The desktop chat is the plain one.** The readable-chat work (card tables, final-answer collapse, the thinking bubble) shipped on the phone first.
 - **The fold needs the model provider.** If the provider is unreachable, classification is skipped and the chat simply shows every message. Nothing is hidden on failure.
 - **One bot works at a time.** If you message a second bot while one is busy, its message waits for its turn. Interrupt the running one to jump ahead.

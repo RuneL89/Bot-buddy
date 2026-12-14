@@ -178,6 +178,17 @@ const ALLOWED: Array<{ m: string; re: RegExp }> = [
   { m: 'POST',   re: /^\/bots\/[\w-]+\/files$/ },
   { m: 'GET',    re: /^\/bots\/[\w-]+\/files\/download$/ },
   { m: 'DELETE', re: /^\/bots\/[\w-]+\/files$/ },
+  // Approval rules (owner-review list 2026-12-14, docs/APPROVAL_POLICY_PLAN.md §4): full
+  // Desktop + Phone parity for the Rules screen — list standing rules, add a bot/global
+  // allow or ask-first rule, and delete one. Match keys are validated server-side
+  // ({tool, server, actionClass, pathPrefix, domain, commandPattern, recipient, amountMax});
+  // A5 payments stay carded regardless of any allow rule (policy engine), the hard deny
+  // list is unbypassable, and every add/delete appends an audit entry attributed to
+  // phone:<device-id> (desktop bearer = owner). Method+path-pinned: bare /rules and
+  // /rules/:id only; /internal/* stays hard-404 below.
+  { m: 'GET',    re: /^\/rules$/ },
+  { m: 'POST',   re: /^\/rules$/ },
+  { m: 'DELETE', re: /^\/rules\/[\w-]+$/ },
 ];
 
 /** Remote GUI + app updates join in later phases; kept explicit here. */

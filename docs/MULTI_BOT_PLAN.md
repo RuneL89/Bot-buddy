@@ -1,6 +1,6 @@
 # Multi-Bot System, Custom ArtCraft Mascots & Front-Page Bot Inventory — Contract
 
-Status: **Approved (rev 1, 2026-12-13; rev 2 amendment 2026-12-14 — see §7)**. Source: 32-question owner requirements interview + approved implementation plan.
+Status: **Approved (rev 1, 2026-12-13; rev 2 amendment 2026-12-14 — see §7; rev 3 amendment 2026-12-14 — see §7)**. Source: 32-question owner requirements interview + approved implementation plan.
 
 ## 1. Purpose & Scope
 
@@ -22,7 +22,7 @@ Each specialist bot has:
 | D-MB-3 | **Bot Buddy primary defaults locked**: pinned first as a featured hero card, non-deletable, fixed built-in defaults (only specialist bots use editable `personality.md` & `purpose.md`). | Owner requirement (Q3, Q17). |
 | D-MB-4 | **Disk files are single source of truth** for `personality.md` and `purpose.md`. | Owner requirement (Q25). Manual edits in VS Code/Notepad appear immediately in Desktop/Phone and on the next run. |
 | D-MB-5 | **Host-injected + `AGENTS.md` + resumed-chat delta**: new sessions inject both `.md` files and store `sessions.persona_hash`; resumed turns compare current disk hash and inject a compact `"Updated bot instructions"` delta if changed. | Owner requirement (Q6, Q26). |
-| D-MB-6 | **Approval-gated bot self-edits (`A4`)**: bots read `personality.md`/`purpose.md` freely; any write/edit/delete targeting `personality.md`, `purpose.md`, or `AGENTS.md` inside `Bots\` is classified `A4` in `packages/shared/src/action-classes.ts`. | Owner requirement (Q8). |
+| D-MB-6 | **Approval-gated bot self-edits (`A4`)**: bots read `personality.md`/`purpose.md` freely; any write/edit/delete targeting `personality.md`, `purpose.md`, or `AGENTS.md` inside `Bots\` is classified `A4` in `packages/shared/src/action-classes.ts`. **Superseded by D-AP-2 of `docs/APPROVAL_POLICY_PLAN.md` (2026-12-14): the bot's own folder is a free zone; instruction-file edits there need no card.** | Owner requirement (Q8). |
 | D-MB-7 | **Blank AI-driven wizard (no static templates)**: pitch + explicit model → 2–4 skippable clarifying Qs → LLM proposes name/slug/tagline/`personality.md`/`purpose.md`/recommended disabled MCP tools → ArtCraft PhotoCraft custom mascot over base template with Approve/Regenerate/Tweak/Skip → finalize. | Owner requirement (Q9, Q12, Q13, Q14, Q15, Q21, Q32). A5 payment tools can never be added to `recommendedDisabledTools`. |
 | D-MB-8 | **Custom ArtCraft PhotoCraft mascot everywhere + regeneratable later**: staged inside `Office\_mascot_gen\<jobId>\` (PhotoCraft's configured read/write root), run with only `photocraft` allowed, validated as PNG, saved to `<bot.workspacePath>\avatar.png`, served via `GET /bots/:id/avatar`. | Owner requirement (Q11, Q15, Q16). |
 | D-MB-9 | **Total deletion**: deleting a specialist bot (Desktop or Phone) cancels any active run for it, deletes all its DB rows (messages, sessions, runs, tasks, routines, memory, skills, bot), and permanently removes its PC workspace folder after verifying `.botbuddy-bot` marker and safe non-root/non-system path. | Owner requirement (Q27). Refuses primary bot (`is_primary = 1`). |
@@ -102,3 +102,7 @@ Diagnosis (live reproduction with event capture): PhotoCraft itself worked (`doc
 - **Latent bug fixed** (`models.ts` `applyModelForSpawn` restore): restoring `provider_config.json` could fail with `EPERM` on `rename` while another process held the file (observed 2026-12-04 and 2026-12-14), leaving Bot Buddy's temporary `defaultModelSelection` in the owner's ZCode config — a subsequent spawn then failed with *"Select a model before sending a message"*. The restore now (a) refuses to overwrite bytes another writer changed (dirty-hash guard), (b) falls back to a direct truncating write when `rename` hits `EPERM`, and (c) retries in the background for ~6 s before logging an error. The owner's config was repaired in place (backup kept at `~/.zcode/v2/provider_config.json.pre-repair`).
 
 Gates after the fix: host `typecheck` + **27 files / 193 tests**, mobile `testReleaseUnitTest` (465 tests) + `assembleRelease`, live mascot run 46 s green. Item IDs above are unchanged; MB-3's staged-APK note now reads v1.5.1 / code 25.
+
+### Rev 3 — 2026-12-14 (approval policy — supersedes D-MB-6)
+
+The approval-policy relaxation contract (`docs/APPROVAL_POLICY_PLAN.md` rev 1, D-AP-2) makes the acting bot's own folder a free zone: writes, overwrites, deletes, shell confined to it, and edits of the bot's own instruction files (`personality.md`, `purpose.md`, `AGENTS.md`) are auto-allowed without an approval card. This supersedes **D-MB-6** (the earlier `A4` approval-gated bot self-edits rule) for the bot's own folder only — another bot's folder remains an outside path and instruction files there still classify `A4`. D-MB-6's text above is kept with a supersession annotation; item IDs above are unchanged. The rest of this contract (multi-bot CRUD, inventory, wizard, mascots, deletion, queueing, 4-tab nav) stands.

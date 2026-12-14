@@ -549,9 +549,11 @@ fun AlwaysAllowDialogV2(approval: ApprovalUi, onHoldConfirmed: () -> Unit, onDis
         text = {
             Column {
                 Text(
-                    // F-20: truthful copy — the phone has no rules surface yet, so the
-                    // dialog must not promise an undo path that does not exist.
-                    "Buddy will do this without asking again. This creates a standing rule. It cannot be removed yet.",
+                    // D-AP-10/11: the rule is narrow when a target exists, and the phone's
+                    // rules surface now exists — Hub ▸ Approval rules can remove it. The
+                    // host falls back to a tool-only rule when no target applies, so the
+                    // copy must not promise more narrowness than the rule has.
+                    "Buddy will do this without asking again. This creates a narrow standing rule (same tool and target when one applies), and you can remove it in Hub ▸ Approval rules.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

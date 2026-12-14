@@ -100,6 +100,8 @@ class NavTargetsTest {
         // SP-01 (docs/SKILLS_PHONE_PLAN.md §4.1): the skills tab constant exists for any
         // future sender; no notification or deep link targets it this loop.
         assertEquals("skills", parse(tab = NavTargets.TAB_SKILLS))
+        // AP-4 (docs/APPROVAL_POLICY_PLAN.md §6): the rules tab constant maps like skills.
+        assertEquals("rules", parse(tab = NavTargets.TAB_RULES))
     }
 
     @Test

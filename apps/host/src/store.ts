@@ -326,6 +326,16 @@ export class Store {
       }
       this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (7, ?)').run(nowIso());
     }
+    const v8 = this.db.prepare('SELECT version FROM schema_migrations WHERE version = 8').get() as
+      | { version: number }
+      | undefined;
+    if (!v8) {
+      // v8: approval-policy relaxation (docs/APPROVAL_POLICY_PLAN.md D-AP-9) — delete every
+      // pre-existing auto-created broad allow rule once (incl. the 2026-11-29 "Always allow
+      // Bash"); user-authored rules survive. New always-allow cards write narrow auto rules.
+      this.db.exec("DELETE FROM rules WHERE source = 'auto'");
+      this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (8, ?)').run(nowIso());
+    }
   }
 
   private initFts(): boolean {
@@ -1106,6 +1116,14 @@ export class Store {
 
   deleteRule(id: string): void {
     this.db.prepare('DELETE FROM rules WHERE id = ?').run(id);
+  }
+
+  getRule(id: string): any {
+    return this.db.prepare('SELECT * FROM rules WHERE id = ?').get(id);
+  }
+
+  listAllRules(): any[] {
+    return this.db.prepare('SELECT * FROM rules ORDER BY created_at DESC').all();
   }
 
   // ---------- per-tool permissions (Grok Bot tri-state) ----------

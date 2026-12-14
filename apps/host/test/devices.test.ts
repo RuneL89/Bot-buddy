@@ -920,3 +920,111 @@ describe('multi-bot device routes (HW-28/HW-29)', () => {
     store.close();
   });
 });
+
+// Approval rules (owner-review list 2026-12-14, docs/APPROVAL_POLICY_PLAN.md §4):
+// GET/POST/DELETE /rules for the phone's Hub ▸ Approval rules screen.
+describe('approval rules device routes (D-AP-11)', () => {
+  it('admits GET/POST/DELETE /rules, attributes phone:<device-id>, and keeps near-misses at 403', async () => {
+    const store = tempStore();
+    const server = tempServer(store);
+    const tailnet = tailnetOf(server, store);
+    const device = store.createDevice({ name: 'Test Phone', tokenHash: hashToken('devtoken') });
+    const headers = { authorization: 'Bearer devtoken', 'x-bb-device': device.id };
+    const bot = store.createBot({
+      slug: 'rules-phone-bot',
+      name: 'Phone Rules Bot',
+      workspacePath: 'C:\tmp\rules-phone',
+    });
+
+    // GET /rules — empty array.
+    const getRes = await tailnet.inject({ method: 'GET', url: '/rules', headers });
+    expect(getRes.statusCode).toBe(200);
+    expect(getRes.json()).toEqual([]);
+
+    // POST /rules via the phone — audited as phone:<device-id>.
+    const postRes = await tailnet.inject({
+      method: 'POST',
+      url: '/rules',
+      headers,
+      payload: {
+        scope: 'bot',
+        botId: bot.id,
+        effect: 'allow',
+        match: { tool: 'Bash', recipient: 'a@x.com' },
+        label: 'Allow Bash to a@x.com',
+      },
+    });
+    expect(postRes.statusCode).toBe(200);
+    const created = postRes.json();
+    expect(created.botId).toBe(bot.id);
+    expect(created.botName).toBe('Phone Rules Bot');
+    expect(created.label).toBe('Allow Bash to a@x.com');
+    expect(created.match).toEqual({ tool: 'Bash', recipient: 'a@x.com' });
+    expect(created.source).toBe('user');
+    const addAudit = store.listAudit(10).find((row) => row.resultSummary === 'rule added: Allow Bash to a@x.com');
+    expect(addAudit?.actor).toBe(`phone:${device.id}`);
+
+    // GET /rules shows the created rule.
+    const listRes = await tailnet.inject({ method: 'GET', url: '/rules', headers });
+    expect(listRes.statusCode).toBe(200);
+    expect((listRes.json() as any[]).some((row) => row.id === created.id)).toBe(true);
+
+    // DELETE /rules/:id via the phone — audited as phone:<device-id>.
+    const delRes = await tailnet.inject({ method: 'DELETE', url: `/rules/${created.id}`, headers });
+    expect(delRes.statusCode).toBe(200);
+    expect(delRes.json()).toEqual({ ok: true });
+    const delAudit = store.listAudit(10).find((row) => row.resultSummary === 'rule deleted: Allow Bash to a@x.com');
+    expect(delAudit?.actor).toBe(`phone:${device.id}`);
+
+    // Desktop bearer on loopback stays 'owner' for the same routes.
+    const ownerPost = await server.app.inject({
+      method: 'POST',
+      url: '/rules',
+      headers: DESKTOP,
+      payload: { scope: 'global', effect: 'ask', match: { tool: 'Write' } },
+    });
+    expect(ownerPost.statusCode).toBe(200);
+    const ownerAudit = store.listAudit(10).find((row) => row.resultSummary === 'rule added: Ask first: tool Write');
+    expect(ownerAudit?.actor).toBe('owner');
+
+    // Near-misses die at the allowlist (403), never at a handler.
+    const refused: Array<[string, string]> = [
+      ['PUT', '/rules'],
+      ['PATCH', '/rules'],
+      ['GET', '/rules/x'],
+      ['GET', '/rules/extra/path'],
+      ['POST', `/rules/${created.id}`],
+      ['DELETE', '/rules/a/b'],
+      ['PUT', `/rules/${created.id}`],
+    ];
+    for (const [method, url] of refused) {
+      const res = await tailnet.inject({
+        method,
+        url,
+        headers,
+        payload: method === 'GET' || method === 'DELETE' ? undefined : {},
+      });
+      expect(res.statusCode, `${method} ${url}`).toBe(403);
+    }
+
+    // /internal/* remains hard-404 for device tokens.
+    const internalProbes: Array<[string, string]> = [
+      ['GET', '/internal/hooks/status'],
+      ['POST', '/internal/hooks/pretooluse'],
+      ['GET', '/internal/rules'],
+    ];
+    for (const [method, url] of internalProbes) {
+      const res = await tailnet.inject({
+        method,
+        url,
+        headers,
+        payload: method === 'POST' ? {} : undefined,
+      });
+      expect(res.statusCode, `${method} ${url}`).toBe(404);
+    }
+
+    await server.app.close();
+    await tailnet.close();
+    store.close();
+  });
+});

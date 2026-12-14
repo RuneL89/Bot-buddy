@@ -6,6 +6,7 @@ import com.botbuddy.mobile.data.BotsStore
 import com.botbuddy.mobile.data.TasksTask
 import com.botbuddy.mobile.data.botStatusLabel
 import com.botbuddy.mobile.data.filterAndSortBots
+import com.botbuddy.mobile.data.filterRoutinesByBot
 import com.botbuddy.mobile.data.filterTasksByBot
 import com.botbuddy.mobile.data.formatLastChatMeta
 import com.botbuddy.mobile.data.parseBotDetail
@@ -13,6 +14,7 @@ import com.botbuddy.mobile.data.parseBotFiles
 import com.botbuddy.mobile.data.parseBotSummaries
 import com.botbuddy.mobile.data.parseWizardProposal
 import com.botbuddy.mobile.data.parseWizardQuestions
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -372,5 +374,20 @@ class BotsDataTest {
         )
         assertEquals(2, filterTasksByBot(tasks, "").size)
         assertEquals(listOf("t2"), filterTasksByBot(tasks, "b2").map { it.id })
+    }
+
+    @Test
+    fun `filterRoutinesByBot keeps only the selected bot's routines`() {
+        val routines = listOf(
+            JSONObject().put("id", "r1").put("bot_id", "b1").put("name", "Briefing"),
+            JSONObject().put("id", "r2").put("bot_id", "b2").put("name", "Weekly review"),
+            JSONObject().put("id", "r3").put("bot_id", "b2").put("name", "Food check-in"),
+        )
+        // Blank botId = bots not loaded yet (or single-bot setup): show every row.
+        assertEquals(listOf("r1", "r2", "r3"), filterRoutinesByBot(routines, "").map { it.optString("id") })
+        // A selected bot chip shows only that bot's routines.
+        assertEquals(listOf("r2", "r3"), filterRoutinesByBot(routines, "b2").map { it.optString("id") })
+        assertEquals(listOf("r1"), filterRoutinesByBot(routines, "b1").map { it.optString("id") })
+        assertTrue(filterRoutinesByBot(routines, "b9").isEmpty())
     }
 }
