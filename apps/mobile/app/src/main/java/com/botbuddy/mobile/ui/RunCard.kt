@@ -49,6 +49,7 @@ import coil.request.ImageRequest
 import coil.ImageLoader
 import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.ApprovalUi
+import com.botbuddy.mobile.data.BotSummaryUi
 import com.botbuddy.mobile.data.Mood
 import com.botbuddy.mobile.data.RunCardStatus
 import com.botbuddy.mobile.data.RunState
@@ -88,6 +89,7 @@ fun RunCardView(
     onStop: (runId: String) -> Unit,
     onAskProgress: () -> Unit,
     onOpenAlert: () -> Unit,
+    activeBot: BotSummaryUi? = null,
 ) {
     val status = displayStatus(state, pendingDecisions, linkLive)
     var expanded by remember { mutableStateOf(false) }
@@ -137,7 +139,9 @@ fun RunCardView(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     // The card's mascot is THE live one while a run is active — the reply
                     // group's avatar holds still (sprint-3 single-animated-mascot rule).
-                    BuddyMascot(
+                    BotAvatar(
+                        api = api,
+                        bot = activeBot,
                         mood = when {
                             !linkLive -> Mood.OFFLINE
                             status == RunCardStatus.WAITING_DECISION -> Mood.ALERT

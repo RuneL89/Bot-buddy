@@ -18,6 +18,10 @@ data class ApprovalUi(
     val argsJson: String = "",
     /** Host run that asked for this (in-chat cards above the composer match on it). */
     val runId: String = "",
+    /** Multi-bot attribution (HW-27 / D-MB-11). */
+    val botId: String = "",
+    val botName: String = "",
+    val botAvatarUpdatedAt: String = "",
 ) {
     /** What the card shows as the headline — the host title when present, else local. */
     val displayTitle: String
@@ -37,6 +41,7 @@ data class DecisionUi(
     val status: String,
     val decidedAt: String,
     val decidedBy: String = "",
+    val botName: String = "",
 ) {
     /** The collapse line's verb; expired/cancelled read as themselves, never "approved". */
     val verb: String
@@ -111,7 +116,8 @@ class ApprovalsStore {
                 .put("status", if (decision == "allow") "allowed" else "denied")
                 .put("decided_at", java.time.Instant.now().toString())
                 .put("decided_by", decidedBy)
-                .put("tool_name", known?.toolName ?: ""),
+                .put("tool_name", known?.toolName ?: "")
+                .put("botName", known?.botName ?: ""),
             known?.actionClass ?: "",
         )
     }
@@ -154,6 +160,9 @@ class ApprovalsStore {
         // R2-04: the card's key facts + "show exactly what runs" render from this.
         argsJson = optText("args_redacted_json"),
         runId = optText("run_id"),
+        botId = optText("botId").ifBlank { optText("bot_id") },
+        botName = optText("botName"),
+        botAvatarUpdatedAt = optText("botAvatarUpdatedAt"),
     )
 
     private fun JSONObject.toDecision(classFallback: String = ""): DecisionUi = DecisionUi(
@@ -163,6 +172,7 @@ class ApprovalsStore {
         status = optText("status").ifBlank { optText("decision") },
         decidedAt = optText("decided_at"),
         decidedBy = optText("decided_by"),
+        botName = optText("botName"),
     )
 
     private companion object {

@@ -63,6 +63,9 @@ import com.botbuddy.mobile.ui.AboutScreen
 import com.botbuddy.mobile.ui.ActivityScreen
 import com.botbuddy.mobile.ui.AlwaysAllowDialogV2
 import com.botbuddy.mobile.ui.ApprovalsScreen
+import com.botbuddy.mobile.ui.BotInventoryScreen
+import com.botbuddy.mobile.ui.BotSettingsScreen
+import com.botbuddy.mobile.ui.BotWizardScreen
 import com.botbuddy.mobile.ui.ChatScreen
 import com.botbuddy.mobile.ui.CodingScreen
 import com.botbuddy.mobile.ui.DecisionSheet
@@ -162,6 +165,7 @@ class MainActivity : ComponentActivity() {
         intent?.removeExtra(NavTargets.EXTRA_ROUTINE)
         intent?.removeExtra(NavTargets.EXTRA_APPROVAL)
         intent?.removeExtra(NavTargets.EXTRA_VAULT_REQUEST)
+        intent?.removeExtra(NavTargets.EXTRA_BOT)
         // "New chat" from a shortcut outranks reopening the last conversation.
         if (requested == NavTargets.ACTION_NEW_CHAT) AppGraph.store.lastSessionId = ""
         navRequest.value = navSeq.incrementAndGet() to requested
@@ -209,6 +213,7 @@ class MainActivity : ComponentActivity() {
             routine = intent?.getStringExtra(NavTargets.EXTRA_ROUTINE),
             approval = intent?.getStringExtra(NavTargets.EXTRA_APPROVAL),
             vaultRequest = intent?.getStringExtra(NavTargets.EXTRA_VAULT_REQUEST),
+            bot = intent?.getStringExtra(NavTargets.EXTRA_BOT),
         )
     }
 
@@ -263,6 +268,7 @@ class MainActivity : ComponentActivity() {
 private data class BottomDest(val tab: Int, val label: String, val icon: Int)
 
 private val NAV = listOf(
+    BottomDest(Destinations.BOTS, "Bots", R.drawable.ic_nav_bots),
     BottomDest(Destinations.CHAT, "Chat", R.drawable.ic_nav_chat),
     BottomDest(Destinations.TASKS, "Tasks", R.drawable.ic_nav_tasks),
     BottomDest(Destinations.HUB, "Hub", R.drawable.ic_nav_hub),
@@ -272,7 +278,9 @@ private val NAV = listOf(
 @Composable
 private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () -> Unit) {
     // Saveable: a rotation or process restore lands back where the owner was.
-    var tab by rememberSaveable { androidx.compose.runtime.mutableIntStateOf(Destinations.CHAT) }
+    // D-MB-2: land on the front-page Bot Inventory tab on launch.
+    var tab by rememberSaveable { androidx.compose.runtime.mutableIntStateOf(Destinations.BOTS) }
+    var settingsBotId by rememberSaveable { mutableStateOf("") }
     var toast by remember { mutableStateOf("") }
     // R0-03: the id a deep link wants emphasized in Tasks/Routines (not a detail view).
     var focusId by remember { mutableStateOf<String?>(null) }
@@ -304,6 +312,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
     val autonomyPaused by AppGraph.chat.autonomyPaused.collectAsState()
     // NAV-06 badge source: how many activity entries the laptop has reported.
     val activityItems by AppGraph.activity.items.collectAsState()
+    val allBots by AppGraph.bots.bots.collectAsState()
 
     // The pause flag only reaches the phone as an SSE change; re-read GET /autonomy each
     // time the link comes up so the banner is right from the first connect, not just
@@ -315,6 +324,8 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
             AppGraph.refreshApprovals()
             // V-14: the same first-connect reconcile for pending vault captures.
             AppGraph.refreshVaultRequests()
+            // MB-2: populate the enriched multi-bot inventory as soon as the link is live.
+            AppGraph.refreshBots()
         }
     }
 
@@ -350,6 +361,57 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
         }
     }
     val scope = rememberCoroutineScope()
+
+    /** Open a bot's latest conversation (or a fresh chat when it has none yet) in Chat. */
+    fun openBotLatestChat(botId: String, knownLastSessionId: String? = null) {
+        AppGraph.selectBot(botId)
+        AppGraph.chat.modelRef.value = ""
+        val targetSession = knownLastSessionId?.ifBlank { null }
+            ?: AppGraph.bots.botById(botId)?.lastChat?.sessionId?.ifBlank { null }
+        if (targetSession != null) {
+            AppGraph.chat.selectSession(targetSession)
+            AppGraph.chat.messages.value = emptyList()
+            tab = Destinations.CHAT
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        AppGraph.chat.loadSessions(AppGraph.api.request("/sessions?botId=$botId"))
+                        AppGraph.chat.loadMessages(targetSession, AppGraph.api.request("/messages?sessionId=$targetSession"))
+                    }
+                }
+            }
+        } else {
+            AppGraph.chat.newChat()
+            tab = Destinations.CHAT
+            scope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        val sessionsBody = AppGraph.api.request("/sessions?botId=$botId")
+                        AppGraph.chat.loadSessions(sessionsBody)
+                        val latest = AppGraph.chat.sessions.value.firstOrNull()?.id
+                        if (!latest.isNullOrBlank()) {
+                            AppGraph.chat.loadMessages(latest, AppGraph.api.request("/messages?sessionId=$latest"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Switch to a bot and open a brand-new blank conversation for it in Chat. */
+    fun startNewChatForBot(botId: String) {
+        AppGraph.selectBot(botId)
+        AppGraph.chat.modelRef.value = ""
+        AppGraph.chat.newChat()
+        tab = Destinations.CHAT
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    AppGraph.chat.loadSessions(AppGraph.api.request("/sessions?botId=$botId"))
+                }
+            }
+        }
+    }
 
     /** The one decide path behind the shell's sheet — same policy as the Approvals screen. */
     fun decideFromShell(id: String, decision: String, scopeValue: String) {
@@ -411,6 +473,12 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                 focusId = target.removePrefix(NavTargets.VAULT_PREFIX)
                 Destinations.VAULT
             }
+            // MB-2: botbuddy://bot/<id> opens that bot's latest conversation in Chat.
+            target.startsWith(NavTargets.BOT_PREFIX) -> {
+                val botId = target.removePrefix(NavTargets.BOT_PREFIX)
+                openBotLatestChat(botId)
+                Destinations.CHAT
+            }
             // F-29: an approval notification/deep link opens THAT card's decision sheet —
             // the pending list first (one refresh so a cold start is right); a card that
             // is gone (decided/expired) lands on the Approvals screen instead.
@@ -465,11 +533,11 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
             if (!imeVisible) {
                 NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                     NAV.forEach { dest ->
-                        // A Hub sub-screen keeps the Hub item highlighted (NAV-08's old
-                        // "More stays lit" — now it reads as "you are inside the Hub").
+                        // A Hub sub-screen keeps Hub lit; a Bot sub-screen keeps Bots lit.
                         NavigationBarItem(
                             selected = tab == dest.tab ||
-                                (dest.tab == Destinations.HUB && Destinations.isHubSubScreen(tab)),
+                                (dest.tab == Destinations.HUB && Destinations.isHubSubScreen(tab)) ||
+                                (dest.tab == Destinations.BOTS && Destinations.isBotSubScreen(tab)),
                             onClick = { tab = dest.tab },
                             icon = {
                                 Icon(
@@ -501,6 +569,49 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                 val stateHolder = rememberSaveableStateHolder()
                 stateHolder.SaveableStateProvider(tab) {
                     when (tab) {
+                        Destinations.BOTS -> BotInventoryScreen(
+                            api = AppGraph.api,
+                            botsStore = AppGraph.bots,
+                            linkLive = uiConn.live,
+                            pendingCount = pendingCount,
+                            onOpenDecisions = ::openNeedsYou,
+                            onOpenBotChat = { bot -> openBotLatestChat(bot.id, bot.lastChat?.sessionId) },
+                            onNewChatForBot = { bot -> startNewChatForBot(bot.id) },
+                            onOpenBotSettings = { bot ->
+                                settingsBotId = bot.id
+                                tab = Destinations.BOT_SETTINGS
+                            },
+                            onNewBot = { tab = Destinations.BOT_WIZARD },
+                        )
+                        Destinations.BOT_WIZARD -> BotWizardScreen(
+                            api = AppGraph.api,
+                            botsStore = AppGraph.bots,
+                            linkLive = uiConn.live,
+                            pendingCount = pendingCount,
+                            onOpenDecisions = ::openNeedsYou,
+                            onBack = { tab = Destinations.BOTS },
+                            onCreated = { created -> startNewChatForBot(created.id) },
+                            onToast = { toast = it },
+                        )
+                        Destinations.BOT_SETTINGS -> BotSettingsScreen(
+                            botId = settingsBotId,
+                            api = AppGraph.api,
+                            botsStore = AppGraph.bots,
+                            linkLive = uiConn.live,
+                            pendingCount = pendingCount,
+                            onOpenDecisions = ::openNeedsYou,
+                            onBack = { tab = Destinations.BOTS },
+                            onOpenSkills = { tab = Destinations.SKILLS_PLUGINS },
+                            onDeleted = { deletedId ->
+                                if (AppGraph.store.activeBotId == deletedId) {
+                                    val primaryId = AppGraph.bots.primaryBot()?.id.orEmpty()
+                                    if (primaryId.isNotEmpty()) AppGraph.selectBot(primaryId)
+                                    AppGraph.chat.newChat()
+                                }
+                                tab = Destinations.BOTS
+                            },
+                            onToast = { toast = it },
+                        )
                         Destinations.CHAT -> ChatScreen(
                             api = AppGraph.api,
                             chat = AppGraph.chat,
@@ -513,6 +624,12 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             // The alert mascot's line opens Approvals (plan §4.1) — a Hub
                             // sub-screen since the IA change, still one tap from chat.
                             onOpenApprovals = { tab = Destinations.APPROVALS },
+                            botsStore = AppGraph.bots,
+                            onOpenBots = { tab = Destinations.BOTS },
+                            onOpenBotSettings = { id ->
+                                settingsBotId = id
+                                tab = Destinations.BOT_SETTINGS
+                            },
                         )
                         Destinations.TASKS -> TasksScreen(
                             api = AppGraph.api,
@@ -524,6 +641,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             onOpenDecisions = ::openNeedsYou,
                             // TASK-03: Take control navigates here — the round trip's far side.
                             onOpenRemote = { tab = Destinations.REMOTE },
+                            botsStore = AppGraph.bots,
                         )
                         Destinations.HUB -> HubScreen(
                             api = AppGraph.api,
@@ -543,6 +661,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             onOpenDecisions = ::openNeedsYou,
                             onBack = { tab = Destinations.HUB },
                             vaultPendingCount = vaultPending.size,
+                            botsStore = AppGraph.bots,
                         )
                         Destinations.ACTIVITY -> ActivityScreen(
                             store = AppGraph.store,
@@ -552,6 +671,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             pendingCount = pendingCount,
                             onOpenDecisions = ::openNeedsYou,
                             onBack = { tab = Destinations.HUB },
+                            botsStore = AppGraph.bots,
                         )
                         Destinations.LAPTOP -> LaptopScreen(
                             store = AppGraph.store,
@@ -584,6 +704,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             onBack = { tab = Destinations.HUB },
                             // F-34: routine.started/paused/finished mutate the store's list live.
                             routinesStore = AppGraph.routines,
+                            botsStore = AppGraph.bots,
                         )
                         Destinations.CODING -> CodingScreen(
                             api = AppGraph.api,
@@ -598,6 +719,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             pendingCount = pendingCount,
                             onOpenDecisions = ::openNeedsYou,
                             onBack = { tab = Destinations.HUB },
+                            botsStore = AppGraph.bots,
                         )
                         Destinations.REMOTE -> RemoteScreen(
                             api = AppGraph.api,
@@ -676,6 +798,8 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
             onDeny = { decideFromShell(it.id, "deny", "once") },
             onAlways = { alwaysTarget = it },
             onDismiss = { decisionsOpen = false },
+            api = AppGraph.api,
+            bots = allBots,
         )
     }
     alwaysTarget?.let { approval ->

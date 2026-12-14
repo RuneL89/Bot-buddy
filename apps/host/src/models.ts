@@ -239,17 +239,52 @@ export function applyModelForSpawn(ref: ModelRef): () => void {
   writeFileSync(tmp, JSON.stringify(parsed, null, 2), 'utf8');
   renameSync(tmp, file);
   const originalHash = createHash('sha256').update(original).digest('hex');
+  // The bytes WE wrote — used to detect whether someone else (the desktop app, the CLI)
+  // rewrote the file after us. Restoring over a newer legitimate write would clobber it.
+  const dirtyHash = createHash('sha256').update(readFileSync(file)).digest('hex');
   let restored = false;
+  const restoreOnce = (): boolean => {
+    let currentHash: string;
+    try {
+      currentHash = createHash('sha256').update(readFileSync(file)).digest('hex');
+    } catch {
+      return false;
+    }
+    if (currentHash === originalHash) return true;
+    // A different writer replaced our temporary selection — leave their bytes alone.
+    if (currentHash !== dirtyHash) return true;
+    // rename(tmp -> file) can hit EPERM while another process holds the destination open
+    // (observed 2026-12-04 and 2026-12-14); a direct truncating write usually succeeds.
+    try {
+      writeFileSync(tmp, original);
+      renameSync(tmp, file);
+      return true;
+    } catch {
+      try {
+        writeFileSync(file, original);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  };
   return () => {
     if (restored) return;
     restored = true;
-    try {
-      const current = readFileSync(file);
-      if (createHash('sha256').update(current).digest('hex') === originalHash) return;
-      writeFileSync(tmp, original);
-      renameSync(tmp, file);
-    } catch (error) {
-      log.error({ error }, 'provider_config restore failed; original kept in backups');
-    }
+    if (restoreOnce()) return;
+    // Transient lock: retry in the background instead of leaving the temporary
+    // defaultModelSelection in the user's provider config.
+    let attempts = 0;
+    const retry = setInterval(() => {
+      attempts += 1;
+      const ok = restoreOnce();
+      if (ok || attempts >= 20) {
+        clearInterval(retry);
+        if (!ok) {
+          log.error({ ref: formatModelRef(ref) }, 'provider_config restore failed after retries; original kept in backups');
+        }
+      }
+    }, 300);
+    retry.unref?.();
   };
 }

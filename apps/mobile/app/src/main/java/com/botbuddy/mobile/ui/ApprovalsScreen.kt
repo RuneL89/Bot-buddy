@@ -30,6 +30,8 @@ import com.botbuddy.mobile.data.ActivityStore
 import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.ApprovalUi
 import com.botbuddy.mobile.data.ApprovalsStore
+import com.botbuddy.mobile.data.BotSummaryUi
+import com.botbuddy.mobile.data.BotsStore
 import com.botbuddy.mobile.data.needsYouCount
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -53,9 +55,12 @@ fun ApprovalsScreen(
     // V-14: pending vault captures join this top bar's Needs-you pill too (the card list
     // below stays approvals-only — captures open from the Vault screen's requests list).
     vaultPendingCount: Int = 0,
+    botsStore: BotsStore? = null,
 ) {
     val pending by approvals.pending.collectAsState()
     val history by approvals.history.collectAsState()
+    val fallbackBots = remember { kotlinx.coroutines.flow.MutableStateFlow<List<BotSummaryUi>>(emptyList()) }
+    val bots by (botsStore?.bots ?: fallbackBots).collectAsState()
     // F-10: the load's honesty — the empty text may only show after a successful load,
     // a failed one shows its error with Retry (never "Nothing is waiting on you." blind).
     val loadError by approvals.loadError.collectAsState()
@@ -139,6 +144,7 @@ fun ApprovalsScreen(
         Spacer(Modifier.height(12.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxSize()) {
             items(pending, key = { it.id }) { approval ->
+                val resolvedBot = bots.firstOrNull { it.id == approval.botId }
                 ApprovalCardV2(
                     approval = approval,
                     enabled = !deciding,
@@ -148,6 +154,8 @@ fun ApprovalsScreen(
                     // A plain tap never decides — it explains what "Always" means first.
                     onAlways = { alwaysTarget = approval },
                     onDeny = { decide(approval.id, "deny", "once") },
+                    api = api,
+                    bot = resolvedBot,
                 )
             }
             // APPR-06: past decisions listed below the pending ones (plan §4.4), newest

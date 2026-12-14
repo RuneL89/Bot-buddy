@@ -2,7 +2,9 @@ package com.botbuddy.mobile.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,9 +16,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -32,6 +38,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,6 +48,8 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
+import com.botbuddy.mobile.data.BotSummaryUi
+import com.botbuddy.mobile.data.BotsStore
 import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.lastAssistantBriefing
 import com.botbuddy.mobile.data.parseRoutineSpec
@@ -70,13 +79,19 @@ fun RoutinesScreen(
     onBack: () -> Unit = {},
     // F-34: the list lives in the store now, so routine.started/paused/finished land live.
     routinesStore: com.botbuddy.mobile.data.RoutinesStore? = null,
+    botsStore: BotsStore? = null,
 ) {
     // F-34: the store's list when one is wired (SSE mutations visible without leaving);
     // the local fallback keeps the screen whole for any caller without the graph.
     val fallbackItems = remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList<JSONObject>()) }
     val fallbackRunning = remember { kotlinx.coroutines.flow.MutableStateFlow(emptySet<String>()) }
+    val fallbackBots = remember { kotlinx.coroutines.flow.MutableStateFlow<List<BotSummaryUi>>(emptyList()) }
     val storeItems by (routinesStore?.items ?: fallbackItems).collectAsState()
     val runningIds by (routinesStore?.runningIds ?: fallbackRunning).collectAsState()
+    val bots by (botsStore?.bots ?: fallbackBots).collectAsState()
+    var createBotId by rememberSaveable { mutableStateOf("") }
+    var createOpen by remember { mutableStateOf(false) }
+    val effectiveCreateBotId = createBotId.ifBlank { bots.firstOrNull { it.isPrimary }?.id.orEmpty() }
     var loadError by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var retryTrigger by remember { mutableIntStateOf(0) }
@@ -130,6 +145,7 @@ fun RoutinesScreen(
     if (selected != null) {
         RoutineDetailView(
             routine = selected,
+            bots = bots,
             api = api,
             onToast = onToast,
             onBack = { selectedId = null },
@@ -137,9 +153,10 @@ fun RoutinesScreen(
             onToggleEnabled = { enabled ->
                 call("PATCH", "/routines/${selected.optText("id")}", JSONObject().put("enabled", enabled))
             },
-            onEdit = { name, cron ->
+            onEdit = { name, cron, botId ->
                 val body = JSONObject().put("name", name.trim())
                 if (cron.isNotBlank()) body.put("cron", cron.trim())
+                if (botId.isNotBlank()) body.put("botId", botId)
                 call("PATCH", "/routines/${selected.optText("id")}", body)
             },
             onDelete = {
@@ -175,9 +192,38 @@ fun RoutinesScreen(
             else -> Unit
         }
         Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(onClick = { call("POST", "/routines", JSONObject().put("preset", "morning_briefing")) }) { Text("+ 08:00 briefing") }
-            TextButton(onClick = { call("POST", "/routines", JSONObject().put("preset", "inbox_triage")) }) { Text("+ 08:00 triage") }
+        if (bots.size > 1) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            ) {
+                Text("Bot:", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                for (bot in bots) {
+                    FilterChip(
+                        selected = effectiveCreateBotId == bot.id,
+                        onClick = { createBotId = bot.id },
+                        label = { Text(bot.name, style = MaterialTheme.typography.labelSmall) },
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+        }
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        ) {
+            TextButton(onClick = {
+                val body = JSONObject().put("preset", "morning_briefing")
+                if (effectiveCreateBotId.isNotEmpty()) body.put("botId", effectiveCreateBotId)
+                call("POST", "/routines", body)
+            }) { Text("+ 08:00 briefing") }
+            TextButton(onClick = {
+                val body = JSONObject().put("preset", "inbox_triage")
+                if (effectiveCreateBotId.isNotEmpty()) body.put("botId", effectiveCreateBotId)
+                call("POST", "/routines", body)
+            }) { Text("+ 08:00 triage") }
+            TextButton(onClick = { createOpen = true }) { Text("+ New routine") }
         }
         Spacer(Modifier.height(8.dp))
         androidx.compose.material3.pulltorefresh.PullToRefreshBox(
@@ -220,6 +266,19 @@ fun RoutinesScreen(
                                     contentDescription = "Enable ${routine.optText("name").ifBlank { "routine" }}"
                                 })
                             }
+                            val routineBotId = routine.optText("bot_id")
+                            val routineBot = bots.firstOrNull { it.id == routineBotId }
+                            val routineBotName = routine.optText("botName").ifBlank { routineBot?.name.orEmpty() }
+                            if (routineBotName.isNotBlank()) {
+                                BotBadge(
+                                    botName = routineBotName,
+                                    api = api,
+                                    bot = routineBot,
+                                    botId = routineBotId,
+                                    avatarUpdatedAt = routine.optText("botAvatarUpdatedAt"),
+                                    modifier = Modifier.padding(bottom = 4.dp),
+                                )
+                            }
                             Text(
                                 buildString {
                                     append(if (enabled) "enabled" else "paused")
@@ -240,6 +299,80 @@ fun RoutinesScreen(
             }
         }
     }
+
+    if (createOpen) {
+        var newName by remember { mutableStateOf("") }
+        var newCron by remember { mutableStateOf("0 9 * * *") }
+        var newInstructions by remember { mutableStateOf("") }
+        var pickedBotId by remember(effectiveCreateBotId) { mutableStateOf(effectiveCreateBotId) }
+        var botMenuOpen by remember { mutableStateOf(false) }
+        val pickedBotName = bots.firstOrNull { it.id == pickedBotId }?.name ?: "Bot Buddy"
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { createOpen = false },
+            title = { Text("New routine") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = newName,
+                        onValueChange = { newName = it },
+                        label = { Text("Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = newCron,
+                        onValueChange = { newCron = it },
+                        label = { Text("Schedule (cron)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = newInstructions,
+                        onValueChange = { newInstructions = it },
+                        label = { Text("Instructions") },
+                        minLines = 3,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (bots.isNotEmpty()) {
+                        Box {
+                            OutlinedButton(onClick = { botMenuOpen = true }) {
+                                Text("Bot: $pickedBotName ⌄")
+                            }
+                            DropdownMenu(expanded = botMenuOpen, onDismissRequest = { botMenuOpen = false }) {
+                                for (bot in bots) {
+                                    DropdownMenuItem(
+                                        text = { Text(bot.name) },
+                                        onClick = {
+                                            pickedBotId = bot.id
+                                            botMenuOpen = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = newName.trim().isNotEmpty() && newCron.trim().isNotEmpty() && newInstructions.trim().isNotEmpty(),
+                    onClick = {
+                        val body = JSONObject()
+                            .put("name", newName.trim())
+                            .put("cron", newCron.trim())
+                            .put("instructions", newInstructions.trim())
+                        if (pickedBotId.isNotEmpty()) body.put("botId", pickedBotId)
+                        createOpen = false
+                        call("POST", "/routines", body)
+                    },
+                ) { Text("Create") }
+            },
+            dismissButton = {
+                TextButton(onClick = { createOpen = false }) { Text("Cancel") }
+            },
+        )
+    }
 }
 
 /**
@@ -249,12 +382,13 @@ fun RoutinesScreen(
 @Composable
 private fun RoutineDetailView(
     routine: JSONObject,
+    bots: List<BotSummaryUi>,
     api: ApiClient,
     onToast: (String) -> Unit,
     onBack: () -> Unit,
     onRunNow: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
-    onEdit: (String, String) -> Unit,
+    onEdit: (String, String, String) -> Unit,
     onDelete: () -> Unit,
 ) {
     var runs by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
@@ -290,6 +424,19 @@ private fun RoutineDetailView(
             Spacer(Modifier.weight(1f))
         }
         Text(routine.optText("name"), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+        val detailBotId = routine.optText("bot_id")
+        val detailBot = bots.firstOrNull { it.id == detailBotId }
+        val detailBotName = routine.optText("botName").ifBlank { detailBot?.name.orEmpty() }
+        if (detailBotName.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            BotBadge(
+                botName = detailBotName,
+                api = api,
+                bot = detailBot,
+                botId = detailBotId,
+                avatarUpdatedAt = routine.optText("botAvatarUpdatedAt"),
+            )
+        }
         Text(
             buildString {
                 append(if (routine.optBoolean("enabled")) "enabled" else "paused")
@@ -361,12 +508,15 @@ private fun RoutineDetailView(
         }
     }
 
-    // Edit (AUTO-03): name + the schedule fields the host accepts (HW-2 PATCH) — long-form
-    // instructions stay desktop-only by design.
+    // Edit (AUTO-03 / MB-2): name, schedule, and owning bot via PATCH /routines/:id.
     if (editOpen) {
         var editName by remember(routine.optText("id")) { mutableStateOf(routine.optText("name")) }
         var editCron by remember(routine.optText("id")) { mutableStateOf(spec.optText("cron")) }
+        var editBotId by remember(routine.optText("id")) { mutableStateOf(routine.optText("bot_id")) }
+        var editBotMenu by remember { mutableStateOf(false) }
         val hasSchedule = editCron.isNotBlank() || spec.optText("cron").isNotBlank()
+        val editBotName = bots.firstOrNull { it.id == editBotId }?.name
+            ?: routine.optText("botName").ifBlank { "Bot Buddy" }
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { editOpen = false },
             title = { Text("Edit routine") },
@@ -388,13 +538,31 @@ private fun RoutineDetailView(
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
+                    if (bots.isNotEmpty()) {
+                        Box {
+                            OutlinedButton(onClick = { editBotMenu = true }) {
+                                Text("Bot: $editBotName ⌄")
+                            }
+                            DropdownMenu(expanded = editBotMenu, onDismissRequest = { editBotMenu = false }) {
+                                for (bot in bots) {
+                                    DropdownMenuItem(
+                                        text = { Text(bot.name) },
+                                        onClick = {
+                                            editBotId = bot.id
+                                            editBotMenu = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
                     enabled = editName.trim().isNotEmpty(),
                     onClick = {
-                        onEdit(editName, if (hasSchedule) editCron else "")
+                        onEdit(editName, if (hasSchedule) editCron else "", editBotId)
                         editOpen = false
                     },
                 ) { Text("Save") }

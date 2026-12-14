@@ -157,6 +157,27 @@ const ALLOWED: Array<{ m: string; re: RegExp }> = [
   // id and cannot match this path, and this rule is anchored to /classification exactly —
   // every other /runs/:id/* subpath stays 403; /internal/* stays hard-404 below.
   { m: 'GET', re: /^\/runs\/[\w-]+\/classification$/ },
+  // Multi-bot system (owner-review list 2026-12-13, docs/MULTI_BOT_PLAN.md §4): full
+  // Desktop + Phone parity for bot inventory, AI setup wizard, ArtCraft PhotoCraft custom
+  // mascot previews/regeneration, editing personality.md/purpose.md, browsing/uploading
+  // workspace files/outputs, and total deletion (behind confirm dialog, refuses primary
+  // bot, verifies .botbuddy-bot marker). Phone POST /bots always derives workspacePath
+  // under botsRoot server-side; POST /bots/:id/open-folder stays desktop-only (403 here).
+  // Every write is audited with phone:<device-id> attribution; /internal/* stays hard-404.
+  { m: 'GET',    re: /^\/bots\/[\w-]+$/ },
+  { m: 'POST',   re: /^\/bots$/ },
+  { m: 'PUT',    re: /^\/bots\/[\w-]+$/ },
+  { m: 'DELETE', re: /^\/bots\/[\w-]+$/ },
+  { m: 'POST',   re: /^\/bots\/wizard\/questions$/ },
+  { m: 'POST',   re: /^\/bots\/wizard\/draft$/ },
+  { m: 'POST',   re: /^\/bots\/wizard\/mascot$/ },
+  { m: 'GET',    re: /^\/bots\/wizard\/mascot\/[a-f0-9]{16,32}$/ },
+  { m: 'GET',    re: /^\/bots\/[\w-]+\/avatar$/ },
+  { m: 'POST',   re: /^\/bots\/[\w-]+\/avatar\/generate$/ },
+  { m: 'GET',    re: /^\/bots\/[\w-]+\/files$/ },
+  { m: 'POST',   re: /^\/bots\/[\w-]+\/files$/ },
+  { m: 'GET',    re: /^\/bots\/[\w-]+\/files\/download$/ },
+  { m: 'DELETE', re: /^\/bots\/[\w-]+\/files$/ },
 ];
 
 /** Remote GUI + app updates join in later phases; kept explicit here. */

@@ -67,8 +67,59 @@ export interface BotRecord {
   name: string;
   workspacePath: string;
   persona?: string;
+  tagline?: string;
+  model?: string;
+  avatarPath?: string;
+  avatarUpdatedAt?: string;
+  isPrimary?: boolean;
+  disabledTools?: string[];
   createdAt: string;
   archivedAt?: string;
+}
+
+export interface BotLastChatSummary {
+  sessionId: string;
+  title: string;
+  messageCount: number;
+  lastActiveAt: string;
+}
+
+export type BotLiveStatus = 'idle' | 'working' | 'needs_you';
+
+export interface BotSummary {
+  id: string;
+  slug: string;
+  name: string;
+  workspace_path: string;
+  tagline: string | null;
+  model: string | null;
+  is_primary: number;
+  isPrimary: boolean;
+  hasAvatar: boolean;
+  avatar_updated_at: string | null;
+  avatarUpdatedAt: string | null;
+  created_at: string;
+  lastChat: BotLastChatSummary | null;
+  status: BotLiveStatus;
+  pendingCount: number;
+}
+
+export interface BotWizardProposal {
+  name: string;
+  slug: string;
+  tagline: string;
+  personalityMd: string;
+  purposeMd: string;
+  recommendedDisabledTools: string[];
+  mascotBrief: string;
+}
+
+export interface BotFileEntry {
+  folder: 'files' | 'outputs';
+  name: string;
+  relativePath: string;
+  size: number;
+  mtime: string;
 }
 
 export interface SessionRecord {

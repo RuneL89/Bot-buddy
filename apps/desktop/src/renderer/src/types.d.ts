@@ -9,6 +9,16 @@ declare global {
   interface Window {
     botbuddy: {
       request(payload: { path: string; method?: string; body?: unknown }): Promise<any>;
+      requestDataUrl(endpointPath: string): Promise<string | null>;
+      uploadFiles(endpointPath: string): Promise<{
+        canceled: boolean;
+        files: Array<{ name: string; size: number; folder: 'files' }>;
+      }>;
+      downloadFile(payload: {
+        path: string;
+        suggestedName: string;
+        mode?: 'save' | 'open';
+      }): Promise<{ canceled: boolean; savedPath?: string }>;
       fileUrl(file: string): Promise<string>;
       getInfo(): Promise<{
         version: string;

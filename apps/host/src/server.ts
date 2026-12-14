@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os, { hostname } from 'node:os';
 import path from 'node:path';
 import { Cron } from 'croner';
@@ -11,10 +11,18 @@ import { chromium } from 'playwright-core';
 import type { AuditEntry, ChatMessage } from '@botbuddy/shared';
 import { ApprovalManager, approvalTitle, BACKGROUND_ORIGINS, BACKGROUND_TTL_MS } from './approvals.js';
 import { classifyRunRows } from './answer-classifier.js';
+import { generateBotProposal, generateClarifyingQuestions } from './bot-wizard.js';
 import { PairingBroker, hashToken } from './devices.js';
 import type { GoogleConnector } from './google.js';
 import type { GmailMessage } from './gmail-watch.js';
 import { EmailReplyPoller, fireEmailReplyWaits } from './gmail-watch.js';
+import {
+  commitMascotPreview,
+  generateCustomMascot,
+  isValidPngFile,
+  previewPathForJob,
+  validMascotJobId,
+} from './mascot-gen.js';
 import { listModels, parseModelRef } from './models.js';
 import { PageWaitPoller, type PageProbe } from './page-watch.js';
 import { PaymentTokenVault, type PaymentGrant } from './payments.js';
@@ -25,7 +33,17 @@ import { ZcodeRunner } from './runner.js';
 import { MESSAGE_PLACEHOLDER_TEXT, type RunClassificationEntry, type Store } from './store.js';
 import type { Vault } from './vault.js';
 import { RemoteControl, clickArgs, moveArgs, type RemoteFrame } from './remote.js';
-import { composePrompt, ensureBotWorkspace } from './workspace.js';
+import {
+  composePrompt,
+  ensureBotWorkspace,
+  isPrimaryBotRecord,
+  isSafeBotFolderForDeletion,
+  listBotFolderFiles,
+  readBotDocs,
+  resolveBotSubfolderFile,
+  slugifyBotName,
+  writeBotDocs,
+} from './workspace.js';
 import { codingRoots, listDirectory, recentCodingProjects, rememberCodingProject } from './folders.js';
 import { botsRoot, chromeProfileDir, docsHome, hostFile, screenshotsDir, version } from './paths.js';
 import { buildTailnetApp, detectTailnetIpv4 } from './tailnet.js';
@@ -34,6 +52,7 @@ import {
   newUploadId,
   readUploadManifest,
   resolveReadableFile,
+  sanitizeName,
   saveUploadFile,
   writeUploadManifest,
   type UploadFile,
@@ -62,9 +81,9 @@ export interface HostDeps {
   token: string;
 }
 
-/** Device requests (tailnet listener) tag themselves with X-BB-Device after token auth. */
+/** Device requests (tailnet listener) carry verified req.device from token auth; fall back to X-BB-Device for loopback tests. */
 function deviceOrigin(req: any): string {
-  return String(req.headers?.['x-bb-device'] ?? '');
+  return String(req.device?.id ?? req.headers?.['x-bb-device'] ?? '');
 }
 
 /** D-V14: every vault/address write names its actor — desktop bearer = owner, paired phone = phone:<device-id>. */
@@ -145,6 +164,19 @@ function vaultSummary(item: any): string {
 }
 
 // ---- F-18: one-line human summaries for the phone's activity feed ----
+
+/**
+ * SQLite stores `enabled` as INTEGER 1/0. The wire contract for routines is JSON boolean:
+ * Android's org.json optBoolean() treats a numeric 1 as false, which made the phone show
+ * every routine as "paused" and its toggle appear dead (2026-12-14 owner report).
+ * Desktop's JS truthiness accepts both, so booleans are backward-compatible.
+ */
+function routineJson(row: any): any {
+  if (!row) return row;
+  const out: any = { ...row, enabled: Boolean(row.enabled) };
+  if (row.trigger_enabled !== undefined) out.trigger_enabled = Boolean(row.trigger_enabled);
+  return out;
+}
 
 /** First non-blank line; a JSON blob is not words, so it reads as empty here. */
 function firstPlainLine(text: string): string {
@@ -520,8 +552,9 @@ export class HostServer {
     });
 
     /** Download a bot-produced file. Paths must land inside known output folders. */
-    api.post('/files/read', async (req, reply) => {      const body = (req.body ?? {}) as { path?: string };
-      const bot = this.primaryBot();
+    api.post('/files/read', async (req, reply) => {
+      const body = (req.body ?? {}) as { path?: string; botId?: string };
+      const bot = body.botId ? this.store.getBot(body.botId) : this.primaryBot();
       const resolved = resolveReadableFile(String(body.path ?? ''), bot?.workspace_path ?? botsRoot);
       if (!resolved) {
         await reply.code(403).send({ error: 'path is outside the folders the phone may read' });
@@ -535,8 +568,8 @@ export class HostServer {
     // instead of downloading each file. Same root bounds as /files/read; unknown or
     // refused paths come back with size 0 and the phone just omits the size.
     api.post('/files/sizes', async (req) => {
-      const body = (req.body ?? {}) as { paths?: string[] };
-      const bot = this.primaryBot();
+      const body = (req.body ?? {}) as { paths?: string[]; botId?: string };
+      const bot = body.botId ? this.store.getBot(body.botId) : this.primaryBot();
       const workspace = bot?.workspace_path ?? botsRoot;
       const paths = Array.isArray(body.paths) ? body.paths.slice(0, 20).map((p) => String(p ?? '')) : [];
       const sizes = paths.map((input) => {
@@ -761,13 +794,13 @@ export class HostServer {
     api.get('/state', async () => ({
       ok: true,
       version,
-      bots: this.store.listBots(),
+      bots: this.store.listBotSummaries(),
       pendingApprovals: this.approvals.pendingCount(),
       // HW-8: whether the desktop app's window is in the foreground right now.
       desktopForeground: this.desktopForeground,
     }));
 
-    api.get('/bots', async () => this.store.listBots());
+    api.get('/bots', async () => this.store.listBotSummaries());
 
     api.get('/models', async () => {
       const inventory = listModels();
@@ -832,10 +865,528 @@ export class HostServer {
       this.store.setBotDisabledTools(id, tools);
       this.store.appendAudit({
         actor: vaultActor(req),
+        botId: id,
         decision: 'permission',
         resultSummary: `bot ${id} disable ${tools.length} tools: ${tools.join(', ')}`,
       });
       return { disabledTools: tools };
+    });
+
+    // ---- multi-bot CRUD, AI setup wizard, ArtCraft mascot & workspace files (docs/MULTI_BOT_PLAN.md) ----
+
+    api.post('/bots/wizard/questions', async (req, reply) => {
+      const body = (req.body ?? {}) as { pitch?: string; name?: string; model?: string | null };
+      const pitch = String(body.pitch ?? '').trim();
+      if (!pitch) {
+        await reply.code(400).send({ error: 'pitch is required' });
+        return;
+      }
+      if (body.model && !parseModelRef(body.model)) {
+        await reply.code(400).send({ error: 'model must look like provider/model[$level]' });
+        return;
+      }
+      const result = await generateClarifyingQuestions({
+        pitch,
+        name: typeof body.name === 'string' ? body.name : undefined,
+        model: body.model ?? null,
+      });
+      if (!result.ok) {
+        await reply.code(502).send({ error: result.error });
+        return;
+      }
+      return { questions: result.questions, model: result.model };
+    });
+
+    api.post('/bots/wizard/draft', async (req, reply) => {
+      const body = (req.body ?? {}) as {
+        pitch?: string;
+        name?: string;
+        model?: string | null;
+        answers?: Array<{ question?: string; answer?: string }>;
+      };
+      const pitch = String(body.pitch ?? '').trim();
+      if (!pitch) {
+        await reply.code(400).send({ error: 'pitch is required' });
+        return;
+      }
+      if (body.model && !parseModelRef(body.model)) {
+        await reply.code(400).send({ error: 'model must look like provider/model[$level]' });
+        return;
+      }
+      const servers = listMcpServers().map((s) => s.name);
+      const answers = Array.isArray(body.answers)
+        ? body.answers.map((a) => ({
+            question: String(a?.question ?? ''),
+            answer: String(a?.answer ?? ''),
+          }))
+        : [];
+      const result = await generateBotProposal({
+        pitch,
+        name: typeof body.name === 'string' ? body.name : undefined,
+        model: body.model ?? null,
+        answers,
+        availableServers: servers,
+      });
+      if (!result.ok) {
+        await reply.code(502).send({ error: result.error });
+        return;
+      }
+      return { ...result.proposal, proposal: result.proposal, model: result.model };
+    });
+
+    api.post('/bots/wizard/mascot', async (req, reply) => {
+      const body = (req.body ?? {}) as {
+        name?: string;
+        tagline?: string;
+        personalityMd?: string;
+        purposeMd?: string;
+        mascotBrief?: string;
+        tweak?: string;
+        model?: string | null;
+      };
+      const name = String(body.name ?? '').trim();
+      if (!name) {
+        await reply.code(400).send({ error: 'name is required' });
+        return;
+      }
+      if (body.model && !parseModelRef(body.model)) {
+        await reply.code(400).send({ error: 'model must look like provider/model[$level]' });
+        return;
+      }
+      const result = await generateCustomMascot({
+        runner: this.runner,
+        name,
+        tagline: typeof body.tagline === 'string' ? body.tagline : undefined,
+        personalityMd: String(body.personalityMd ?? ''),
+        purposeMd: String(body.purposeMd ?? ''),
+        mascotBrief: typeof body.mascotBrief === 'string' ? body.mascotBrief : undefined,
+        tweak: typeof body.tweak === 'string' ? body.tweak : undefined,
+        model: body.model ?? null,
+      });
+      if (!result.ok) {
+        return { ok: false, error: result.error };
+      }
+      return {
+        ok: true,
+        jobId: result.jobId,
+        previewUrl: `/bots/wizard/mascot/${result.jobId}`,
+      };
+    });
+
+    api.get('/bots/wizard/mascot/:jobId', async (req, reply) => {
+      const { jobId } = req.params as { jobId: string };
+      if (!validMascotJobId(jobId)) {
+        await reply.code(400).send({ error: 'invalid mascot job id' });
+        return;
+      }
+      const file = previewPathForJob(jobId);
+      if (!file || !isValidPngFile(file)) {
+        await reply.code(404).send({ error: 'mascot preview not found' });
+        return;
+      }
+      await reply.type('image/png').header('cache-control', 'no-store').send(readFileSync(file));
+    });
+
+    api.get('/bots/:id', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const summary = this.store.listBotSummaries().find((b) => b.id === id);
+      if (!summary) {
+        await reply.code(404).send({ error: 'bot not found' });
+        return;
+      }
+      const docs = summary.isPrimary
+        ? { personalityMd: '', purposeMd: '', hash: null }
+        : readBotDocs(summary.workspace_path);
+      return {
+        ...summary,
+        personalityMd: docs.personalityMd,
+        purposeMd: docs.purposeMd,
+        disabledTools: this.store.getBotDisabledTools(id),
+      };
+    });
+
+    api.post('/bots', async (req, reply) => {
+      const body = (req.body ?? {}) as {
+        name?: string;
+        slug?: string;
+        tagline?: string;
+        model?: string;
+        workspacePath?: string;
+        personalityMd?: string;
+        purposeMd?: string;
+        disabledTools?: unknown;
+        mascotJobId?: string;
+      };
+      const name = String(body.name ?? '').trim();
+      if (!name || name.length > 60) {
+        await reply.code(400).send({ error: 'name is required (1-60 characters)' });
+        return;
+      }
+      const model = String(body.model ?? '').trim();
+      if (!model || !parseModelRef(model)) {
+        await reply.code(400).send({ error: 'explicit model is required (provider/model[$level])' });
+        return;
+      }
+      const tagline = typeof body.tagline === 'string' ? body.tagline.trim().slice(0, 120) : '';
+      let disabledTools: string[] = [];
+      if (body.disabledTools !== undefined) {
+        if (!Array.isArray(body.disabledTools) || body.disabledTools.some((e) => typeof e !== 'string')) {
+          await reply.code(400).send({ error: 'disabledTools must be an array of strings' });
+          return;
+        }
+        if (body.disabledTools.length > 200) {
+          await reply.code(400).send({ error: 'disabledTools must have at most 200 entries' });
+          return;
+        }
+        disabledTools = body.disabledTools.map((e) => (e as string).trim()).filter(Boolean);
+      }
+      const baseSlug = slugifyBotName(typeof body.slug === 'string' && body.slug.trim() ? body.slug : name);
+      let slug = baseSlug;
+      let suffix = 2;
+      while (this.store.getBotBySlug(slug)) {
+        slug = `${baseSlug.slice(0, 35)}-${suffix++}`;
+      }
+      // Phone requests always derive path under botsRoot (D-MB-1); Desktop may pick a custom folder.
+      const isPhone = Boolean(deviceOrigin(req));
+      let workspacePath = path.join(botsRoot, slug);
+      if (!isPhone && typeof body.workspacePath === 'string' && body.workspacePath.trim()) {
+        const custom = path.resolve(body.workspacePath.trim());
+        if (
+          custom.toLowerCase() === path.parse(custom).root.toLowerCase() ||
+          /^[a-z]:\\(?:windows|program files|program files \(x86\)|programdata)(?:\\|$)/i.test(custom)
+        ) {
+          await reply.code(400).send({ error: 'workspacePath cannot be a drive root or system directory' });
+          return;
+        }
+        workspacePath = custom;
+      }
+      if (body.mascotJobId && !validMascotJobId(String(body.mascotJobId))) {
+        await reply.code(400).send({ error: 'invalid mascotJobId' });
+        return;
+      }
+
+      const created = this.store.createBot({
+        slug,
+        name,
+        tagline: tagline || null,
+        workspacePath,
+        model,
+        disabledTools,
+      });
+      ensureBotWorkspace(created, {
+        personalityMd: typeof body.personalityMd === 'string' ? body.personalityMd : `# ${name} — Personality\n\n`,
+        purposeMd: typeof body.purposeMd === 'string' ? body.purposeMd : `# ${name} — Purpose\n\n`,
+        refreshAgents: true,
+      });
+      if (body.mascotJobId) {
+        const committed = commitMascotPreview(String(body.mascotJobId), workspacePath);
+        if (committed) {
+          this.store.updateBot(created.id, {
+            avatarPath: committed,
+            avatarUpdatedAt: new Date().toISOString(),
+          });
+        }
+      }
+      const summary = this.store.listBotSummaries().find((b) => b.id === created.id);
+      this.store.appendAudit({
+        actor: vaultActor(req),
+        botId: created.id,
+        decision: 'allow',
+        resultSummary: `bot created: ${name} (${slug}) at ${workspacePath}`,
+      });
+      this.broadcast('bot.created', { botId: created.id, slug, name });
+      await reply.code(201).send(summary);
+    });
+
+    api.put('/bots/:id', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const bot = this.store.getBot(id);
+      if (!bot) {
+        await reply.code(404).send({ error: 'bot not found' });
+        return;
+      }
+      const primary = isPrimaryBotRecord(bot);
+      const body = (req.body ?? {}) as {
+        name?: string;
+        tagline?: string | null;
+        model?: string | null;
+        personalityMd?: string;
+        purposeMd?: string;
+      };
+      if (primary && (body.personalityMd !== undefined || body.purposeMd !== undefined)) {
+        await reply.code(400).send({ error: 'primary Bot Buddy keeps fixed built-in defaults' });
+        return;
+      }
+      if (body.name !== undefined) {
+        const trimmed = String(body.name).trim();
+        if (!trimmed || trimmed.length > 60) {
+          await reply.code(400).send({ error: 'name must be 1-60 characters' });
+          return;
+        }
+      }
+      if (body.model !== undefined && body.model !== null && body.model !== '') {
+        if (!parseModelRef(String(body.model))) {
+          await reply.code(400).send({ error: 'model must look like provider/model[$level]' });
+          return;
+        }
+      }
+      const updated = this.store.updateBot(id, {
+        name: body.name !== undefined ? String(body.name).trim() : undefined,
+        tagline: body.tagline !== undefined ? (body.tagline ? String(body.tagline).trim().slice(0, 120) : null) : undefined,
+        model: body.model !== undefined ? (body.model ? String(body.model).trim() : null) : undefined,
+      });
+      if (!primary) {
+        ensureBotWorkspace(updated, { refreshAgents: body.name !== undefined });
+        if (body.personalityMd !== undefined || body.purposeMd !== undefined) {
+          writeBotDocs(updated.workspace_path, {
+            personalityMd: body.personalityMd,
+            purposeMd: body.purposeMd,
+          });
+        }
+      }
+      const summary = this.store.listBotSummaries().find((b) => b.id === id);
+      const docs = primary ? { personalityMd: '', purposeMd: '' } : readBotDocs(updated.workspace_path);
+      this.store.appendAudit({
+        actor: vaultActor(req),
+        botId: id,
+        decision: 'allow',
+        resultSummary: `bot updated: ${updated.name} (${updated.slug})`,
+      });
+      this.broadcast('bot.updated', { botId: id, name: updated.name });
+      return {
+        ...summary,
+        personalityMd: docs.personalityMd,
+        purposeMd: docs.purposeMd,
+        disabledTools: this.store.getBotDisabledTools(id),
+      };
+    });
+
+    api.get('/bots/:id/avatar', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const bot = this.store.getBot(id);
+      if (!bot) {
+        await reply.code(404).send({ error: 'bot not found' });
+        return;
+      }
+      const avatarPath =
+        typeof bot.avatar_path === 'string' && bot.avatar_path
+          ? bot.avatar_path
+          : path.join(bot.workspace_path, 'avatar.png');
+      if (!isValidPngFile(avatarPath)) {
+        await reply.code(404).send({ error: 'no custom avatar' });
+        return;
+      }
+      await reply.type('image/png').header('cache-control', 'no-cache').send(readFileSync(avatarPath));
+    });
+
+    api.post('/bots/:id/avatar/generate', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const bot = this.store.getBot(id);
+      if (!bot) {
+        await reply.code(404).send({ error: 'bot not found' });
+        return;
+      }
+      if (isPrimaryBotRecord(bot)) {
+        await reply.code(400).send({ error: 'primary Bot Buddy keeps its default mascot' });
+        return;
+      }
+      const body = (req.body ?? {}) as { tweak?: string; model?: string | null };
+      if (body.model && !parseModelRef(body.model)) {
+        await reply.code(400).send({ error: 'model must look like provider/model[$level]' });
+        return;
+      }
+      const docs = readBotDocs(bot.workspace_path);
+      const result = await generateCustomMascot({
+        runner: this.runner,
+        name: bot.name,
+        tagline: bot.tagline ?? undefined,
+        personalityMd: docs.personalityMd,
+        purposeMd: docs.purposeMd,
+        tweak: typeof body.tweak === 'string' ? body.tweak : undefined,
+        model: body.model ?? bot.model ?? null,
+      });
+      if (!result.ok) {
+        return { ok: false, error: result.error };
+      }
+      const committed = commitMascotPreview(result.jobId, bot.workspace_path);
+      if (!committed) {
+        return { ok: false, error: 'failed to save generated avatar.png' };
+      }
+      const ts = new Date().toISOString();
+      this.store.updateBot(id, { avatarPath: committed, avatarUpdatedAt: ts });
+      this.store.appendAudit({
+        actor: vaultActor(req),
+        botId: id,
+        decision: 'allow',
+        resultSummary: `custom mascot generated for ${bot.name}`,
+      });
+      this.broadcast('bot.updated', { botId: id, avatarUpdatedAt: ts });
+      return { ok: true, avatarUpdatedAt: ts, avatarUrl: `/bots/${id}/avatar?v=${encodeURIComponent(ts)}` };
+    });
+
+    api.delete('/bots/:id', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const bot = this.store.getBot(id);
+      if (!bot) {
+        await reply.code(404).send({ error: 'bot not found' });
+        return;
+      }
+      if (isPrimaryBotRecord(bot)) {
+        await reply.code(400).send({ error: 'cannot delete the primary Bot Buddy' });
+        return;
+      }
+      const safeCheck = isSafeBotFolderForDeletion(bot.workspace_path, bot.id);
+      if (!safeCheck.ok) {
+        await reply.code(400).send({ error: safeCheck.reason ?? 'unsafe workspace path' });
+        return;
+      }
+      // Stop any live run belonging to this bot before removing DB rows and disk folder.
+      const activeRun = this.store.findActiveRunForBot(id);
+      if (activeRun) {
+        this.runner.cancel(activeRun.id);
+        this.store.updateRun(activeRun.id, { status: 'cancelled', endedAt: new Date().toISOString() });
+        this.broadcast('run.finished', {
+          runId: activeRun.id,
+          sessionId: activeRun.session_id,
+          botId: id,
+          status: 'cancelled',
+        });
+      }
+      this.store.deleteBotCompletely(id);
+      if (existsSync(bot.workspace_path)) {
+        rmSync(bot.workspace_path, { recursive: true, force: true });
+      }
+      this.store.appendAudit({
+        actor: vaultActor(req),
+        botId: id,
+        decision: 'deny',
+        resultSummary: `bot deleted completely: ${bot.name} (${bot.slug}) + folder removed`,
+      });
+      this.broadcast('bot.deleted', { botId: id, slug: bot.slug, name: bot.name });
+      return { ok: true, deletedId: id };
+    });
+
+    api.get('/bots/:id/files', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const bot = this.store.getBot(id);
+      if (!bot) {
+        await reply.code(404).send({ error: 'bot not found' });
+        return;
+      }
+      ensureBotWorkspace(bot);
+      return {
+        workspacePath: bot.workspace_path,
+        files: listBotFolderFiles(bot.workspace_path),
+      };
+    });
+
+    api.post('/bots/:id/files', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const bot = this.store.getBot(id);
+      if (!bot) {
+        await reply.code(404).send({ error: 'bot not found' });
+        return;
+      }
+      ensureBotWorkspace(bot);
+      const targetDir = path.join(bot.workspace_path, 'files');
+      mkdirSync(targetDir, { recursive: true });
+      const saved: Array<{ name: string; size: number; folder: 'files' }> = [];
+      let total = 0;
+      try {
+        for await (const part of req.parts()) {
+          if (part.type !== 'file') continue;
+          const data = await part.toBuffer();
+          total += data.length;
+          if (total > 50 * 1024 * 1024) {
+            await reply.code(413).send({ error: 'upload exceeds 50 MB limit' });
+            return;
+          }
+          const safe = sanitizeName(part.filename || 'file');
+          writeFileSync(path.join(targetDir, safe), data);
+          saved.push({ name: safe, size: data.length, folder: 'files' });
+        }
+      } catch (error) {
+        await reply.code(400).send({ error: `upload failed: ${(error as Error).message}` });
+        return;
+      }
+      if (!saved.length) {
+        await reply.code(400).send({ error: 'no files in multipart request' });
+        return;
+      }
+      this.store.appendAudit({
+        actor: vaultActor(req),
+        botId: id,
+        decision: 'allow',
+        resultSummary: `uploaded ${saved.length} file(s) to ${bot.name}/files: ${saved.map((f) => f.name).join(', ').slice(0, 120)}`,
+      });
+      return { ok: true, files: saved };
+    });
+
+    api.get('/bots/:id/files/download', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const bot = this.store.getBot(id);
+      if (!bot) {
+        await reply.code(404).send({ error: 'bot not found' });
+        return;
+      }
+      const query = req.query as { folder?: string; name?: string };
+      const folder = query.folder === 'outputs' ? 'outputs' : query.folder === 'files' ? 'files' : null;
+      if (!folder || !query.name) {
+        await reply.code(400).send({ error: 'folder (files|outputs) and name required' });
+        return;
+      }
+      const full = resolveBotSubfolderFile(bot.workspace_path, folder, String(query.name));
+      if (!full || !existsSync(full)) {
+        await reply.code(404).send({ error: 'file not found' });
+        return;
+      }
+      await reply.type(mimeFor(full)).send(readFileSync(full));
+    });
+
+    api.delete('/bots/:id/files', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const bot = this.store.getBot(id);
+      if (!bot) {
+        await reply.code(404).send({ error: 'bot not found' });
+        return;
+      }
+      const query = req.query as { folder?: string; name?: string };
+      const folder = query.folder === 'outputs' ? 'outputs' : query.folder === 'files' ? 'files' : null;
+      if (!folder || !query.name) {
+        await reply.code(400).send({ error: 'folder (files|outputs) and name required' });
+        return;
+      }
+      const full = resolveBotSubfolderFile(bot.workspace_path, folder, String(query.name));
+      if (!full || !existsSync(full)) {
+        await reply.code(404).send({ error: 'file not found' });
+        return;
+      }
+      rmSync(full, { force: true });
+      this.store.appendAudit({
+        actor: vaultActor(req),
+        botId: id,
+        decision: 'deny',
+        resultSummary: `deleted ${folder}/${String(query.name).slice(0, 80)} from ${bot.name}`,
+      });
+      return { ok: true };
+    });
+
+    // Desktop-only (NOT admitted in tailnet.ts): open the bot's workspace folder in Windows Explorer.
+    api.post('/bots/:id/open-folder', async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const bot = this.store.getBot(id);
+      if (!bot) {
+        await reply.code(404).send({ error: 'bot not found' });
+        return;
+      }
+      ensureBotWorkspace(bot);
+      try {
+        spawn('explorer.exe', [bot.workspace_path], { detached: true, stdio: 'ignore', windowsHide: false }).unref();
+      } catch (error) {
+        await reply.code(500).send({ error: String(error) });
+        return;
+      }
+      return { ok: true, workspacePath: bot.workspace_path };
     });
 
     api.get('/sessions', async (req) => {
@@ -931,36 +1482,58 @@ export class HostServer {
         await reply.code(400).send({ error: 'model must look like provider/model[$level]' });
         return;
       }
-      const bot = body.botId ? this.store.getBot(body.botId) : this.primaryBot();
+      let session = body.sessionId ? this.store.getSession(body.sessionId) : undefined;
+      const resolvedBotId = body.botId ?? session?.bot_id;
+      const bot = resolvedBotId ? this.store.getBot(resolvedBotId) : this.primaryBot();
       if (!bot) {
-        await reply.code(500).send({ error: 'no bot' });
+        await reply.code(body.botId ? 404 : 500).send({ error: body.botId ? 'bot not found' : 'no bot' });
         return;
       }
       ensureBotWorkspace(bot);
-      let session = body.sessionId ? this.store.getSession(body.sessionId) : undefined;
       const isNew = !session;
       if (!session) {
         session = this.store.createSession(bot.id, text.slice(0, 60));
       }
-      // Mid-execution follow-ups: while this session's run is active, a plain send is
-      // QUEUED (answered right after the current step, non-interrupting); interrupt=true
-      // cancels the active run and starts a fresh one with the owner's new instruction.
-      const activeRun = this.store.findActiveRunForSession(session.id);
+      // Global single-run serialization (D-MB-11): only one bot runs at a time so Chrome,
+      // ArtCraft, and desktop GUI never collide. Plain sends while any run is active queue
+      // on the target session (FIFO across bots); interrupt=true cancels the active run first.
+      const activeRun = this.store.findActiveRunForSession(session.id) ?? this.store.findAnyActiveRun();
       if (activeRun) {
         if (body.interrupt) {
           this.runner.cancel(activeRun.id);
           this.store.updateRun(activeRun.id, { status: 'cancelled', endedAt: new Date().toISOString() });
-          this.broadcast('run.finished', { runId: activeRun.id, sessionId: session.id, status: 'cancelled' });
+          this.broadcast('run.finished', {
+            runId: activeRun.id,
+            sessionId: activeRun.session_id,
+            botId: activeRun.bot_id,
+            status: 'cancelled',
+          });
           this.store.appendAudit({
             actor: 'owner',
+            botId: activeRun.bot_id,
             runId: activeRun.id,
             decision: 'deny',
             resultSummary: `run interrupted by owner mid-execution`,
           });
         } else {
           const queued = this.store.insertMessage({ sessionId: session.id, role: 'user', content: text, queued: true });
-          this.broadcast('message.queued', { messageId: queued.id, sessionId: session.id, text });
-          await reply.send({ queued: true, sessionId: session.id, activeRunId: activeRun.id });
+          const activeBot = this.store.getBot(activeRun.bot_id);
+          this.broadcast('message.queued', {
+            messageId: queued.id,
+            sessionId: session.id,
+            botId: bot.id,
+            text,
+            activeRunId: activeRun.id,
+            activeBotId: activeRun.bot_id,
+            activeBotName: activeBot?.name ?? 'Buddy',
+          });
+          await reply.send({
+            queued: true,
+            sessionId: session.id,
+            activeRunId: activeRun.id,
+            activeBotId: activeRun.bot_id,
+            activeBotName: activeBot?.name ?? 'Buddy',
+          });
           return;
         }
       }
@@ -1119,16 +1692,34 @@ export class HostServer {
 
     api.get('/approvals', async (req) => {
       const status = String((req.query as any)?.status ?? '');
-      // HW-7: rows gain a human `title` (additive — the desktop ignores it).
-      return (this.store.listApprovals(status || undefined) as any[]).map((row) => ({
-        ...row,
-        title: approvalTitle(row.tool_name, row.action_class),
-      }));
+      const botsById = new Map<string, any>(this.store.listBots().map((b) => [b.id, b]));
+      // HW-7 + D-MB-11: rows carry a human `title` plus acting bot metadata for badging.
+      return (this.store.listApprovals(status || undefined) as any[]).map((row) => {
+        const run = row.run_id ? this.store.getRun(row.run_id) : undefined;
+        const task = !run && row.task_id ? this.store.getTask(row.task_id) : undefined;
+        const botId = run?.bot_id ?? task?.bot_id ?? null;
+        const bot = botId ? botsById.get(botId) : undefined;
+        return {
+          ...row,
+          title: approvalTitle(row.tool_name, row.action_class),
+          botId,
+          botName: bot?.name ?? null,
+          botAvatarUpdatedAt: bot?.avatar_updated_at ?? null,
+        };
+      });
     });
 
     api.get('/tasks', async (req) => {
       const botId = String((req.query as any)?.botId ?? '');
-      return this.store.listTasks(botId || undefined);
+      const botsById = new Map<string, any>(this.store.listBots().map((b) => [b.id, b]));
+      return (this.store.listTasks(botId || undefined) as any[]).map((task) => {
+        const bot = botsById.get(task.bot_id);
+        return {
+          ...task,
+          botName: bot?.name ?? null,
+          botAvatarUpdatedAt: bot?.avatar_updated_at ?? null,
+        };
+      });
     });
 
     /** Take control: bring the Bot Buddy Chrome window to the front for a task. */
@@ -1173,6 +1764,16 @@ export class HostServer {
     /** Unified, persisted activity feed: tool calls, approvals, tasks, routines, screenshots. */
     api.get('/activity', async (req) => {
       const limit = Math.min(300, Number((req.query as any)?.limit ?? 150) || 150);
+      const filterBotId = String((req.query as any)?.botId ?? '').trim() || undefined;
+      const botsById = new Map<string, any>(this.store.listBots().map((b) => [b.id, b]));
+      const botMeta = (botId?: string | null) => {
+        const bot = botId ? botsById.get(botId) : undefined;
+        return {
+          botId: botId ?? undefined,
+          botName: bot?.name ?? undefined,
+          botAvatarUpdatedAt: bot?.avatar_updated_at ?? undefined,
+        };
+      };
       // Sprint-10 additions for the phone's readable feed: `tool` + `args` carry the
       // structured form (humanised phrase + raw JSON behind a details toggle need the
       // untruncated values; the 160-char `detail` stays for the desktop renderer).
@@ -1194,14 +1795,18 @@ export class HostServer {
         file?: string;
         tool?: string;
         args?: string;
+        botId?: string;
+        botName?: string;
+        botAvatarUpdatedAt?: string;
       }> = [];
-      for (const event of this.store.recentRunEvents(Math.min(limit * 2, 260))) {
+      for (const event of this.store.recentRunEvents(Math.min(limit * 2, 260), filterBotId)) {
         let payload: any = {};
         try {
           payload = JSON.parse(event.payload_json ?? '{}');
         } catch {
           payload = {};
         }
+        const meta = botMeta(event.bot_id);
         if (event.type === 'tool.use') {
           items.push({
             ts: event.created_at,
@@ -1212,6 +1817,7 @@ export class HostServer {
             runId: event.run_id,
             tool: String(payload.name ?? ''),
             args: JSON.stringify(payload.input ?? {}),
+            ...meta,
           });
         } else if (event.type === 'tool.result') {
           items.push({
@@ -1223,6 +1829,7 @@ export class HostServer {
             ok: payload.ok !== false,
             runId: event.run_id,
             tool: String(payload.name ?? ''),
+            ...meta,
           });
         } else if (event.type === 'error') {
           items.push({
@@ -1232,10 +1839,15 @@ export class HostServer {
             detail: String(payload.message ?? ''),
             summary: firstPlainLine(String(payload.message ?? '')) || 'The run hit an error',
             runId: event.run_id,
+            ...meta,
           });
         }
       }
       for (const approval of this.store.listApprovals().slice(0, 40)) {
+        const run = approval.run_id ? this.store.getRun(approval.run_id) : undefined;
+        const task = !run && approval.task_id ? this.store.getTask(approval.task_id) : undefined;
+        const bid = run?.bot_id ?? task?.bot_id;
+        if (filterBotId && bid !== filterBotId) continue;
         items.push({
           ts: approval.created_at,
           kind: 'approval',
@@ -1243,18 +1855,20 @@ export class HostServer {
           detail: approval.risk_summary,
           summary: `${approvalTitle(approval.tool_name, approval.action_class)} — ${approval.status}`,
           ref: approval.id,
+          ...botMeta(bid),
         });
       }
-      for (const task of this.store.listTasks().slice(0, 40)) {
+      for (const task of this.store.listTasks(filterBotId).slice(0, 40)) {
         items.push({
           ts: task.updated_at,
           kind: 'task',
           title: `Task ${task.status}: ${task.title}`,
           summary: `${task.title} · ${task.status}`,
           ref: task.id,
+          ...botMeta(task.bot_id),
         });
       }
-      for (const routine of this.store.listRoutines()) {
+      for (const routine of this.store.listRoutines(filterBotId)) {
         for (const run of this.store.listRoutineRuns(routine.id).slice(0, 5)) {
           items.push({
             ts: run.started_at,
@@ -1262,21 +1876,26 @@ export class HostServer {
             title: `Routine ${routine.name}: ${run.status}`,
             detail: run.summary ?? '',
             summary: `${routine.name} ${run.status}: ${firstPlainLine(String(run.summary ?? ''))}`.trimEnd(),
+            ...botMeta(routine.bot_id),
           });
         }
       }
       try {
         for (const file of readdirSync(screenshotsDir)) {
           if (!/^[\w.-]+\.(png|jpg)$/i.test(file)) continue;
+          const runId = screenshotRuns.get(file.toLowerCase());
+          const run = runId ? this.store.getRun(runId) : undefined;
+          if (filterBotId && run?.bot_id !== filterBotId) continue;
           const stats = statSync(path.join(screenshotsDir, file));
           items.push({
             ts: stats.mtime.toISOString(),
             kind: 'screenshot',
             title: 'Screenshot',
-            summary: 'Screenshot saved while Buddy worked',
+            summary: `Screenshot saved while ${botsById.get(run?.bot_id)?.name ?? 'Buddy'} worked`,
             file,
             ref: file,
-            runId: screenshotRuns.get(file.toLowerCase()),
+            runId,
+            ...botMeta(run?.bot_id),
           });
         }
       } catch {
@@ -1602,8 +2221,16 @@ export class HostServer {
     });
 
     api.get('/routines', async (req) => {
-      const botId = String((req.query as any)?.botId ?? '') || this.primaryBot()?.id;
-      return this.store.listRoutines(botId || undefined);
+      const botId = String((req.query as any)?.botId ?? '').trim();
+      const botsById = new Map<string, any>(this.store.listBots().map((b) => [b.id, b]));
+      return this.store.listRoutines(botId || undefined).map((r) => {
+        const bot = botsById.get(r.bot_id);
+        return {
+          ...routineJson(r),
+          botName: bot?.name ?? null,
+          botAvatarUpdatedAt: bot?.avatar_updated_at ?? null,
+        };
+      });
     });
 
     api.post('/routines', async (req, reply) => {
@@ -1618,11 +2245,12 @@ export class HostServer {
         timezone?: string;
         botId?: string;
       };
-      const botId = body.botId ?? this.primaryBot()?.id;
-      if (!botId) {
-        await reply.code(400).send({ error: 'no bot' });
+      const bot = body.botId ? this.store.getBot(body.botId) : this.primaryBot();
+      if (!bot) {
+        await reply.code(400).send({ error: body.botId ? 'bot not found' : 'no bot' });
         return;
       }
+      const botId = bot.id;
       const timezone = body.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC';
       let name = body.name;
       let cron = body.cron;
@@ -1647,7 +2275,7 @@ export class HostServer {
       if (body.trigger === 'webhook') {
         const { routine, token } = this.store.createWebhookRoutine({ botId, name, instructions });
         return {
-          ...routine,
+          ...routineJson(routine),
           webhookUrl: `http://${req.headers.host ?? '127.0.0.1'}/hooks/${token}`,
         };
       }
@@ -1655,13 +2283,15 @@ export class HostServer {
         const spec: Record<string, string> = {};
         if (body.trigger.from) spec.from = String(body.trigger.from).slice(0, 200);
         if (body.trigger.subjectContains) spec.subjectContains = String(body.trigger.subjectContains).slice(0, 200);
-        return this.store.createTriggeredRoutine({
-          botId,
-          name,
-          instructions,
-          triggerKind: 'email',
-          triggerSpec: spec,
-        });
+        return routineJson(
+          this.store.createTriggeredRoutine({
+            botId,
+            name,
+            instructions,
+            triggerKind: 'email',
+            triggerSpec: spec,
+          }),
+        );
       }
       if (!cron) {
         await reply.code(400).send({ error: 'cron required for scheduled routines' });
@@ -1680,7 +2310,7 @@ export class HostServer {
           lateMinutes: Math.max(0, Number(body.window?.lateMinutes ?? 0)),
         },
       });
-      return routine;
+      return routineJson(routine);
     });
 
     // HW-2 (sprint 10): the phone's routine editor. enabled (sprint 6) plus name and the
@@ -1689,7 +2319,7 @@ export class HostServer {
     // (long-form text on a phone keyboard is how typos become wrong briefings).
     api.patch('/routines/:id', async (req, reply) => {
       const { id } = req.params as { id: string };
-      const body = (req.body ?? {}) as { enabled?: boolean; name?: string; cron?: string; timezone?: string };
+      const body = (req.body ?? {}) as { enabled?: boolean; name?: string; cron?: string; timezone?: string; botId?: string };
       const routine = this.store.getRoutine(id);
       if (!routine) {
         await reply.code(404).send({ error: 'routine not found' });
@@ -1699,6 +2329,10 @@ export class HostServer {
       // half-applied patch (enabled flipped but schedule untouched).
       if (typeof body.name === 'string' && (!body.name.trim() || body.name.trim().length > 120)) {
         await reply.code(400).send({ error: 'name must be 1-120 characters' });
+        return;
+      }
+      if (typeof body.botId === 'string' && body.botId.trim() && !this.store.getBot(body.botId.trim())) {
+        await reply.code(400).send({ error: 'bot not found' });
         return;
       }
       let spec: any = {};
@@ -1725,6 +2359,9 @@ export class HostServer {
       }
       if (typeof body.enabled === 'boolean') this.store.setRoutineEnabled(id, body.enabled);
       if (typeof body.name === 'string') this.store.renameRoutine(id, body.name.trim());
+      if (typeof body.botId === 'string' && body.botId.trim()) {
+        this.store.setRoutineBot(id, body.botId.trim());
+      }
       if (schedulePatch) {
         this.store.updateRoutineTrigger(id, { ...spec, ...schedulePatch });
         this.store.appendAudit({
@@ -1739,7 +2376,7 @@ export class HostServer {
           resultSummary: `routine renamed: ${body.name.trim().slice(0, 60)}`,
         });
       }
-      return this.store.getRoutine(id);
+      return routineJson(this.store.getRoutine(id));
     });
 
     // HW-2 (sprint 10): delete a routine from the phone — routine + trigger + run history
@@ -1829,9 +2466,10 @@ export class HostServer {
       }
       const bot = body.botId ? this.store.getBot(body.botId) : this.primaryBot();
       if (!bot) {
-        await reply.code(500).send({ error: 'no bot' });
+        await reply.code(body.botId ? 404 : 500).send({ error: body.botId ? 'bot not found' : 'no bot' });
         return;
       }
+      ensureBotWorkspace(bot);
       const slug = path
         .basename(body.projectPath)
         .replace(/[^A-Za-z0-9._-]/g, '-')
@@ -3181,6 +3819,7 @@ export class HostServer {
   private async runRoutine(routine: any, originOverride?: string): Promise<void> {
     const bot = this.store.getBot(routine.bot_id);
     if (!bot) return;
+    ensureBotWorkspace(bot);
     const session = this.store.createSession(bot.id, `Routine: ${routine.name}`);
     const task = this.store.createTask({
       botId: bot.id,
@@ -3423,16 +4062,28 @@ export class HostServer {
     };
     // Immediate visible ack: the bubble exists (and says so) before the CLI even boots.
     startSegment(MESSAGE_PLACEHOLDER_TEXT);
+    ensureBotWorkspace(bot);
+    const primary = isPrimaryBotRecord(bot);
+    const docs = primary ? { personalityMd: '', purposeMd: '', hash: null } : readBotDocs(bot.workspace_path);
+    const instructionsChanged = !primary && !input.isNew && Boolean(docs.hash) && docs.hash !== (session.persona_hash ?? null);
+    if (!primary && docs.hash !== (session.persona_hash ?? null)) {
+      this.store.updateSession(session.id, { personaHash: docs.hash });
+      session.persona_hash = docs.hash;
+    }
     const prompt = composePrompt({
       botName: bot.name,
       userText: input.text,
       memoryDigest: this.store.memoryDigest(bot.id),
       skillsDigest: this.store.skillDigest(bot.id),
       addressesDigest: this.store.addressesDigest(),
+      personalityMd: docs.personalityMd,
+      purposeMd: docs.purposeMd,
+      instructionsChanged,
+      isPrimary: primary,
       isNewSession: input.isNew,
     });
 
-    this.broadcast('run.started', { runId: run.id, sessionId: session.id, botId: bot.id });
+    this.broadcast('run.started', { runId: run.id, sessionId: session.id, botId: bot.id, botName: bot.name });
 
     try {
       const result = await this.runner.run({
@@ -3525,30 +4176,45 @@ export class HostServer {
       this.broadcast('run.finished', {
         runId: run.id,
         sessionId: session.id,
+        botId: bot.id,
+        botName: bot.name,
         status: wasCancelled ? 'cancelled' : status,
         exitCode: result.exitCode,
         stderrTail: result.stderrTail.slice(-1000),
       });
-      // Deliver anything the owner queued while this run was executing.
+      // Deliver anything the owner queued while this run was executing (same session or next bot FIFO).
       void this.drainQueuedMessages(session, bot).catch((error) =>
         log.error({ error, sessionId: session.id }, 'queue drain failed'),
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      const wasCancelled = this.store.getRun(run.id)?.status === 'cancelled';
       if (assistantId) {
-        this.store.updateMessage(assistantId, assistantText || `Run failed: ${message}`, false);
+        this.store.updateMessage(assistantId, assistantText || (wasCancelled ? 'Run cancelled' : `Run failed: ${message}`), false);
         assistantId = null;
-      } else {
+      } else if (!wasCancelled) {
         this.store.insertMessage({ sessionId: session.id, role: 'assistant', content: `Run failed: ${message}`, runId: run.id, pending: false });
       }
-      this.store.updateRun(run.id, {
-        status: 'failed',
-        endedAt: new Date().toISOString(),
-        errorCode: 'internal',
-        errorText: message,
-      });
-      this.broadcast('run.finished', { runId: run.id, sessionId: session.id, status: 'failed', error: message });
+      if (!wasCancelled) {
+        this.store.updateRun(run.id, {
+          status: 'failed',
+          endedAt: new Date().toISOString(),
+          errorCode: 'internal',
+          errorText: message,
+        });
+        this.broadcast('run.finished', {
+          runId: run.id,
+          sessionId: session.id,
+          botId: bot.id,
+          botName: bot.name,
+          status: 'failed',
+          error: message,
+        });
+      }
       log.error({ error, runId: run.id }, 'run failed');
+      void this.drainQueuedMessages(session, bot).catch((err) =>
+        log.error({ error: err, sessionId: session.id }, 'queue drain after failure failed'),
+      );
     } finally {
       // HW-6: elevation was granted "for the next message only" — the moment its run
       // ends (completed, failed or cancelled) the task reverts to Auto Review. This
@@ -3576,18 +4242,45 @@ export class HostServer {
    * here without having interrupted the original work.
    */
   private async drainQueuedMessages(session: any, bot: any): Promise<void> {
-    const queued = this.store.listQueuedMessages(session.id);
-    if (!queued.length) return;
-    if (this.store.findActiveRunForSession(session.id)) return; // a follow-up run is already active
-    this.store.markQueuedMessagesDelivered(session.id);
-    const prompt =
-      `While you were working, the owner sent these messages:\n` +
-      queued.map((message) => `- ${message.content}`).join('\n') +
-      `\n\nAnswer any questions (progress included) and apply any new instructions, based on what has already been done. Do not repeat completed steps.`;
-    const run = this.store.createRun({ sessionId: session.id, botId: bot.id, mode: 'guarded', prompt });
-    this.store.insertMessage({ sessionId: session.id, role: 'system', content: 'Owner follow-ups delivered', runId: run.id });
-    this.broadcast('run.started', { runId: run.id, sessionId: session.id, botId: bot.id, followUp: true });
-    await this.executeRun({ run, session, bot, text: prompt, isNew: false });
+    if (this.store.findAnyActiveRun()) return; // global single-run serialization (D-MB-11)
+    let targetSession = session;
+    let targetBot = bot;
+    let queued = this.store.listQueuedMessages(session.id);
+    if (!queued.length) {
+      const nextQueued = this.store.listQueuedSessionIds()[0];
+      if (!nextQueued) return;
+      const s = this.store.getSession(nextQueued.session_id);
+      const b = this.store.getBot(nextQueued.bot_id);
+      if (!s || !b) return;
+      targetSession = s;
+      targetBot = b;
+      queued = this.store.listQueuedMessages(s.id);
+      if (!queued.length) return;
+    }
+    this.store.markQueuedMessagesDelivered(targetSession.id);
+    const isFreshSession = !targetSession.zcode_session_id;
+    const prompt = isFreshSession
+      ? queued.map((message) => message.content).join('\n\n')
+      : `While you were working, the owner sent these messages:\n` +
+        queued.map((message) => `- ${message.content}`).join('\n') +
+        `\n\nAnswer any questions (progress included) and apply any new instructions, based on what has already been done. Do not repeat completed steps.`;
+    const run = this.store.createRun({ sessionId: targetSession.id, botId: targetBot.id, mode: 'guarded', prompt });
+    if (!isFreshSession) {
+      this.store.insertMessage({
+        sessionId: targetSession.id,
+        role: 'system',
+        content: 'Owner follow-ups delivered',
+        runId: run.id,
+      });
+    }
+    this.broadcast('run.started', {
+      runId: run.id,
+      sessionId: targetSession.id,
+      botId: targetBot.id,
+      botName: targetBot.name,
+      followUp: !isFreshSession,
+    });
+    await this.executeRun({ run, session: targetSession, bot: targetBot, text: prompt, isNew: isFreshSession });
   }
 
   private async resumeAfterApproval(approval: any): Promise<void> {    if (!approval.run_id) return;

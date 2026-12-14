@@ -82,6 +82,15 @@ class NavTargetsTest {
     }
 
     @Test
+    fun `botbuddy bot deep links and extras parse to bots tab or specific bot`() {
+        assertEquals("bots", NavTargets.parseDeepLink("botbuddy://bots"))
+        assertEquals("bot:bot_42", NavTargets.parseDeepLink("botbuddy://bot/bot_42"))
+        assertNull(NavTargets.parseDeepLink("botbuddy://bot/"))
+        assertEquals("bot:b-7", NavTargets.parseNavTarget(null, null, "chat", null, null, bot = "b-7"))
+        assertEquals("bots", parse(tab = NavTargets.TAB_BOTS))
+    }
+
+    @Test
     fun `bare tabs still parse as themselves`() {
         assertEquals("approvals", parse(tab = "approvals"))
         assertEquals("activity", parse(tab = "activity"))

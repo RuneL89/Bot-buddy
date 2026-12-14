@@ -57,7 +57,14 @@ const A4_COMMAND_PATTERNS: DenyPattern[] = [
   { re: /\b(icacls|takeown)\b/i, reason: 'permission change' },
   { re: /\b(winget|choco)\s+uninstall\b/i, reason: 'uninstall' },
   { re: /\bmove-item\b|\brename-item\b/i, reason: 'move/rename' },
+  {
+    re: /(set-content|add-content|out-file|\btee\b|sed\s+-i|writefile)[^\n]*(personality\.md|purpose\.md|agents\.md)/i,
+    reason: 'edit bot instructions',
+  },
 ];
+
+const BOT_INSTRUCTIONS_PATH =
+  /(?:^|[\\/])(personality|purpose)\.md$|(?:^|[\\/])bots[\\/][^\\/]+[\\/]agents\.md$/i;
 
 const READ_ONLY_COMMAND =
   /^\s*(ls|dir|cat|type|get-content|get-childitem|pwd|cd|echo|where|which|whoami|hostname|date|git\s+(status|log|diff|show|branch)|node\s+--version|npm\s+--version|pnpm\s+--version|findstr|select-string|head|tail|wc|measure-object|test-path|resolve-path)\b/i;
@@ -132,6 +139,9 @@ function classifyWrite(
   }
   if (path && SYSTEM_PATH.test(path)) {
     return { actionClass: 'A4', reason: 'system path write' };
+  }
+  if (path && BOT_INSTRUCTIONS_PATH.test(path)) {
+    return { actionClass: 'A4', reason: 'edit bot instructions' };
   }
   if (opts.existingPath || input.existing === true) {
     return { actionClass: 'A4', reason: 'overwrite existing file' };

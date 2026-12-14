@@ -39,6 +39,9 @@ object AppGraph {
     // the per-bot tools matrix and its one admitted write, shared with any future pull.
     lateinit var skills: SkillsStore
         private set
+    // Multi-bot inventory, setup wizard, settings & workspace files (docs/MULTI_BOT_PLAN.md §7).
+    lateinit var bots: BotsStore
+        private set
     lateinit var live: LiveConnection
         private set
 
@@ -91,7 +94,13 @@ object AppGraph {
         vault = VaultStore()
         vaultRequests = VaultRequestsStore()
         skills = SkillsStore()
-        live = LiveConnection(store, chat, approvals, activity, runs, tasks, routines, vaultRequests)
+        bots = BotsStore()
+        if (store.activeBotId.isNotEmpty()) bots.setActiveBotId(store.activeBotId)
+        bots.onActiveBotChanged = { next ->
+            if (store.activeBotId != next) store.activeBotId = next
+        }
+        live = LiveConnection(store, chat, approvals, activity, runs, tasks, routines, vaultRequests, bots)
+        live.onBotsRefreshRequested = { refreshBots() }
         // Remember the last open chat (an id, not content) so a restart reopens it, and
         // keep the run card pointed at the open chat — the card is keyed per session.
         chat.onSessionChanged = {
@@ -119,8 +128,29 @@ object AppGraph {
                 refreshAutonomy()
                 refreshApprovals()
                 refreshVaultRequests()
+                refreshBots()
             }
         }
+    }
+
+    /** Refresh the enriched multi-bot inventory (`GET /bots`) on IO. */
+    fun refreshBots() {
+        ioScope.launch {
+            runCatching {
+                bots.refresh(api)
+                val resolved = bots.activeBotId.value
+                if (resolved.isNotEmpty() && store.activeBotId != resolved) {
+                    store.activeBotId = resolved
+                }
+            }
+        }
+    }
+
+    /** Switch the active bot everywhere (persisted id + reactive state). */
+    fun selectBot(botId: String) {
+        if (botId.isBlank()) return
+        store.activeBotId = botId
+        bots.setActiveBotId(botId)
     }
 
     /**

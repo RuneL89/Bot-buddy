@@ -89,16 +89,16 @@ private fun mimeFor(path: String): String = when (path.substringAfterLast('.').l
 
 /** Full-screen preview for a laptop file: images inline, PDFs lazily paged, Word as text, everything savable. */
 @Composable
-fun FilePreviewDialog(path: String, api: ApiClient, onDismiss: () -> Unit) {
+fun FilePreviewDialog(path: String, api: ApiClient, onDismiss: () -> Unit, botId: String = "") {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var bytes by remember { mutableStateOf<ByteArray?>(null) }
     var error by remember { mutableStateOf("") }
     var savedTo by remember { mutableStateOf("") }
 
-    LaunchedEffect(path) {
+    LaunchedEffect(path, botId) {
         withContext(Dispatchers.IO) {
-            runCatching { api.readBytes(path) }
+            runCatching { api.readBytes(path, botId) }
                 .onSuccess { bytes = it }
                 .onFailure { error = it.message ?: "fetch failed" }
         }
@@ -399,18 +399,25 @@ private fun fileGlyph(path: String): String = when (path.substringAfterLast('.')
  * name, path, Open (full preview) and Share — instead of a scatter of bare chips.
  */
 @Composable
-fun DeliverablesCard(paths: List<String>, api: ApiClient, onOpen: (String) -> Unit, onToast: (String) -> Unit) {
+fun DeliverablesCard(
+    paths: List<String>,
+    api: ApiClient,
+    onOpen: (String) -> Unit,
+    onToast: (String) -> Unit,
+    botId: String = "",
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var sharing by remember { mutableStateOf<String?>(null) }
     // F-09: one POST /files/sizes for the whole card — a row reads "12 KB" next to its
     // name. Sizes are presentation: a failed/unknown lookup just omits the size.
-    var sizes by remember(paths) { mutableStateOf<Map<String, Long>>(emptyMap()) }
-    LaunchedEffect(paths) {
+    var sizes by remember(paths, botId) { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    LaunchedEffect(paths, botId) {
         withContext(Dispatchers.IO) {
             runCatching {
                 val body = org.json.JSONObject()
                     .put("paths", org.json.JSONArray(paths.take(20)))
+                if (botId.isNotBlank()) body.put("botId", botId)
                 val response = org.json.JSONObject(api.request("/files/sizes", "POST", body))
                 val array = response.optJSONArray("sizes") ?: return@runCatching
                 val parsed = mutableMapOf<String, Long>()

@@ -58,7 +58,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.ApprovalUi
+import com.botbuddy.mobile.data.BotSummaryUi
 import com.botbuddy.mobile.data.DecisionUi
 import com.botbuddy.mobile.data.HoldConfirm
 import com.botbuddy.mobile.data.approvalStatusLine
@@ -112,6 +114,8 @@ fun ApprovalCardV2(
     onAllow: () -> Unit,
     onDeny: () -> Unit,
     onAlways: () -> Unit,
+    api: ApiClient? = null,
+    bot: BotSummaryUi? = null,
 ) {
     val tone = classTone(approval.actionClass)
     val facts = remember(approval.id, approval.argsJson) { factsFor(approval.toolName, approval.argsJson) }
@@ -135,6 +139,30 @@ fun ApprovalCardV2(
                         .background(MaterialTheme.colorScheme.surfaceVariant)
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
+                val resolvedBotName = approval.botName.ifBlank { bot?.name.orEmpty() }
+                if (resolvedBotName.isNotBlank()) {
+                    if (api != null) {
+                        BotBadge(
+                            botName = resolvedBotName,
+                            api = api,
+                            bot = bot,
+                            botId = approval.botId.ifBlank { bot?.id.orEmpty() },
+                            avatarUpdatedAt = approval.botAvatarUpdatedAt.ifBlank { bot?.avatarUpdatedAt.orEmpty() },
+                        )
+                    } else {
+                        Text(
+                            resolvedBotName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(MaterialTheme.colorScheme.secondaryContainer)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                }
                 Spacer(Modifier.weight(1f))
                 ExpiryChip(approval, nowMs)
             }
@@ -229,6 +257,8 @@ fun CompactApprovalCard(
     onAllow: () -> Unit,
     onDeny: () -> Unit,
     onDetails: () -> Unit,
+    api: ApiClient? = null,
+    bot: BotSummaryUi? = null,
 ) {
     val tone = classTone(approval.actionClass)
     val firstFact = remember(approval.id, approval.argsJson) {
@@ -250,6 +280,30 @@ fun CompactApprovalCard(
                         .background(MaterialTheme.colorScheme.surfaceVariant)
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
+                val resolvedBotName = approval.botName.ifBlank { bot?.name.orEmpty() }
+                if (resolvedBotName.isNotBlank()) {
+                    if (api != null) {
+                        BotBadge(
+                            botName = resolvedBotName,
+                            api = api,
+                            bot = bot,
+                            botId = approval.botId.ifBlank { bot?.id.orEmpty() },
+                            avatarUpdatedAt = approval.botAvatarUpdatedAt.ifBlank { bot?.avatarUpdatedAt.orEmpty() },
+                        )
+                    } else {
+                        Text(
+                            resolvedBotName,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(MaterialTheme.colorScheme.secondaryContainer)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                        )
+                    }
+                }
                 Spacer(Modifier.weight(1f))
                 ExpiryChip(approval, nowMs)
             }
@@ -378,7 +432,9 @@ fun DecisionTrailRow(decision: DecisionUi) {
                 style = MaterialTheme.typography.bodySmall,
             )
             Text(
-                classInWords(decision.actionClass),
+                listOf(classInWords(decision.actionClass), decision.botName)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" · "),
                 style = MaterialTheme.typography.labelSmall,
                 color = classTone(decision.actionClass),
                 maxLines = 1,
@@ -439,6 +495,8 @@ fun DecisionSheet(
     onDeny: (ApprovalUi) -> Unit,
     onAlways: (ApprovalUi) -> Unit,
     onDismiss: () -> Unit,
+    api: ApiClient,
+    bots: List<BotSummaryUi> = emptyList(),
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -461,6 +519,7 @@ fun DecisionSheet(
             Spacer(Modifier.height(8.dp))
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 pending.forEach { approval ->
+                    val resolvedBot = bots.firstOrNull { it.id == approval.botId }
                     ApprovalCardV2(
                         approval = approval,
                         enabled = enabled,
@@ -468,6 +527,8 @@ fun DecisionSheet(
                         onAllow = { onAllow(approval) },
                         onDeny = { onDeny(approval) },
                         onAlways = { onAlways(approval) },
+                        api = api,
+                        bot = resolvedBot,
                     )
                 }
             }

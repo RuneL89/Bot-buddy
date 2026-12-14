@@ -1,5 +1,5 @@
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
-import { appendFileSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   BrowserWindow,
@@ -243,6 +243,7 @@ async function connectEvents(initial: HostInfo): Promise<void> {
               mainWindow?.webContents.send('host:event', { event: eventName, data });
               if (eventName === 'approval.created') notifyApproval(data);
               else if (eventName === 'vault.requested') notifyVaultRequest(data);
+              else if (eventName === 'run.finished') notifyRunFinished(data);
             } catch {
               /* ignore malformed */
             }
@@ -261,16 +262,39 @@ async function connectEvents(initial: HostInfo): Promise<void> {
   }
 }
 
+function botDisplayName(data: any): string {
+  return typeof data?.botName === 'string' && data.botName.trim() ? data.botName.trim() : 'Bot Buddy';
+}
+
 function notifyApproval(data: any): void {
   if (!Notification.isSupported()) return;
+  const botName = botDisplayName(data);
   const notification = new Notification({
-    title: 'Bot Buddy needs approval',
+    title: `${botName} needs approval`,
     body: data?.risk_summary ?? 'An action is waiting for your decision.',
   });
   notification.on('click', () => {
-    mainWindow?.show();
-    mainWindow?.focus();
+    showMainWindow();
     mainWindow?.webContents.send('navigate', 'approvals');
+  });
+  notification.show();
+}
+
+function notifyRunFinished(data: any): void {
+  if (!Notification.isSupported()) return;
+  if (data?.status === 'cancelled') return;
+  if (mainWindow?.isVisible() && mainWindow?.isFocused()) return;
+  const botName = botDisplayName(data);
+  const failed = data?.status === 'failed';
+  const notification = new Notification({
+    title: failed ? `${botName} hit an error` : `${botName} finished`,
+    body: failed
+      ? String(data?.error ?? 'A run failed — open Bot Buddy for details.').slice(0, 160)
+      : 'Reply is ready in Bot Buddy.',
+  });
+  notification.on('click', () => {
+    showMainWindow();
+    mainWindow?.webContents.send('navigate', 'chat');
   });
   notification.show();
 }
@@ -285,14 +309,14 @@ function notifyApproval(data: any): void {
  */
 function notifyVaultRequest(data: any): void {
   if (!Notification.isSupported()) return;
+  const botName = botDisplayName(data);
   const title = String(data?.title ?? '').slice(0, 140);
   const notification = new Notification({
-    title: 'Bot Buddy needs information to continue',
+    title: `${botName} needs information to continue`,
     body: title || 'A task is waiting for vault information.',
   });
   notification.on('click', () => {
-    mainWindow?.show();
-    mainWindow?.focus();
+    showMainWindow();
     mainWindow?.webContents.send('navigate', 'vault');
   });
   notification.show();
@@ -560,6 +584,116 @@ function registerIpc(): void {
     const buffer = Buffer.from(await response.arrayBuffer());
     return `data:image/${String(file).endsWith('.jpg') ? 'jpeg' : 'png'};base64,${buffer.toString('base64')}`;
   });
+
+  /** Binary/image GET over the preload bridge (e.g. /bots/:id/avatar, /bots/wizard/mascot/:jobId). */
+  ipcMain.handle('host:requestDataUrl', async (_event, endpointPath: string) => {
+    if (!hostInfo) throw new Error('host not ready');
+    const raw = String(endpointPath ?? '');
+    if (!raw.startsWith('/') || raw.startsWith('//') || /[\r\n]/.test(raw)) {
+      throw new Error('invalid host path');
+    }
+    const doFetch = (info: HostInfo) =>
+      fetch(`${info.url}${raw}`, {
+        headers: { authorization: `Bearer ${info.token}` },
+      });
+    let response = await doFetch(hostInfo);
+    if (response.status === 401) {
+      const fresh = readHostInfo();
+      if (fresh) {
+        hostInfo = fresh;
+        response = await doFetch(hostInfo);
+      }
+    }
+    if (response.status === 404) return null;
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const mime = (response.headers.get('content-type') ?? 'image/png').split(';')[0].trim() || 'image/png';
+    const buffer = Buffer.from(await response.arrayBuffer());
+    return `data:${mime};base64,${buffer.toString('base64')}`;
+  });
+
+  /** Native file picker + multipart POST to host (e.g. POST /bots/:id/files). */
+  ipcMain.handle('host:uploadFiles', async (_event, endpointPath: string) => {
+    if (!hostInfo) throw new Error('host not ready');
+    const raw = String(endpointPath ?? '');
+    if (!/^\/bots\/[^/?#]+\/files$/.test(raw)) throw new Error('invalid upload path');
+    const picked = await dialog.showOpenDialog({ properties: ['openFile', 'multiSelections'] });
+    if (picked.canceled || !picked.filePaths.length) return { canceled: true, files: [] };
+
+    const buildForm = () => {
+      const form = new FormData();
+      for (const filePath of picked.filePaths) {
+        const bytes = readFileSync(filePath);
+        form.append('file', new Blob([bytes]), path.basename(filePath));
+      }
+      return form;
+    };
+    const doUpload = (info: HostInfo) =>
+      fetch(`${info.url}${raw}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${info.token}` },
+        body: buildForm(),
+      });
+    let response = await doUpload(hostInfo);
+    if (response.status === 401) {
+      const fresh = readHostInfo();
+      if (fresh) {
+        hostInfo = fresh;
+        response = await doUpload(hostInfo);
+      }
+    }
+    const text = await response.text();
+    if (!response.ok) throw new Error(text || `HTTP ${response.status}`);
+    const parsed = text ? JSON.parse(text) : {};
+    return { canceled: false, files: parsed?.files ?? [] };
+  });
+
+  /** Download a bot workspace file via host bridge — either open in default app or save via dialog. */
+  ipcMain.handle(
+    'host:downloadFile',
+    async (_event, payload: { path: string; suggestedName: string; mode?: 'save' | 'open' }) => {
+      if (!hostInfo) throw new Error('host not ready');
+      const raw = String(payload?.path ?? '');
+      if (!raw.startsWith('/bots/') || raw.startsWith('//') || /[\r\n]/.test(raw)) {
+        throw new Error('invalid download path');
+      }
+      const doFetch = (info: HostInfo) =>
+        fetch(`${info.url}${raw}`, {
+          headers: { authorization: `Bearer ${info.token}` },
+        });
+      let response = await doFetch(hostInfo);
+      if (response.status === 401) {
+        const fresh = readHostInfo();
+        if (fresh) {
+          hostInfo = fresh;
+          response = await doFetch(hostInfo);
+        }
+      }
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        throw new Error(errText || `HTTP ${response.status}`);
+      }
+      const buffer = Buffer.from(await response.arrayBuffer());
+      const safeName =
+        path
+          .basename(String(payload?.suggestedName ?? 'file'))
+          .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || 'file';
+
+      if (payload?.mode === 'open') {
+        const tmpDir = path.join(app.getPath('temp'), 'botbuddy-files');
+        mkdirSync(tmpDir, { recursive: true });
+        const dest = path.join(tmpDir, `${Date.now()}-${safeName}`);
+        writeFileSync(dest, buffer);
+        const openError = await shell.openPath(dest);
+        if (openError) throw new Error(openError);
+        return { canceled: false, savedPath: dest };
+      }
+
+      const save = await dialog.showSaveDialog({ defaultPath: safeName });
+      if (save.canceled || !save.filePath) return { canceled: true };
+      writeFileSync(save.filePath, buffer);
+      return { canceled: false, savedPath: save.filePath };
+    },
+  );
 
   ipcMain.handle('dialog:pickFolder', async () => {
     const result = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] });

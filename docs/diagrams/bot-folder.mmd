@@ -1,0 +1,16 @@
+%% Render: ~/.zcode/tools/mermaid-render/render.sh -i bot-folder.mmd -o ../images/bot-folder.png -b white -s 2 -w 1600
+flowchart TD
+    subgraph folder["One folder per specialist under Documents, Bot Buddy, Bots"]
+        personality["personality.md"]
+        purpose["purpose.md"]
+        agents["AGENTS.md"]
+        files["files/ for reference material"]
+        outputs["outputs/ for deliverables"]
+        avatar["avatar.png"]
+    end
+    msg["You send a message"] --> load["The host reads personality.md and purpose.md from disk"]
+    load --> run["The bot answers as that specialist, with its folder as home"]
+    run --> outputs
+    edit["You edit the .md files in the app or in Notepad"] --> delta["The next message gets an updated-instructions note"]
+    delta --> run
+    bye["Delete bot"] --> wipe["Chats, tasks, routines, memory and the whole folder are removed"]

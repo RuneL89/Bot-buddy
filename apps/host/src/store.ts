@@ -1,8 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { canonicalJson, redactObject, type AuditEntry, type ChatMessage, type MemoryRecord } from '@botbuddy/shared';
+import {
+  canonicalJson,
+  redactObject,
+  type AuditEntry,
+  type BotLastChatSummary,
+  type BotLiveStatus,
+  type BotSummary,
+  type ChatMessage,
+  type MemoryRecord,
+} from '@botbuddy/shared';
 import { auditDir, dbPath } from './paths.js';
 
 export function nowIso(): string {
@@ -285,6 +294,38 @@ export class Store {
       `);
       this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (6, ?)').run(nowIso());
     }
+    const v7 = this.db.prepare('SELECT version FROM schema_migrations WHERE version = 7').get() as
+      | { version: number }
+      | undefined;
+    if (!v7) {
+      // v7: multi-bot system (docs/MULTI_BOT_PLAN.md §3) — tagline, custom ArtCraft mascot
+      // avatar metadata, explicit is_primary marker, and per-session persona_hash for
+      // resumed-chat delta updates when personality.md/purpose.md change on disk.
+      for (const stmt of [
+        'ALTER TABLE bots ADD COLUMN tagline TEXT',
+        'ALTER TABLE bots ADD COLUMN avatar_path TEXT',
+        'ALTER TABLE bots ADD COLUMN avatar_updated_at TEXT',
+        'ALTER TABLE bots ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE sessions ADD COLUMN persona_hash TEXT',
+      ]) {
+        try {
+          this.db.exec(stmt);
+        } catch {
+          /* column already exists */
+        }
+      }
+      this.db.exec("UPDATE bots SET is_primary = 1 WHERE slug = 'primary'");
+      const hasPrimary = this.db.prepare('SELECT id FROM bots WHERE is_primary = 1 LIMIT 1').get();
+      if (!hasPrimary) {
+        const oldest = this.db.prepare('SELECT id FROM bots ORDER BY created_at LIMIT 1').get() as
+          | { id: string }
+          | undefined;
+        if (oldest) {
+          this.db.prepare('UPDATE bots SET is_primary = 1 WHERE id = ?').run(oldest.id);
+        }
+      }
+      this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (7, ?)').run(nowIso());
+    }
   }
 
   private initFts(): boolean {
@@ -321,33 +362,223 @@ export class Store {
 
   // ---------- bots ----------
   listBots(): any[] {
-    return this.db.prepare('SELECT * FROM bots WHERE archived_at IS NULL ORDER BY created_at').all();
+    return this.db
+      .prepare('SELECT * FROM bots WHERE archived_at IS NULL ORDER BY is_primary DESC, created_at ASC')
+      .all();
   }
 
   getBot(id: string): any {
     return this.db.prepare('SELECT * FROM bots WHERE id = ?').get(id);
   }
 
-  createBot(input: { slug: string; name: string; workspacePath: string; persona?: string }): any {
+  getBotBySlug(slug: string): any {
+    return this.db.prepare('SELECT * FROM bots WHERE slug = ?').get(slug);
+  }
+
+  /**
+   * Enriched bot inventory for Desktop & Phone front pages (docs/MULTI_BOT_PLAN.md §4):
+   * primary bot pinned first, specialists ordered by most recent conversation activity DESC
+   * (newly created bots without chats sort by created_at DESC).
+   */
+  listBotSummaries(): BotSummary[] {
+    const rows = this.listBots();
+    const summaries: BotSummary[] = rows.map((row) => {
+      const latestSession = this.db
+        .prepare(
+          `SELECT s.id, s.title, s.last_active_at,
+                  (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND m.role IN ('user', 'assistant')) AS msg_count
+           FROM sessions s
+           WHERE s.bot_id = ?
+           ORDER BY s.last_active_at DESC
+           LIMIT 1`,
+        )
+        .get(row.id) as { id: string; title: string; last_active_at: string; msg_count: number } | undefined;
+
+      const lastChat: BotLastChatSummary | null = latestSession
+        ? {
+            sessionId: latestSession.id,
+            title: latestSession.title || 'New chat',
+            messageCount: Number(latestSession.msg_count ?? 0),
+            lastActiveAt: latestSession.last_active_at,
+          }
+        : null;
+
+      const activeRun = this.db
+        .prepare("SELECT id FROM runs WHERE bot_id = ? AND status = 'running' LIMIT 1")
+        .get(row.id);
+
+      const pendingApprovals = Number(
+        (
+          this.db
+            .prepare(
+              `SELECT COUNT(*) AS c FROM approvals a
+               LEFT JOIN runs r ON r.id = a.run_id
+               LEFT JOIN tasks t ON t.id = a.task_id
+               WHERE a.status = 'pending' AND COALESCE(r.bot_id, t.bot_id) = ?`,
+            )
+            .get(row.id) as { c?: number } | undefined
+        )?.c ?? 0,
+      );
+      const pendingWaits = Number(
+        (
+          this.db
+            .prepare(
+              `SELECT COUNT(*) AS c FROM waits w
+               JOIN tasks t ON t.id = w.task_id
+               WHERE w.status = 'pending' AND w.kind = 'vault_request' AND t.bot_id = ?`,
+            )
+            .get(row.id) as { c?: number } | undefined
+        )?.c ?? 0,
+      );
+      const pendingCount = pendingApprovals + pendingWaits;
+      const status: BotLiveStatus = pendingCount > 0 ? 'needs_you' : activeRun ? 'working' : 'idle';
+      const avatarPath = typeof row.avatar_path === 'string' && row.avatar_path ? row.avatar_path : null;
+      const hasAvatar = Boolean(avatarPath && existsSync(avatarPath));
+      const isPrimary = Boolean(row.is_primary === 1 || row.slug === 'primary');
+
+      return {
+        ...row,
+        id: row.id,
+        slug: row.slug,
+        name: row.name,
+        workspace_path: row.workspace_path,
+        tagline: row.tagline ?? (isPrimary ? 'Your all-purpose teammate' : null),
+        model: row.model ?? null,
+        is_primary: isPrimary ? 1 : 0,
+        isPrimary,
+        hasAvatar,
+        avatar_updated_at: row.avatar_updated_at ?? null,
+        avatarUpdatedAt: row.avatar_updated_at ?? null,
+        created_at: row.created_at,
+        lastChat,
+        status,
+        pendingCount,
+      };
+    });
+
+    summaries.sort((a, b) => {
+      if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+      const aTs = a.lastChat?.lastActiveAt ?? a.created_at;
+      const bTs = b.lastChat?.lastActiveAt ?? b.created_at;
+      return bTs.localeCompare(aTs);
+    });
+    return summaries;
+  }
+
+  createBot(input: {
+    slug: string;
+    name: string;
+    workspacePath: string;
+    persona?: string;
+    tagline?: string | null;
+    model?: string | null;
+    avatarPath?: string | null;
+    avatarUpdatedAt?: string | null;
+    isPrimary?: boolean;
+    disabledTools?: string[];
+  }): any {
     const id = newId('bot');
+    const isPrimary = input.isPrimary || input.slug === 'primary' ? 1 : 0;
+    const disabledToolsJson = JSON.stringify(Array.isArray(input.disabledTools) ? input.disabledTools : []);
     this.db
       .prepare(
-        'INSERT INTO bots (id, slug, name, workspace_path, persona, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        `INSERT INTO bots
+         (id, slug, name, workspace_path, persona, tagline, model, avatar_path, avatar_updated_at, is_primary, disabled_tools_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, input.slug, input.name, input.workspacePath, input.persona ?? null, nowIso());
+      .run(
+        id,
+        input.slug,
+        input.name,
+        input.workspacePath,
+        input.persona ?? null,
+        input.tagline ?? null,
+        input.model ?? null,
+        input.avatarPath ?? null,
+        input.avatarUpdatedAt ?? null,
+        isPrimary,
+        disabledToolsJson,
+        nowIso(),
+      );
     return this.getBot(id);
   }
 
   ensurePrimaryBot(workspacePath: string): any {
-    const existing = this.db.prepare('SELECT * FROM bots ORDER BY created_at LIMIT 1').get();
-    if (existing) return existing;
-    return this.createBot({ slug: 'primary', name: 'Buddy', workspacePath });
+    const primary = this.db.prepare('SELECT * FROM bots WHERE is_primary = 1 ORDER BY created_at LIMIT 1').get();
+    if (primary) return primary;
+    const existing = this.db.prepare('SELECT * FROM bots ORDER BY created_at LIMIT 1').get() as any;
+    if (existing) {
+      this.db.prepare('UPDATE bots SET is_primary = 1 WHERE id = ?').run(existing.id);
+      return this.getBot(existing.id);
+    }
+    return this.createBot({
+      slug: 'primary',
+      name: 'Buddy',
+      tagline: 'Your all-purpose teammate',
+      workspacePath,
+      isPrimary: true,
+    });
   }
 
-  updateBot(id: string, patch: { model?: string | null }): void {
+  updateBot(
+    id: string,
+    patch: {
+      name?: string;
+      tagline?: string | null;
+      model?: string | null;
+      avatarPath?: string | null;
+      avatarUpdatedAt?: string | null;
+    },
+  ): any {
     const bot = this.getBot(id);
-    if (!bot) return;
-    this.db.prepare('UPDATE bots SET model = ? WHERE id = ?').run(patch.model ?? null, id);
+    if (!bot) return undefined;
+    const nextName = patch.name !== undefined ? patch.name : bot.name;
+    const nextTagline = patch.tagline !== undefined ? patch.tagline : bot.tagline ?? null;
+    const nextModel = patch.model !== undefined ? patch.model : bot.model ?? null;
+    const nextAvatarPath = patch.avatarPath !== undefined ? patch.avatarPath : bot.avatar_path ?? null;
+    const nextAvatarUpdatedAt =
+      patch.avatarUpdatedAt !== undefined ? patch.avatarUpdatedAt : bot.avatar_updated_at ?? null;
+    this.db
+      .prepare(
+        'UPDATE bots SET name = ?, tagline = ?, model = ?, avatar_path = ?, avatar_updated_at = ? WHERE id = ?',
+      )
+      .run(nextName, nextTagline, nextModel, nextAvatarPath, nextAvatarUpdatedAt, id);
+    return this.getBot(id);
+  }
+
+  /**
+   * Total DB deletion for a specialist bot (D-MB-9). Refuses primary bots.
+   * Caller must cancel active runs first and remove the verified PC workspace folder.
+   */
+  deleteBotCompletely(id: string): boolean {
+    const bot = this.getBot(id);
+    if (!bot) return false;
+    if (bot.is_primary === 1 || bot.slug === 'primary') {
+      throw new Error('cannot delete primary bot');
+    }
+    this.db.prepare('DELETE FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE bot_id = ?)').run(id);
+    this.db.prepare('DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE bot_id = ?)').run(id);
+    this.db.prepare('DELETE FROM run_classifications WHERE run_id IN (SELECT id FROM runs WHERE bot_id = ?)').run(id);
+    this.db
+      .prepare(
+        `DELETE FROM approvals WHERE run_id IN (SELECT id FROM runs WHERE bot_id = ?)
+         OR task_id IN (SELECT id FROM tasks WHERE bot_id = ?)`,
+      )
+      .run(id, id);
+    this.db.prepare('DELETE FROM waits WHERE task_id IN (SELECT id FROM tasks WHERE bot_id = ?)').run(id);
+    this.db.prepare('DELETE FROM routine_runs WHERE routine_id IN (SELECT id FROM routines WHERE bot_id = ?)').run(id);
+    this.db.prepare('DELETE FROM routines WHERE bot_id = ?').run(id);
+    this.db.prepare('DELETE FROM triggers WHERE bot_id = ?').run(id);
+    this.db.prepare('DELETE FROM runs WHERE bot_id = ?').run(id);
+    this.db.prepare('DELETE FROM tasks WHERE bot_id = ?').run(id);
+    this.db.prepare('DELETE FROM sessions WHERE bot_id = ?').run(id);
+    this.db.prepare('DELETE FROM memory WHERE bot_id = ?').run(id);
+    this.db.prepare('DELETE FROM skills WHERE bot_id = ?').run(id);
+    this.db.prepare('DELETE FROM playbooks WHERE bot_id = ?').run(id);
+    this.db.prepare("DELETE FROM rules WHERE scope = 'bot' AND bot_id = ?").run(id);
+    this.db.prepare('DELETE FROM bot_capabilities WHERE bot_id = ?').run(id);
+    this.db.prepare('DELETE FROM bots WHERE id = ?').run(id);
+    return true;
   }
 
   /** Per-bot disabled tool names (bots.disabled_tools_json, migration v5); always a list. */
@@ -388,17 +619,23 @@ export class Store {
       .all(botId);
   }
 
-  updateSession(id: string, patch: { zcodeSessionId?: string; title?: string; status?: string }): void {
+  updateSession(
+    id: string,
+    patch: { zcodeSessionId?: string; title?: string; status?: string; personaHash?: string | null },
+  ): void {
     const current = this.getSession(id);
     if (!current) return;
+    const nextPersonaHash =
+      patch.personaHash !== undefined ? patch.personaHash : current.persona_hash ?? null;
     this.db
       .prepare(
-        'UPDATE sessions SET zcode_session_id = ?, title = ?, status = ?, last_active_at = ? WHERE id = ?',
+        'UPDATE sessions SET zcode_session_id = ?, title = ?, status = ?, persona_hash = ?, last_active_at = ? WHERE id = ?',
       )
       .run(
         patch.zcodeSessionId ?? current.zcode_session_id ?? null,
         patch.title ?? current.title,
         patch.status ?? current.status,
+        nextPersonaHash,
         nowIso(),
         id,
       );
@@ -558,18 +795,55 @@ export class Store {
       .get(sessionId);
   }
 
+  /** Global single-run serialization (D-MB-11): any active run across all bots. */
+  findAnyActiveRun(): any {
+    return this.db
+      .prepare("SELECT * FROM runs WHERE status = 'running' ORDER BY started_at DESC LIMIT 1")
+      .get();
+  }
+
+  findActiveRunForBot(botId: string): any {
+    return this.db
+      .prepare("SELECT * FROM runs WHERE bot_id = ? AND status = 'running' ORDER BY started_at DESC LIMIT 1")
+      .get(botId);
+  }
+
   listQueuedMessages(sessionId: string): any[] {
     return this.db
       .prepare('SELECT * FROM messages WHERE session_id = ? AND queued = 1 ORDER BY created_at')
       .all(sessionId);
   }
 
+  /** Oldest queued sessions across all bots for FIFO drain after a global run ends. */
+  listQueuedSessionIds(): Array<{ session_id: string; bot_id: string }> {
+    return this.db
+      .prepare(
+        `SELECT m.session_id, s.bot_id, MIN(m.created_at) AS first_at
+         FROM messages m
+         JOIN sessions s ON s.id = m.session_id
+         WHERE m.queued = 1
+         GROUP BY m.session_id
+         ORDER BY first_at ASC`,
+      )
+      .all() as Array<{ session_id: string; bot_id: string }>;
+  }
+
   markQueuedMessagesDelivered(sessionId: string): void {
     this.db.prepare('UPDATE messages SET queued = 0 WHERE session_id = ? AND queued = 1').run(sessionId);
   }
 
-  /** Recent run events across all runs, newest first, for the Activity feed. */
-  recentRunEvents(limit = 160): any[] {
+  /** Recent run events across all runs (optionally scoped to one bot), newest first. */
+  recentRunEvents(limit = 160, botId?: string): any[] {
+    if (botId) {
+      return this.db
+        .prepare(
+          `SELECT re.run_id, re.seq, re.type, re.payload_json, re.created_at, r.session_id, r.bot_id, r.mode
+           FROM run_events re JOIN runs r ON r.id = re.run_id
+           WHERE re.type IN ('tool.use', 'tool.result', 'error') AND r.bot_id = ?
+           ORDER BY re.created_at DESC, re.id DESC LIMIT ?`,
+        )
+        .all(botId, limit);
+    }
     return this.db
       .prepare(
         `SELECT re.run_id, re.seq, re.type, re.payload_json, re.created_at, r.session_id, r.bot_id, r.mode
@@ -1343,6 +1617,14 @@ export class Store {
     const routine = this.getRoutine(id);
     if (routine?.trigger_id) {
       this.db.prepare('UPDATE triggers SET enabled = ? WHERE id = ?').run(enabled ? 1 : 0, routine.trigger_id);
+    }
+  }
+
+  setRoutineBot(id: string, botId: string): void {
+    this.db.prepare('UPDATE routines SET bot_id = ? WHERE id = ?').run(botId, id);
+    const routine = this.getRoutine(id);
+    if (routine?.trigger_id) {
+      this.db.prepare('UPDATE triggers SET bot_id = ? WHERE id = ?').run(botId, routine.trigger_id);
     }
   }
 

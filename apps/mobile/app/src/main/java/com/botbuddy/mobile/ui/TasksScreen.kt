@@ -3,6 +3,7 @@ package com.botbuddy.mobile.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -46,6 +48,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
+import com.botbuddy.mobile.data.BotSummaryUi
+import com.botbuddy.mobile.data.BotsStore
 import com.botbuddy.mobile.data.TaskKind
 import com.botbuddy.mobile.data.TaskSegment
 import com.botbuddy.mobile.data.TasksStore
@@ -53,6 +57,7 @@ import com.botbuddy.mobile.data.TasksTask
 import com.botbuddy.mobile.data.TimelineRow
 import com.botbuddy.mobile.data.TimelineRowKind
 import com.botbuddy.mobile.data.filterByKind
+import com.botbuddy.mobile.data.filterTasksByBot
 import com.botbuddy.mobile.data.formatToolDuration
 import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.segmentCounts
@@ -93,11 +98,14 @@ fun TasksScreen(
     pendingCount: Int = 0,
     onOpenDecisions: () -> Unit = {},
     onOpenRemote: () -> Unit = {},
+    botsStore: BotsStore? = null,
 ) {
     val tasks by tasksStore.tasks.collectAsState()
     val timelines by tasksStore.timelines.collectAsState()
     val activity by tasksStore.activity.collectAsState()
     val handbacks by tasksStore.handbacks.collectAsState()
+    val fallbackBots = remember { kotlinx.coroutines.flow.MutableStateFlow<List<BotSummaryUi>>(emptyList()) }
+    val bots by (botsStore?.bots ?: fallbackBots).collectAsState()
 
     var openTaskId by rememberSaveable { mutableStateOf("") }
     // TASK-06: the fetch failure is a state, not a swallowed exception — an unreachable
@@ -105,10 +113,10 @@ fun TasksScreen(
     var loadError by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var retryTrigger by remember { mutableIntStateOf(0) }
-    // F-31: the segment, the source filter and the open card survive a tab switch (and
-    // process restore) — "" is the null filter, "" is no open card.
+    // F-31: the segment, the source filter, bot filter and open card survive a tab switch.
     var segment by rememberSaveable { mutableStateOf(TaskSegment.ACTIVE.name) }
     var kindFilter by rememberSaveable { mutableStateOf("") }
+    var botFilter by rememberSaveable { mutableStateOf("") }
     // F-11: pull-to-refresh indicator state.
     var pullRefreshing by remember { mutableStateOf(false) }
     // Elapsed durations are presentation: a 30 s tick re-derives them without polling.
@@ -116,11 +124,12 @@ fun TasksScreen(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
-    val counts = remember(tasks) { segmentCounts(tasks) }
+    val botScopedTasks = remember(tasks, botFilter) { filterTasksByBot(tasks, botFilter) }
+    val counts = remember(botScopedTasks) { segmentCounts(botScopedTasks) }
     val segmentValue = remember(segment) { TaskSegment.valueOf(segment) }
     val kindFilterValue = remember(kindFilter) { kindFilter.takeIf { it.isNotEmpty() }?.let { TaskKind.valueOf(it) } }
-    val visible = remember(tasks, segmentValue, kindFilterValue) {
-        filterByKind(tasksInSegment(tasks, segmentValue), kindFilterValue)
+    val visible = remember(botScopedTasks, segmentValue, kindFilterValue) {
+        filterByKind(tasksInSegment(botScopedTasks, segmentValue), kindFilterValue)
     }
 
     /** Timelines for the live tasks plus the open one; the feed is shared across cards. */
@@ -183,6 +192,7 @@ fun TasksScreen(
         if (visible.none { it.id == focusId }) {
             segment = taskSegment(focusedTask).name
             if (kindFilterValue != null && taskKind(focusedTask) != kindFilterValue) kindFilter = ""
+            if (botFilter.isNotBlank() && focusedTask.botId != botFilter) botFilter = ""
         }
         val index = visible.indexOfFirst { it.id == focusId }
         if (index >= 0) listState.animateScrollToItem(index)
@@ -252,9 +262,32 @@ fun TasksScreen(
             modifier = Modifier.padding(top = 4.dp),
         ) {
             SegmentChip("All", counts.total, kindFilterValue == null) { kindFilter = "" }
-            SegmentChip("Chats", counts.total - countKind(tasks, TaskKind.ROUTINE) - countKind(tasks, TaskKind.CODING), kindFilterValue == TaskKind.CHAT) { kindFilter = TaskKind.CHAT.name }
-            SegmentChip("Routines", countKind(tasks, TaskKind.ROUTINE), kindFilterValue == TaskKind.ROUTINE) { kindFilter = TaskKind.ROUTINE.name }
-            SegmentChip("Coding", countKind(tasks, TaskKind.CODING), kindFilterValue == TaskKind.CODING) { kindFilter = TaskKind.CODING.name }
+            SegmentChip("Chats", counts.total - countKind(botScopedTasks, TaskKind.ROUTINE) - countKind(botScopedTasks, TaskKind.CODING), kindFilterValue == TaskKind.CHAT) { kindFilter = TaskKind.CHAT.name }
+            SegmentChip("Routines", countKind(botScopedTasks, TaskKind.ROUTINE), kindFilterValue == TaskKind.ROUTINE) { kindFilter = TaskKind.ROUTINE.name }
+            SegmentChip("Coding", countKind(botScopedTasks, TaskKind.CODING), kindFilterValue == TaskKind.CODING) { kindFilter = TaskKind.CODING.name }
+        }
+        // Horizontal bot filter chips (D-MB-11): All + each bot.
+        if (bots.size > 1) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp)
+                    .horizontalScroll(rememberScrollState()),
+            ) {
+                FilterChip(
+                    selected = botFilter.isBlank(),
+                    onClick = { botFilter = "" },
+                    label = { Text("All bots", style = MaterialTheme.typography.labelSmall) },
+                )
+                for (bot in bots) {
+                    FilterChip(
+                        selected = botFilter == bot.id,
+                        onClick = { botFilter = bot.id },
+                        label = { Text(bot.name, style = MaterialTheme.typography.labelSmall) },
+                    )
+                }
+            }
         }
 
         when {
@@ -304,6 +337,8 @@ fun TasksScreen(
                 items(visible, key = { it.id }) { task ->
                     TaskCard(
                         task = task,
+                        api = api,
+                        bots = bots,
                         tickMs = tickMs,
                         focused = focusId != null && task.id == focusId,
                         expanded = openTaskId == task.id,
@@ -363,6 +398,8 @@ private fun pendingOwnerWait(timeline: JSONObject?): JSONObject? {
 @Composable
 private fun TaskCard(
     task: TasksTask,
+    api: ApiClient,
+    bots: List<BotSummaryUi>,
     tickMs: Long,
     focused: Boolean,
     expanded: Boolean,
@@ -420,17 +457,34 @@ private fun TaskCard(
                     Text(durationText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            // Source line: the filter chips' meaning, restated per card.
+            // Source line + bot badge (D-MB-11).
             val kind = taskKind(task)
-            Text(
-                when (kind) {
-                    TaskKind.ROUTINE -> "Routine"
-                    TaskKind.CODING -> "Coding"
-                    TaskKind.CHAT -> "Chat"
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            val taskBot = bots.firstOrNull { it.id == task.botId }
+            val taskBotName = task.botName.ifBlank { taskBot?.name.orEmpty() }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(top = 4.dp),
+            ) {
+                Text(
+                    when (kind) {
+                        TaskKind.ROUTINE -> "Routine"
+                        TaskKind.CODING -> "Coding"
+                        TaskKind.CHAT -> "Chat"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (taskBotName.isNotBlank()) {
+                    BotBadge(
+                        botName = taskBotName,
+                        api = api,
+                        bot = taskBot,
+                        botId = task.botId,
+                        avatarUpdatedAt = task.botAvatarUpdatedAt,
+                    )
+                }
+            }
             if (expanded) {
                 Spacer(Modifier.height(8.dp))
                 // F-41: the goal is omitted when it only repeats the title.

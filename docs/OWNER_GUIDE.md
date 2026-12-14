@@ -272,3 +272,63 @@ After a rebuild, copy the new APK to `Documents\Bot Buddy\apks\` on the laptop n
 `botbuddy-<versionCode>-<versionName>.apk` (e.g. `botbuddy-3-0.3.0.apk`). The phone's
 **Laptop ▸ Check for update** finds it over Tailscale and installs it (the app
 downloads, then Android's installer takes over — confirm the prompt).
+
+## 9. Specialized bots (added v1.5.0)
+
+Bot Buddy is no longer just Buddy. **Bot Buddy stays your all-purpose teammate** — pinned
+first, with fixed built-in defaults and impossible to delete — and you can add as many
+**specialist bots** as you like, on the desktop and on the phone.
+
+**The front page is now Bot Inventory.** Desktop opens on the **Bots** tab; the phone's
+bottom bar is **Bots · Chat · Tasks · Hub** and lands on Bots. Buddy sits in the larger
+hero card at the top; your specialists sit below, sorted by most recent activity, with a
+search box. Each card shows the bot's mascot, a live status dot / **Needs you** badge, and
+its latest chat (title, message count, "3 h ago"). Tapping a card opens that bot's latest
+conversation; **+ New chat** starts a fresh one for that bot.
+
+**Creating one — the AI setup wizard.** Tap **+ New bot**, tell it what the bot is for in
+your own words (the "pitch"), and pick a model — every bot has its own explicit model.
+The wizard may ask two to four short clarifying questions (all skippable); answer or skip,
+then it drafts a name, slug, tagline, `personality.md` and `purpose.md`, and recommends
+tool permissions you can adjust. Next it draws a **custom mascot with ArtCraft PhotoCraft**
+over the base Bot Buddy template (theme-appropriate accessories and props), with
+**Approve / Regenerate / Tweak / Skip**. Review everything, then create — the bot gets its
+own PC folder and is ready to chat. You can regenerate the mascot later from the bot's
+settings; **Skip** keeps the default Buddy look for that bot.
+
+> **Privacy note:** during the AI wizard your pitch, any clarifying answers you type, the
+> chosen name, and the drafted/edited personality and purpose text are sent to the model
+> provider configured in ZCode — that is how the bot drafts them. Provider keys never leave
+> the laptop, and nothing about the new bot is sent anywhere else. Mascot generation runs
+> through the local ArtCraft PhotoCraft app.
+
+**Editing personality and purpose — in the app or in Notepad.** Each specialist lives in
+`Documents\Bot Buddy\Bots\<slug>\` (the desktop's wizard can point one at another folder;
+the phone always uses that location). The bot's settings screen lets you edit
+`personality.md` and `purpose.md` — or open the folder (**Open folder**) and edit them in
+Notepad or VS Code. **The files are the source of truth:** a save on disk shows up in the
+app immediately and is picked up on the bot's next message (in an ongoing chat it gets a
+short "Updated bot instructions" note instead of a full restart). Buddy itself keeps its
+built-in defaults — the app refuses to edit `.md` files on the primary bot.
+
+**Giving it material and getting work back.** Drop reference documents, spreadsheets or
+notes into the bot's **`files/`** folder — from the settings screen's upload button or in
+Explorer (the phone can upload and download too). Ask the bot to read them; it looks in
+`files/` first. Anything it produces lands in **`outputs/`** (plus the normal Office folder
+for ArtCraft documents), so deliverables are easy to find and download from either device.
+
+**One bot per job.** Routines have a bot picker when you create or edit them, and starting
+a coding run lets you choose the bot that runs it — so "08:00 inbox triage" can belong to
+your email specialist and a repo task to your coding specialist. Approvals, Tasks, Activity
+and notifications carry the bot's name and mascot. Per-bot memory and chat history are
+private; the approval policy, rules and vault are shared across all bots, and every bot
+still has full laptop access when a task calls for it. There is no bot-to-bot delegation —
+each one works for you directly.
+
+**Deleting a specialist is permanent — read this first.** *Delete bot* (desktop or phone)
+cancels anything that bot is running and removes **its whole world**: every chat and
+message, its tasks, runs and routine history, its routines, its memory, and its PC folder
+including `files/`, `outputs/` and any custom mascot. There is no undo and no recycle bin.
+The confirmation tells you this; download anything you want to keep from `outputs/` first.
+Bot Buddy itself cannot be deleted.
+

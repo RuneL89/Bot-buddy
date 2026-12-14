@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class SessionUi(val id: String, val title: String, val lastActiveAt: String)
+data class SessionUi(val id: String, val title: String, val lastActiveAt: String, val botId: String = "")
 
 data class ChatMessageUi(
     val id: String,
@@ -582,6 +582,7 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
                 id = row.optText("id"),
                 title = row.optText("title"),
                 lastActiveAt = row.optText("last_active_at"),
+                botId = row.optText("bot_id"),
             )
         }
     }

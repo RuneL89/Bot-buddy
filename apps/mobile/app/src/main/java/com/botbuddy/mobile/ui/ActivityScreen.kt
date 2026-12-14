@@ -2,6 +2,7 @@ package com.botbuddy.mobile.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,9 +14,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -24,6 +27,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +46,8 @@ import com.botbuddy.mobile.data.ActivityGroup
 import com.botbuddy.mobile.data.ActivityStatus
 import com.botbuddy.mobile.data.ActivityStore
 import com.botbuddy.mobile.data.ApiClient
+import com.botbuddy.mobile.data.BotSummaryUi
+import com.botbuddy.mobile.data.BotsStore
 import com.botbuddy.mobile.data.ConnectionStore
 import com.botbuddy.mobile.data.activityRelativeTime
 import com.botbuddy.mobile.data.formatToolDuration
@@ -68,8 +74,12 @@ fun ActivityScreen(
     pendingCount: Int = 0,
     onOpenDecisions: () -> Unit = {},
     onBack: () -> Unit = {},
+    botsStore: BotsStore? = null,
 ) {
     val items by activity.items.collectAsState()
+    val fallbackBots = remember { kotlinx.coroutines.flow.MutableStateFlow<List<BotSummaryUi>>(emptyList()) }
+    val bots by (botsStore?.bots ?: fallbackBots).collectAsState()
+    var botFilter by rememberSaveable { mutableStateOf("") }
     // taskIds: "details" toggles per entry — a set so several can be open at once.
     var expandedKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var nowMs by remember { androidx.compose.runtime.mutableLongStateOf(System.currentTimeMillis()) }
@@ -100,16 +110,41 @@ fun ActivityScreen(
     LaunchedEffect(linkLive) { if (linkLive) refresh() }
 
     // Grouping is pure (JVM-tested): run cards newest-first, standalone rows merged in.
-    val groups = remember(items) { groupActivityByRun(items) }
+    val filteredItems = remember(items, botFilter) {
+        if (botFilter.isBlank()) items else items.filter { it.botId == botFilter }
+    }
+    val groups = remember(filteredItems) { groupActivityByRun(filteredItems) }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         // Shared shell header (sprint 8) — Activity is a Hub sub-screen now, still full-screen.
         ShellTopBar(title = "Activity", linkLive = linkLive, pendingCount = pendingCount, onOpenDecisions = onOpenDecisions, onBack = onBack)
         Text(
-            "What Buddy did on the laptop",
+            "What your bots did on the laptop",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        if (bots.size > 1) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
+                    .horizontalScroll(rememberScrollState()),
+            ) {
+                FilterChip(
+                    selected = botFilter.isBlank(),
+                    onClick = { botFilter = "" },
+                    label = { Text("All", style = MaterialTheme.typography.labelSmall) },
+                )
+                for (bot in bots) {
+                    FilterChip(
+                        selected = botFilter == bot.id,
+                        onClick = { botFilter = bot.id },
+                        label = { Text(bot.name, style = MaterialTheme.typography.labelSmall) },
+                    )
+                }
+            }
+        }
         Spacer(Modifier.height(10.dp))
         when {
             loadError != null -> {
@@ -144,6 +179,7 @@ fun ActivityScreen(
                     ActivityGroupCard(
                         group = group,
                         api = api,
+                        bots = bots,
                         nowMs = nowMs,
                         expandedKeys = expandedKeys,
                         onToggle = { key ->
@@ -160,18 +196,42 @@ fun ActivityScreen(
 private fun ActivityGroupCard(
     group: ActivityGroup,
     api: ApiClient,
+    bots: List<BotSummaryUi>,
     nowMs: Long,
     expandedKeys: Set<String>,
     onToggle: (String) -> Unit,
 ) {
+    val firstBotItem = group.entries.firstOrNull { it.item.botName.isNotBlank() || it.item.botId.isNotBlank() }?.item
+    val groupBot = firstBotItem?.let { item -> bots.firstOrNull { it.id == item.botId } }
+    val groupBotName = firstBotItem?.botName?.ifBlank { groupBot?.name.orEmpty() }.orEmpty()
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (group.isRun) {
-                Text(
-                    group.label,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            if (group.isRun || groupBotName.isNotBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    if (group.isRun) {
+                        Text(
+                            group.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    if (groupBotName.isNotBlank()) {
+                        BotBadge(
+                            botName = groupBotName,
+                            api = api,
+                            bot = groupBot,
+                            botId = firstBotItem?.botId.orEmpty(),
+                            avatarUpdatedAt = firstBotItem?.botAvatarUpdatedAt.orEmpty(),
+                        )
+                    }
+                }
             }
             for (entry in group.entries) {
                 ActivityRow(entry, api, nowMs, expanded = entryKey(entry) in expandedKeys, onTap = { onToggle(entryKey(entry)) })

@@ -23,6 +23,10 @@ data class ActivityUi(
      * the tool and its arguments, never raw JSON.
      */
     val summary: String = "",
+    /** Multi-bot attribution (HW-27 / D-MB-11). */
+    val botId: String = "",
+    val botName: String = "",
+    val botAvatarUpdatedAt: String = "",
 )
 
 /**
@@ -50,6 +54,9 @@ class ActivityStore {
                 args = row.optText("args"),
                 // F-18: the laptop speaks first — a one-line summary per stored row.
                 summary = row.optText("summary"),
+                botId = row.optText("botId"),
+                botName = row.optText("botName"),
+                botAvatarUpdatedAt = row.optText("botAvatarUpdatedAt"),
             )
         }
     }
@@ -58,6 +65,8 @@ class ActivityStore {
         val type = payload.optText("type")
         val now = java.time.Instant.now().toString()
         val tool = payload.optText("name")
+        val botId = payload.optText("botId")
+        val botName = payload.optText("botName")
         val item = when (type) {
             "tool.use" -> ActivityUi(
                 ts = now,
@@ -69,6 +78,8 @@ class ActivityStore {
                 runId = payload.optText("runId"),
                 tool = tool,
                 args = payload.optJSONObject("input")?.toString() ?: "",
+                botId = botId,
+                botName = botName,
             )
             "tool.result" -> {
                 val rawSummary = payload.optText("summary").take(240)
@@ -83,9 +94,21 @@ class ActivityStore {
                     tool = tool,
                     // Live rows carry the same guard as REST rows: a JSON blob is not words.
                     summary = if (isJsonLooking(rawSummary)) "" else rawSummary,
+                    botId = botId,
+                    botName = botName,
                 )
             }
-            "error" -> ActivityUi(now, "error", "Run error", payload.optText("message").take(240), false, "", runId = payload.optText("runId"))
+            "error" -> ActivityUi(
+                now,
+                "error",
+                "Run error",
+                payload.optText("message").take(240),
+                false,
+                "",
+                runId = payload.optText("runId"),
+                botId = botId,
+                botName = botName,
+            )
             else -> return
         }
         items.value = (listOf(item) + items.value).take(150)

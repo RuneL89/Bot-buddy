@@ -28,7 +28,13 @@ class ApiClient(private val store: ConnectionStore) {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    /** OkHttp with the device auth headers, for image loaders (screenshots, previews). */
+    /** Longer timeout for AI wizard drafting and PhotoCraft mascot generation (host allows up to 240 s). */
+    private val longClient: OkHttpClient = client.newBuilder()
+        .readTimeout(300, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    /** OkHttp with the device auth headers, for image loaders (screenshots, previews, bot avatars). */
     val imageClient: OkHttpClient = client.newBuilder().addInterceptor { chain ->
         chain.proceed(
             chain.request().newBuilder()
@@ -40,10 +46,34 @@ class ApiClient(private val store: ConnectionStore) {
 
     fun screenshotUrl(file: String): String = "$baseUrl/screenshots/$file"
 
+    /** Authenticated URL for a bot's custom PNG avatar, cache-busted by [avatarUpdatedAt]. */
+    fun botAvatarUrl(botId: String, avatarUpdatedAt: String = ""): String {
+        val suffix = if (avatarUpdatedAt.isNotBlank()) {
+            "?v=${java.net.URLEncoder.encode(avatarUpdatedAt, "UTF-8")}"
+        } else {
+            ""
+        }
+        return "$baseUrl/bots/$botId/avatar$suffix"
+    }
+
+    /** Resolve a host-relative path (such as `/bots/wizard/mascot/<jobId>`) against [baseUrl]. */
+    fun resolveUrl(path: String): String = when {
+        path.startsWith("http://") || path.startsWith("https://") -> path
+        path.startsWith("/") -> "$baseUrl$path"
+        else -> "$baseUrl/$path"
+    }
+
     private val baseUrl: String get() = store.baseUrl
 
     /** Synchronous request returning the raw body; call from Dispatchers.IO. */
-    fun request(path: String, method: String = "GET", body: JSONObject? = null): String {
+    fun request(path: String, method: String = "GET", body: JSONObject? = null): String =
+        executeJson(client, path, method, body)
+
+    /** Long-timeout synchronous request for wizard LLM calls and mascot generation. */
+    fun requestLong(path: String, method: String = "GET", body: JSONObject? = null): String =
+        executeJson(longClient, path, method, body)
+
+    private fun executeJson(http: OkHttpClient, path: String, method: String, body: JSONObject?): String {
         val builder = Request.Builder()
             .url(store.baseUrl + path)
             .header("Authorization", "Bearer ${store.token}")
@@ -53,7 +83,7 @@ class ApiClient(private val store: ConnectionStore) {
             "DELETE" -> builder.delete()
             else -> builder.method(method.uppercase(), (body?.toString() ?: "{}").toRequestBody(json))
         }
-        client.newCall(builder.build()).execute().use { response ->
+        http.newCall(builder.build()).execute().use { response ->
             val text = response.body?.string() ?: ""
             if (!response.isSuccessful) {
                 val message = runCatching { JSONObject(text).optText("error") }.getOrNull()
@@ -131,13 +161,70 @@ class ApiClient(private val store: ConnectionStore) {
         }
     }
 
+    /** Multipart streaming upload straight into a bot's `files/` folder (`POST /bots/:id/files`). */
+    fun uploadBotFileStreaming(
+        botId: String,
+        fileName: String,
+        sizeBytes: Long,
+        openStream: () -> java.io.InputStream?,
+    ): JSONObject {
+        val part = object : okhttp3.RequestBody() {
+            override fun contentType(): okhttp3.MediaType = "application/octet-stream".toMediaType()
+            override fun contentLength(): Long = if (sizeBytes > 0L) sizeBytes else -1L
+            override fun writeTo(sink: okio.BufferedSink) {
+                val source = openStream() ?: throw IOException("could not reopen the picked file")
+                source.use { input -> sink.writeAll(input.source()) }
+            }
+        }
+        val body = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", fileName, part)
+            .build()
+        val request = Request.Builder()
+            .url(store.baseUrl + "/bots/$botId/files")
+            .header("Authorization", "Bearer ${store.token}")
+            .header("X-BB-Device", store.deviceId)
+            .post(body)
+            .build()
+        longClient.newCall(request).execute().use { response ->
+            val text = response.body?.string() ?: ""
+            if (!response.isSuccessful) {
+                val message = runCatching { JSONObject(text).optText("error") }.getOrNull()
+                throw ApiException(message?.ifEmpty { null } ?: "upload failed HTTP ${response.code}", response.code)
+            }
+            return JSONObject(text)
+        }
+    }
+
+    /** Fetch a file inside a bot's `files/` or `outputs/` workspace subfolder. */
+    fun downloadBotFileBytes(botId: String, folder: String, name: String): ByteArray {
+        val f = java.net.URLEncoder.encode(folder, "UTF-8")
+        val n = java.net.URLEncoder.encode(name, "UTF-8")
+        val request = Request.Builder()
+            .url(store.baseUrl + "/bots/$botId/files/download?folder=$f&name=$n")
+            .header("Authorization", "Bearer ${store.token}")
+            .header("X-BB-Device", store.deviceId)
+            .get()
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                val text = response.body?.string() ?: ""
+                val message = runCatching { JSONObject(text).optText("error") }.getOrNull()
+                throw ApiException(message?.ifEmpty { null } ?: "HTTP ${response.code}", response.code)
+            }
+            return response.body?.bytes() ?: ByteArray(0)
+        }
+    }
+
     /** Fetch a bot-produced file (root-bounded on the laptop). Throws with server message on refusal. */
-    fun readBytes(path: String): ByteArray {
+    fun readBytes(path: String, botId: String = ""): ByteArray {
+        val payload = JSONObject().put("path", path)
+        if (botId.isNotBlank()) payload.put("botId", botId)
         val request = Request.Builder()
             .url(store.baseUrl + "/files/read")
             .header("Authorization", "Bearer ${store.token}")
             .header("X-BB-Device", store.deviceId)
-            .post(JSONObject().put("path", path).toString().toRequestBody(json))
+            .post(payload.toString().toRequestBody(json))
             .build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {

@@ -40,6 +40,8 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="botbuddy" android:host="approval" />
                 <data android:scheme="botbuddy" android:host="vault" />
+                <data android:scheme="botbuddy" android:host="bot" />
+                <data android:scheme="botbuddy" android:host="bots" />
             </intent-filter>
             <!-- Long-press app icon: 1-tap entry points (product decision: app shortcuts only). -->
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />

@@ -55,6 +55,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -101,6 +102,8 @@ import com.botbuddy.mobile.data.AttachmentState
 import com.botbuddy.mobile.data.mentionedPaths
 import com.botbuddy.mobile.data.ApprovalUi
 import com.botbuddy.mobile.data.ApprovalsStore
+import com.botbuddy.mobile.data.BotSummaryUi
+import com.botbuddy.mobile.data.BotsStore
 import com.botbuddy.mobile.data.ChatMessageUi
 import com.botbuddy.mobile.data.ChatNotice
 import com.botbuddy.mobile.data.ChatStore
@@ -237,6 +240,9 @@ fun ChatScreen(
     vaultRequests: VaultRequestsStore,
     onToast: (String) -> Unit,
     onOpenApprovals: () -> Unit,
+    botsStore: BotsStore? = null,
+    onOpenBots: () -> Unit = {},
+    onOpenBotSettings: (String) -> Unit = {},
 ) {
     val messages by chat.messages.collectAsState()
     val sessions by chat.sessions.collectAsState()
@@ -269,8 +275,17 @@ fun ChatScreen(
     // F-31: the choice survives a tab switch (the screen is inside the SaveableStateProvider).
     var elevated by rememberSaveable { mutableStateOf(false) }
     var permissionOpen by remember { mutableStateOf(false) }
-    // R3-07 bot switcher: every bot the laptop lists; the choice lives in ConnectionStore.
-    var bots by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    // Multi-bot state (MB-2): observe the shared BotsStore so switching bots from the
+    // front-page inventory, deep link, or drawer updates avatar, title, welcome & sends immediately.
+    val fallbackBots = remember { kotlinx.coroutines.flow.MutableStateFlow<List<BotSummaryUi>>(emptyList()) }
+    val fallbackActiveBot = remember { kotlinx.coroutines.flow.MutableStateFlow(store.activeBotId) }
+    val botSummaries by (botsStore?.bots ?: fallbackBots).collectAsState()
+    val reactiveBotId by (botsStore?.activeBotId ?: fallbackActiveBot).collectAsState()
+    val currentBotId = reactiveBotId.ifBlank { store.activeBotId }.ifBlank { botSummaries.firstOrNull()?.id.orEmpty() }
+    val activeBot = remember(botSummaries, currentBotId) {
+        botSummaries.firstOrNull { it.id == currentBotId } ?: botSummaries.firstOrNull()
+    }
+    val activeBotName = activeBot?.name?.ifBlank { null } ?: "Buddy"
     var modelsError by remember { mutableStateOf("") }
     var modelsOpen by remember { mutableStateOf(false) }
     var sessionsOpen by remember { mutableStateOf(false) }
@@ -553,27 +568,44 @@ fun ChatScreen(
     }
 
     /**
-     * R3-07: load the bot list and the active bot's sessions. The stored choice wins when
-     * the bot still exists; otherwise (fresh pairing, bot removed) the laptop's first bot
-     * is adopted and remembered — sessions stay filtered by botId exactly as before.
+     * R3-07 / MB-2: load the enriched bot list and the active bot's sessions. The stored
+     * choice wins when the bot still exists; otherwise (fresh pairing, bot removed) the
+     * laptop's first bot is adopted and remembered — sessions stay filtered by botId.
      */
     fun refreshBotsAndSessions() {
         scope.launch {
             runCatching {
                 withContext(Dispatchers.IO) {
-                    val array = JSONArray(api.request("/bots"))
-                    bots = (0 until array.length()).map { array.getJSONObject(it) }
-                    val ids = bots.map { it.optText("id") }.filter { it.isNotBlank() }
+                    val list = if (botsStore != null) {
+                        botsStore.refresh(api)
+                    } else {
+                        val parsed = com.botbuddy.mobile.data.parseBotSummaries(api.request("/bots"))
+                        fallbackBots.value = parsed
+                        parsed
+                    }
+                    val ids = list.map { it.id }.filter { it.isNotBlank() }
                     val active = resolveActiveBotId(ids, store.activeBotId)
-                    if (active.isNotEmpty()) store.activeBotId = active
-                    if (active.isNotEmpty()) chat.loadSessions(api.request("/sessions?botId=$active"))
+                    if (active.isNotEmpty()) {
+                        store.activeBotId = active
+                        if (botsStore != null) botsStore.setActiveBotId(active) else fallbackActiveBot.value = active
+                        chat.loadSessions(api.request("/sessions?botId=$active"))
+                    }
                 }
             }
         }
     }
 
-    // The drawer needs the list on first composition too, not only after the first run.
+    // The drawer needs the list on first composition too, and whenever the active bot changes.
     LaunchedEffect(Unit) { refreshBotsAndSessions() }
+    LaunchedEffect(currentBotId) {
+        if (currentBotId.isNotEmpty()) {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    chat.loadSessions(api.request("/sessions?botId=$currentBotId"))
+                }
+            }
+        }
+    }
 
     // The laptop owns message truth; refresh whenever a run ends (and on entry).
     LaunchedEffect(running) {
@@ -598,8 +630,25 @@ fun ChatScreen(
         }
     }
 
+    // Sync activeBotId when opening any session whose bot_id is known (sessions list or bot summaries).
+    LaunchedEffect(sessionId, sessions, botSummaries) {
+        if (sessionId.isBlank()) return@LaunchedEffect
+        val ownerBotId = sessions.firstOrNull { it.id == sessionId }?.botId?.ifBlank { null }
+            ?: botSummaries.firstOrNull { it.lastChat?.sessionId == sessionId }?.id
+        if (!ownerBotId.isNullOrBlank() && ownerBotId != store.activeBotId) {
+            store.activeBotId = ownerBotId
+            if (botsStore != null) botsStore.setActiveBotId(ownerBotId) else fallbackActiveBot.value = ownerBotId
+        }
+    }
+
     fun openSession(id: String) {
         follow = true
+        val ownerBotId = sessions.firstOrNull { it.id == id }?.botId?.ifBlank { null }
+            ?: botSummaries.firstOrNull { it.lastChat?.sessionId == id }?.id
+        if (!ownerBotId.isNullOrBlank()) {
+            store.activeBotId = ownerBotId
+            if (botsStore != null) botsStore.setActiveBotId(ownerBotId) else fallbackActiveBot.value = ownerBotId
+        }
         scope.launch {
             runCatching {
                 withContext(Dispatchers.IO) { chat.loadMessages(id, api.request("/messages?sessionId=$id")) }
@@ -664,7 +713,20 @@ fun ChatScreen(
     fun postMessage(text: String, interrupt: Boolean, sendSession: String) {
         scope.launch {
             try {
-                val body = JSONObject().put("text", text)
+                val sendBotId = currentBotId
+                    .ifBlank { store.activeBotId }
+                    .ifBlank { botSummaries.firstOrNull()?.id.orEmpty() }
+                if (sendBotId.isEmpty()) {
+                    runs.onSendAbandoned(sendSession)
+                    chat.onSendFailed("Bots are still loading — reconnect and tap to retry")
+                    onToast("Bots are still loading from your laptop — please wait a moment and retry")
+                    refreshBotsAndSessions()
+                    return@launch
+                }
+                val body = JSONObject()
+                    .put("text", text)
+                    // CRITICAL (MB-2): always send botId so specialist chats never fall back to primary.
+                    .put("botId", sendBotId)
                 if (sendSession.isNotEmpty()) body.put("sessionId", sendSession)
                 if (modelRef.isNotEmpty()) body.put("model", modelRef)
                 if (interrupt) body.put("interrupt", true)
@@ -687,14 +749,32 @@ fun ChatScreen(
                 val queued = result.optBoolean("queued")
                 chat.onPosted(queued)
                 if (queued) {
-                    // The host parked the message behind the active run — no run starts
-                    // here, so the card's acknowledged placeholder must not linger.
+                    // The host parked the message behind the active run (same bot or another
+                    // bot under D-MB-11 global serialization) — clear the acknowledged card
+                    // and adopt the newly created session so the queued bubble confirms.
                     runs.onSendAbandoned(sendSession)
+                    val queuedSession = result.optText("sessionId").ifEmpty { sendSession }
+                    if (queuedSession.isNotEmpty()) {
+                        chat.selectSession(queuedSession)
+                        runCatching {
+                            withContext(Dispatchers.IO) {
+                                chat.loadMessages(queuedSession, api.request("/messages?sessionId=$queuedSession"))
+                            }
+                        }
+                    }
+                    val otherBotId = result.optText("activeBotId")
+                    val otherBotName = result.optText("activeBotName")
+                    val behindAnotherBot = otherBotId.isNotBlank() && otherBotId != sendBotId && otherBotName.isNotBlank()
                     if (wasElevated) {
-                        // Honesty over silence: the chip's grant never reached a run.
-                        onToast("Queued — full access wasn't applied; no run started")
+                        onToast(
+                            if (behindAnotherBot) "Queued behind $otherBotName — full access wasn't applied"
+                            else "Queued — full access wasn't applied; no run started",
+                        )
                     } else {
-                        onToast("Queued — Buddy answers after the current step")
+                        onToast(
+                            if (behindAnotherBot) "Queued — $activeBotName starts after $otherBotName finishes"
+                            else "Queued — $activeBotName answers after the current step",
+                        )
                     }
                     elevated = false
                 } else {
@@ -756,9 +836,11 @@ fun ChatScreen(
         }
     }
 
-    /** R3-07: switch the bot the phone drives — restart on a blank chat for that bot. */
+    /** R3-07 / MB-2: switch the bot the phone drives — reset composer override and open a fresh chat. */
     fun switchBot(id: String) {
         store.activeBotId = id
+        if (botsStore != null) botsStore.setActiveBotId(id) else fallbackActiveBot.value = id
+        chat.modelRef.value = ""
         chat.newChat()
         follow = true
         refreshBotsAndSessions()
@@ -853,12 +935,37 @@ fun ChatScreen(
         // F-05: the session bar has NO Stop any more — the run card owns Stop (one visible
         // control, one meaning); the ⋮ entry keeps the global pause meaning.
         val view = LocalView.current
-        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            BuddyMascot(mood = liveMood, size = 20.dp, animated = false)
+        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            BotAvatar(
+                api = api,
+                bot = activeBot,
+                mood = liveMood,
+                size = 28.dp,
+                animated = false,
+                contentDescription = "Current bot: $activeBotName. Open all bots",
+                onClick = onOpenBots,
+            )
             Spacer(Modifier.width(8.dp))
-            TextButton(onClick = { sessionsOpen = true }, modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { sessionsOpen = true }
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                    .semantics {
+                        contentDescription = "$activeBotName · ${sessions.firstOrNull { it.id == sessionId }?.title?.ifBlank { "This chat" } ?: "New chat"}. Opens chats drawer"
+                    },
+            ) {
+                Text(
+                    activeBotName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                )
                 Text(
                     (sessions.firstOrNull { it.id == sessionId }?.title?.ifBlank { "This chat" } ?: "New chat") + " ⌄",
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
@@ -878,12 +985,41 @@ fun ChatScreen(
             // F-30: unfinished runs in ANY chat — the pill's tap lands on Tasks.
             val (runningCount, onOpenTasks) = LocalRunningRuns.current
             RunningPill(runningCount, onOpenTasks)
+            if (currentBotId.isNotEmpty()) {
+                IconButton(
+                    onClick = { onOpenBotSettings(currentBotId) },
+                    modifier = Modifier.size(44.dp).semantics { contentDescription = "$activeBotName settings" },
+                ) {
+                    Icon(
+                        Icons.Default.Settings,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
             Box {
                 IconButton(
                     onClick = { pauseMenuOpen = true },
-                    modifier = Modifier.size(48.dp).semantics { contentDescription = "More options" },
+                    modifier = Modifier.size(44.dp).semantics { contentDescription = "More options" },
                 ) { Text("⋮") }
                 DropdownMenu(expanded = pauseMenuOpen, onDismissRequest = { pauseMenuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("All bots") },
+                        onClick = {
+                            pauseMenuOpen = false
+                            onOpenBots()
+                        },
+                    )
+                    if (currentBotId.isNotEmpty()) {
+                        DropdownMenuItem(
+                            text = { Text("Bot settings") },
+                            onClick = {
+                                pauseMenuOpen = false
+                                onOpenBotSettings(currentBotId)
+                            },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Pause all Buddy's work") },
                         onClick = {
@@ -901,10 +1037,12 @@ fun ChatScreen(
             // 16 dp between transcript items; groups space their own segments at 4 dp.
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // Welcome (CHAT-10): mascot, greeting, capability line, suggestions, recent chats.
+            // Welcome (CHAT-10 / MB-2): bot-specific mascot, name, tagline, suggestions, recent chats.
             if (showWelcome) {
                 item(key = "welcome") {
                     WelcomeBlock(
+                        api = api,
+                        activeBot = activeBot,
                         sessions = sessions,
                         linkLive = conn.live,
                         // Desktop parity: a suggestion FILLS the composer, it does not send —
@@ -931,6 +1069,7 @@ fun ChatScreen(
                         val thinkingBuffer = thinkingBuffers[item.runId].orEmpty()
                         AssistantGroupRow(
                             group = item,
+                            activeBot = activeBot,
                             mood = if (live) liveMood else Mood.IDLE,
                             // When Buddy's spoken alert line is up, THAT avatar carries the
                             // entrance bounce — otherwise the group avatar and the line's
@@ -1018,6 +1157,7 @@ fun ChatScreen(
                         // host queues behind the current step (plan §4.2).
                         onAskProgress = { sendText("Give me a progress summary", interrupt = false) },
                         onOpenAlert = onOpenApprovals,
+                        activeBot = activeBot,
                     )
                 }
             }
@@ -1050,13 +1190,16 @@ fun ChatScreen(
         // blocked on a decision never looks hung. `details ▸` opens the full decision
         // sheet (every pending card, full facts, raw arguments, always-flow).
         if (sessionCards.isNotEmpty()) {
+            val topCard = sessionCards.first()
             CompactApprovalCard(
-                approval = sessionCards.first(),
+                approval = topCard,
                 enabled = !decidingChat,
                 nowMs = approvalNowMs,
-                onAllow = { decideFromChat(sessionCards.first().id, "allow") },
-                onDeny = { decideFromChat(sessionCards.first().id, "deny") },
+                onAllow = { decideFromChat(topCard.id, "allow") },
+                onDeny = { decideFromChat(topCard.id, "deny") },
                 onDetails = { decisionsOpen = true },
+                api = api,
+                bot = botSummaries.firstOrNull { it.id == topCard.botId } ?: activeBot,
             )
         }
 
@@ -1170,7 +1313,7 @@ fun ChatScreen(
                         // the transcript end when the run finished.
                         placeholder = {
                             Text(
-                                if (running) "Queue a message…" else "Message Buddy…",
+                                if (running) "Queue a message…" else "Message $activeBotName…",
                                 maxLines = 1,
                                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                             )
@@ -1309,18 +1452,17 @@ fun ChatScreen(
         }
 
         previewPath?.let { path ->
-            FilePreviewDialog(path = path, api = api, onDismiss = { previewPath = null })
+            FilePreviewDialog(path = path, api = api, onDismiss = { previewPath = null }, botId = currentBotId)
         }
 
         // Chats drawer (R1-05, SESS-01): search + date groups + relative times, no cap.
-        // Sprint 10 (R3-07) adds the bot switcher in the header and per-chat
-        // rename/delete (HW-2) — including the audit-era labelled test chats.
+        // Sprint 10 (R3-07) + MB-2: bot switcher with custom avatars and per-chat rename/delete.
         if (sessionsOpen) {
             ChatsDrawer(
                 sessions = sessions,
                 sessionId = sessionId,
-                bots = bots,
-                activeBotId = store.activeBotId,
+                bots = botSummaries,
+                activeBotId = currentBotId,
                 api = api,
                 onOpen = { id ->
                     sessionsOpen = false
@@ -1418,6 +1560,8 @@ fun ChatScreen(
                     alwaysTarget = approval
                 },
                 onDismiss = { decisionsOpen = false },
+                api = api,
+                bots = botSummaries,
             )
         }
 
@@ -1500,33 +1644,52 @@ fun ChatScreen(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WelcomeBlock(
+    api: ApiClient,
+    activeBot: BotSummaryUi?,
     sessions: List<SessionUi>,
     linkLive: Boolean,
     onSuggestion: (String) -> Unit,
     onOpenSession: (String) -> Unit,
 ) {
-    val suggestions = listOf(
-        "What is on my calendar today?",
-        "Draft a reply to the last unread email.",
-        "Research a good pair of running shoes and show me options.",
-        "Create a Word doc from my notes and email it to me.",
-    )
+    val isPrimary = activeBot == null || activeBot.isPrimary
+    val botName = activeBot?.name?.ifBlank { null } ?: "Buddy"
+    val subtitle = if (isPrimary) {
+        "I can read your mail, make documents, use your browser, run routines, and work " +
+            "through multi-step tasks. Anything sensitive waits for your okay."
+    } else {
+        activeBot?.tagline?.ifBlank { null }
+            ?: "Your specialist assistant. I follow my personality.md and purpose.md on your laptop."
+    }
+    val suggestions = if (isPrimary) {
+        listOf(
+            "What is on my calendar today?",
+            "Draft a reply to the last unread email.",
+            "Research a good pair of running shoes and show me options.",
+            "Create a Word doc from my notes and email it to me.",
+        )
+    } else {
+        listOf(
+            "Give me a quick overview of how you can help me.",
+            "Check what reference files are in my workspace folder.",
+            "Start a new task and save the deliverable to outputs/.",
+        )
+    }
     Column(modifier = Modifier.fillMaxWidth().padding(top = 32.dp, bottom = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         // The welcome mascot is the only one on screen, so it carries the link state too —
-        // dash eyes when the laptop is unreachable, not a cheerful idle. F-28: a tap makes
-        // Buddy hop (a small delight; skipped when system animations are off).
-        BuddyMascot(
+        // dash eyes when the laptop is unreachable, not a cheerful idle.
+        BotAvatar(
+            api = api,
+            bot = activeBot,
             mood = if (linkLive) Mood.IDLE else Mood.OFFLINE,
             size = 96.dp,
             animated = linkLive,
             onClick = if (linkLive) ({}) else null,
         )
         Spacer(Modifier.height(12.dp))
-        Text("Hey, I'm Buddy.", style = MaterialTheme.typography.titleMedium)
+        Text("Hey, I'm $botName.", style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(6.dp))
         Text(
-            "I can read your mail, make documents, use your browser, run routines, and work " +
-                "through multi-step tasks. Anything sensitive waits for your okay.",
+            subtitle,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 12.dp),
@@ -1690,6 +1853,7 @@ private fun UserBubble(message: ChatMessageUi, onToast: (String) -> Unit) {
 @Composable
 private fun AssistantGroupRow(
     group: TranscriptItem.AssistantGroup,
+    activeBot: BotSummaryUi?,
     mood: Mood,
     animated: Boolean,
     tools: List<ToolCallUi>,
@@ -1794,7 +1958,9 @@ private fun AssistantGroupRow(
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
                 // The avatar aligns to the group's first line; still frames for history so the
                 // transcript does not shimmer while it is read (plan §4.1).
-                BuddyMascot(
+                BotAvatar(
+                    api = api,
+                    bot = activeBot,
                     mood = mood,
                     size = ASSISTANT_AVATAR_DP.dp,
                     animated = animated,
@@ -1941,7 +2107,13 @@ private fun AssistantGroupRow(
                     // FILE-04: laptop paths Buddy produced render as ONE deliverables card
                     // (type glyphs, open/share) instead of a scatter of bare chips.
                     if (paths.isNotEmpty()) {
-                        DeliverablesCard(paths = paths, api = api, onOpen = onOpenFile, onToast = onToast)
+                        DeliverablesCard(
+                            paths = paths,
+                            api = api,
+                            onOpen = onOpenFile,
+                            onToast = onToast,
+                            botId = activeBot?.id.orEmpty(),
+                        )
                     }
                     if (selecting) {
                         Text(
@@ -2559,7 +2731,7 @@ private fun NoticeRow(notice: ChatNotice) {
 private fun ChatsDrawer(
     sessions: List<SessionUi>,
     sessionId: String,
-    bots: List<JSONObject>,
+    bots: List<BotSummaryUi>,
     activeBotId: String,
     api: ApiClient,
     onOpen: (String) -> Unit,
@@ -2593,12 +2765,12 @@ private fun ChatsDrawer(
     var renameText by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<SessionUi?>(null) }
     var botPickerOpen by remember { mutableStateOf(false) }
-    val activeBotName =
-        bots.firstOrNull { it.optText("id") == activeBotId }?.optText("name")?.ifBlank { null } ?: "Buddy"
+    val activeBot = bots.firstOrNull { it.id == activeBotId } ?: bots.firstOrNull()
+    val activeBotName = activeBot?.name?.ifBlank { null } ?: "Buddy"
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp).navigationBarsPadding().imePadding()) {
-            // Bot switcher entry point (SESS-03): avatar + current bot name; tap opens the
-            // bot list. With one bot it still reads as identity, not a hidden setting.
+            // Bot switcher entry point (SESS-03 / MB-2): avatar + current bot name; tap opens the
+            // bot list.
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -2608,7 +2780,7 @@ private fun ChatsDrawer(
                     .padding(horizontal = 4.dp, vertical = 6.dp)
                     .semantics { contentDescription = "Bot: $activeBotName. Tap to switch bot" },
             ) {
-                BuddyMascot(mood = Mood.IDLE, size = 28.dp, animated = false)
+                BotAvatar(api = api, bot = activeBot, mood = Mood.IDLE, size = 28.dp, animated = false)
                 Spacer(Modifier.width(8.dp))
                 Text(activeBotName, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                 Text(
@@ -2802,7 +2974,7 @@ private fun ChatsDrawer(
                     )
                 }
                 for (bot in bots) {
-                    val id = bot.optText("id")
+                    val id = bot.id
                     val selected = id == activeBotId
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -2817,17 +2989,26 @@ private fun ChatsDrawer(
                             }
                             .padding(horizontal = 10.dp, vertical = 10.dp)
                             .semantics {
-                                contentDescription = "${bot.optText("name").ifBlank { "Bot" }}${if (selected) ", selected" else ""}"
+                                contentDescription = "${bot.name.ifBlank { "Bot" }}${if (selected) ", selected" else ""}"
                             },
                     ) {
-                        BuddyMascot(mood = Mood.IDLE, size = 24.dp, animated = false)
+                        BotAvatar(api = api, bot = bot, mood = Mood.IDLE, size = 24.dp, animated = false)
                         Spacer(Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                bot.optText("name").ifBlank { "Bot" },
+                                bot.name.ifBlank { "Bot" },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
                             )
+                            if (bot.tagline.isNotBlank()) {
+                                Text(
+                                    bot.tagline,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         if (selected) Text("✓", color = MaterialTheme.colorScheme.primary)
                     }
@@ -2878,13 +3059,14 @@ private fun PermissionRow(label: String, detail: String, selected: Boolean, warn
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ModelSheet(
+internal fun ModelSheet(
     models: List<ModelOption>,
     modelRef: String,
     modelsError: String,
     onPick: (String) -> Unit,
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
+    allowAutomatic: Boolean = true,
 ) {
     var query by remember { mutableStateOf("") }
     val filtered = remember(models, query) { filterModelOptions(models, query) }
@@ -2903,13 +3085,15 @@ private fun ModelSheet(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
             )
-            // "Model: automatic" pinned first (desktop parity) — the host's default.
-            ModelRow(
-                label = "Model: automatic",
-                sublabel = "Buddy picks per task",
-                selected = modelRef.isEmpty(),
-                onClick = { onPick("") },
-            )
+            if (allowAutomatic) {
+                // "Model: automatic" pinned first (desktop parity) — the host's default.
+                ModelRow(
+                    label = "Model: automatic",
+                    sublabel = "Buddy picks per task",
+                    selected = modelRef.isEmpty(),
+                    onClick = { onPick("") },
+                )
+            }
             if (models.isEmpty()) {
                 Text(
                     if (modelsError.isEmpty()) "Loading models…" else "$modelsError — tap to retry",

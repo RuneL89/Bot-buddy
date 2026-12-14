@@ -6,22 +6,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Sprint 8 (R3-01, gate D-07): the three-destination IA's map, pinned on the JVM. The
- * deep-link strings from sprint 1–7 must keep resolving — `approvals` and `activity` now
- * land on Hub sub-screens instead of bottom tabs, but the strings and the screens are the
- * same; everything unknown falls back to Chat.
+ * Four-destination IA map (docs/MULTI_BOT_PLAN.md D-MB-2): Bots · Chat · Tasks · Hub on
+ * the bottom bar (landing on Bots); Hub sub-screens (10..19) back out to Hub; Bot
+ * sub-screens (20..21: wizard, bot settings) back out to Bots; everything unknown falls
+ * back to Bots.
  */
 class DestinationsTest {
 
     @Test
-    fun `bottom bar is exactly Chat Tasks Hub`() {
-        assertEquals(0, Destinations.CHAT)
-        assertEquals(1, Destinations.TASKS)
-        assertEquals(2, Destinations.HUB)
+    fun `bottom bar is exactly Bots Chat Tasks Hub`() {
+        assertEquals(0, Destinations.BOTS)
+        assertEquals(1, Destinations.CHAT)
+        assertEquals(2, Destinations.TASKS)
+        assertEquals(3, Destinations.HUB)
     }
 
     @Test
     fun `bare tab strings keep resolving to their screens`() {
+        assertEquals(Destinations.BOTS, Destinations.resolveTarget("bots"))
         assertEquals(Destinations.CHAT, Destinations.resolveTarget("chat"))
         assertEquals(Destinations.TASKS, Destinations.resolveTarget("tasks"))
         assertEquals(Destinations.ROUTINES, Destinations.resolveTarget("routines"))
@@ -36,18 +38,20 @@ class DestinationsTest {
     }
 
     @Test
-    fun `unknown or absent targets fall back to Chat`() {
-        assertEquals(Destinations.CHAT, Destinations.resolveTarget(null))
-        assertEquals(Destinations.CHAT, Destinations.resolveTarget(""))
-        assertEquals(Destinations.CHAT, Destinations.resolveTarget("more"))
-        assertEquals(Destinations.CHAT, Destinations.resolveTarget("null"))
+    fun `unknown or absent targets fall back to Bots`() {
+        assertEquals(Destinations.BOTS, Destinations.resolveTarget(null))
+        assertEquals(Destinations.BOTS, Destinations.resolveTarget(""))
+        assertEquals(Destinations.BOTS, Destinations.resolveTarget("more"))
+        assertEquals(Destinations.BOTS, Destinations.resolveTarget("null"))
     }
 
     @Test
     fun `bottom tabs are not sub-screens`() {
-        assertFalse(Destinations.isHubSubScreen(Destinations.CHAT))
-        assertFalse(Destinations.isHubSubScreen(Destinations.TASKS))
-        assertFalse(Destinations.isHubSubScreen(Destinations.HUB))
+        for (tab in listOf(Destinations.BOTS, Destinations.CHAT, Destinations.TASKS, Destinations.HUB)) {
+            assertFalse("tab $tab", Destinations.isHubSubScreen(tab))
+            assertFalse("tab $tab", Destinations.isBotSubScreen(tab))
+            assertFalse("tab $tab", Destinations.isSubScreen(tab))
+        }
     }
 
     @Test
@@ -63,21 +67,37 @@ class DestinationsTest {
     }
 
     @Test
+    fun `bot sub-screens back out to Bots`() {
+        assertEquals(20, Destinations.BOT_WIZARD)
+        assertEquals(21, Destinations.BOT_SETTINGS)
+        for (tab in listOf(Destinations.BOT_WIZARD, Destinations.BOT_SETTINGS)) {
+            assertTrue("tab $tab", tab >= 10)
+            assertTrue("tab $tab", Destinations.isBotSubScreen(tab))
+            assertFalse("tab $tab", Destinations.isHubSubScreen(tab))
+            assertEquals("tab $tab", Destinations.BOTS, Destinations.backTarget(tab))
+        }
+        // Hub sub-screens are strictly 10..19; higher future ids must not misclassify as Hub.
+        assertFalse(Destinations.isHubSubScreen(22))
+        assertFalse(Destinations.isHubSubScreen(9))
+    }
+
+    @Test
     fun `back from a bottom tab stays put (consumed)`() {
+        assertEquals(Destinations.BOTS, Destinations.backTarget(Destinations.BOTS))
         assertEquals(Destinations.CHAT, Destinations.backTarget(Destinations.CHAT))
         assertEquals(Destinations.TASKS, Destinations.backTarget(Destinations.TASKS))
         assertEquals(Destinations.HUB, Destinations.backTarget(Destinations.HUB))
     }
 
     @Test
-    fun `all hub sub-screens sit above the bottom indexes`() {
+    fun `all hub and bot sub-screens sit above the bottom indexes`() {
         // The "tab >= 10" test is the navigation's division between bottom and sub-screens;
         // a sub-screen placed below 10 would highlight the wrong bottom item and lose Back.
         for (tab in listOf(
             Destinations.APPROVALS, Destinations.ACTIVITY, Destinations.LAPTOP,
             Destinations.SETTINGS, Destinations.ROUTINES, Destinations.CODING,
             Destinations.REMOTE, Destinations.ABOUT, Destinations.VAULT,
-            Destinations.SKILLS_PLUGINS,
+            Destinations.SKILLS_PLUGINS, Destinations.BOT_WIZARD, Destinations.BOT_SETTINGS,
         )) {
             assertTrue("tab $tab", tab >= 10)
         }

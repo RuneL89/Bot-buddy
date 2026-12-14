@@ -57,6 +57,10 @@ class LiveService : Service() {
     // Oldest ids are evicted; they are also the least likely to be seen again.
     private val seenApprovals = LinkedHashMap<String, Boolean>()
 
+    // MB-2 (D-MB-11): bounded runId -> botName cache fed from `run.started` so approval &
+    // finish notifications include the acting bot's name when non-primary.
+    private val runBotNames = LinkedHashMap<String, String>()
+
     // HW-8: the desktop app's foreground flag, mirrored from GET /state (`desktopForeground`).
     // Refreshed on a light poll so approval de-dup stays right even between our fetches.
     @Volatile
@@ -117,6 +121,17 @@ class LiveService : Service() {
     private fun handleEvent(name: String, payload: org.json.JSONObject) {
         val manager = getSystemService(NotificationManager::class.java)
         when (name) {
+            "run.started" -> {
+                val runId = payload.optText("runId")
+                val botName = payload.optText("botName")
+                if (runId.isNotEmpty() && botName.isNotEmpty()) {
+                    runBotNames[runId] = botName
+                    while (runBotNames.size > 100) {
+                        val eldest = runBotNames.keys.firstOrNull() ?: break
+                        runBotNames.remove(eldest)
+                    }
+                }
+            }
             "approval.created" -> {
                 val id = payload.optString("id")
                 if (id.isNotEmpty() && rememberApproval(id)) {
@@ -125,14 +140,21 @@ class LiveService : Service() {
                     if (desktopForeground) return
                     val tool = payload.optString("tool_name")
                     val risk = payload.optString("risk_summary")
-                    // Plan §4.11 Approvals row: "{Class}: {verb phrase}" — the class in
-                    // words plus the host's human title (HW-7), not the raw tool name.
+                    // Plan §4.11 Approvals row: "{Class}: {verb phrase}" — prefixed with
+                    // the specialist bot's name when non-primary (D-MB-11).
                     val title = payload.optString("title").ifBlank { humaniseToolName(tool) }
+                    val botPrefix = nonPrimaryBotName(payload)
+                    val headline = if (botPrefix.isNotEmpty()) {
+                        "$botPrefix · ${classInWords(payload.optString("action_class"))}: $title"
+                    } else {
+                        "${classInWords(payload.optString("action_class"))}: $title"
+                    }
+                    val actor = botPrefix.ifBlank { "Bot Buddy" }
                     notify(
                         manager,
                         CHANNEL_APPROVALS,
-                        "${classInWords(payload.optString("action_class"))}: $title",
-                        risk.ifBlank { "Bot Buddy is asking permission for $tool" },
+                        headline,
+                        risk.ifBlank { "$actor is asking permission for $tool" },
                         NavTargets.TAB_APPROVALS,
                         id.hashCode(),
                         highImportance = true,
@@ -210,8 +232,9 @@ class LiveService : Service() {
                 // Plan §4.11 Results row: "Done: {first line}" / "Failed: {reason}" — the
                 // first assistant line is one small fetch, best-effort (ISSUE-4).
                 val session = payload.optString("sessionId").takeIf { it.isNotEmpty() && it != "null" }
+                val botPrefix = nonPrimaryBotName(payload)
                 scope.launch {
-                    val (title, text) = resultContent(status, payload.optString("error"), session)
+                    val (title, text) = resultContent(status, payload.optString("error"), session, botPrefix)
                     notify(
                         manager,
                         CHANNEL_RESULTS,
@@ -303,19 +326,34 @@ class LiveService : Service() {
         return true
     }
 
+    /** Return the acting specialist bot's name, or "" when the primary Bot Buddy is acting. */
+    private fun nonPrimaryBotName(payload: org.json.JSONObject): String {
+        val botId = payload.optText("botId").ifBlank { payload.optText("bot_id") }
+        val known = if (botId.isNotEmpty()) AppGraph.bots.botById(botId) else null
+        if (known != null) return if (known.isPrimary) "" else known.name
+        val runId = payload.optText("runId").ifBlank { payload.optText("run_id") }
+        val name = payload.optText("botName").ifBlank { runBotNames[runId].orEmpty() }.trim()
+        if (name.isEmpty()) return ""
+        val primary = AppGraph.bots.primaryBot()
+        if (primary != null && primary.name.equals(name, ignoreCase = true)) return ""
+        if (name.equals("Buddy", ignoreCase = true) || name.equals("Bot Buddy", ignoreCase = true)) return ""
+        return name
+    }
+
     /**
-     * Plan §4.11 Results content: "Done: {first line}" / "Failed: {reason}". The final
-     * assistant row comes from one small messages fetch (backgrounded only, best-effort —
-     * any failure falls back to the generic text). CU-05 (D-CU-16): the body now carries a
-     * ~120-character snippet of that row's full text ([notificationSnippet]) instead of the
-     * generic line; the title keeps "Done: {first line}" from the same row, so one fetch
-     * serves both. The backward scan skips placeholder sentinel rows (host flag + literal
-     * fallback), so the row it finds is the run's final answer once the host flushed it.
+     * Plan §4.11 Results content: "Done: {first line}" / "Failed: {reason}", prefixed with
+     * the specialist bot's name when non-primary (D-MB-11).
      */
-    private suspend fun resultContent(status: String, error: String, session: String?): Pair<String, String> {
+    private suspend fun resultContent(
+        status: String,
+        error: String,
+        session: String?,
+        botPrefix: String = "",
+    ): Pair<String, String> {
+        val prefix = if (botPrefix.isNotEmpty()) "$botPrefix · " else ""
         if (status == "failed") {
             val reason = error.lineSequence().firstOrNull { it.isNotBlank() } ?: "The run failed"
-            return "Failed: $reason" to reason.take(180)
+            return "${prefix}Failed: $reason" to reason.take(180)
         }
         var content = ""
         if (session != null) {
@@ -336,7 +374,13 @@ class LiveService : Service() {
             }
         }
         val firstLine = content.lineSequence().firstOrNull { it.isNotBlank() } ?: ""
-        val title = if (firstLine.isNotBlank()) "Done: $firstLine" else "Buddy finished the task"
+        val title = if (firstLine.isNotBlank()) {
+            "${prefix}Done: $firstLine"
+        } else if (botPrefix.isNotEmpty()) {
+            "$botPrefix finished the task"
+        } else {
+            "Buddy finished the task"
+        }
         val body = if (content.isNotBlank()) notificationSnippet(content) else "Tap to open the chat"
         return title to body
     }

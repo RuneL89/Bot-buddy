@@ -5,18 +5,17 @@ import { classInWords, factsFor } from './components/approvalFacts';
 import { VaultManager } from './components/VaultManager';
 import { SkillsPlugins } from './components/SkillsPlugins';
 import { VaultRequestCard, type VaultRequest } from './components/VaultRequestCard';
+import { BotAvatar, BotChip, Mascot } from './components/BotAvatar';
+import { BotInventory } from './components/BotInventory';
+import { BotWizard } from './components/BotWizard';
+import { BotSettingsModal } from './components/BotSettingsModal';
+import { ModelSelect } from './components/ModelSelect';
+import { isPrimaryBot, parseHostError, type BotSummary, type ModelInventory } from './components/botTypes';
 
 const isRichContent = (text: string) =>
   text.includes('```bb-widget') || /(^|\n)\s*\|[^|]*\|/.test(text);
 
-type Tab = 'chat' | 'tasks' | 'routines' | 'coding' | 'activity' | 'approvals' | 'settings';
-
-interface Bot {
-  id: string;
-  slug: string;
-  name: string;
-  workspace_path: string;
-}
+type Tab = 'bots' | 'chat' | 'tasks' | 'routines' | 'coding' | 'activity' | 'approvals' | 'settings';
 
 interface Message {
   id: string;
@@ -40,6 +39,10 @@ interface Approval {
   title?: string;
   /** R2-04 (desktop follow-up): the already-redacted arguments behind the key facts. */
   args_redacted_json?: string;
+  /** D-MB-11: acting bot metadata for badging. */
+  botId?: string | null;
+  botName?: string | null;
+  botAvatarUpdatedAt?: string | null;
 }
 
 interface ActivityItem {
@@ -53,6 +56,9 @@ interface ActivityItem {
 
 interface Task {
   id: string;
+  bot_id?: string;
+  botName?: string | null;
+  botAvatarUpdatedAt?: string | null;
   title: string;
   goal: string;
   status: string;
@@ -69,92 +75,17 @@ function time(iso?: string): string {
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
-function Mascot({ size = 44, listening = false }: { size?: number; listening?: boolean }) {
-  return (
-    <div className={`mascot ${listening ? 'listening' : ''}`} style={{ width: size, height: size }}>
-      <div className="mascot-antenna" />
-      <div className="mascot-head">
-        <div className="mascot-eye" />
-        <div className="mascot-eye" />
-        <div className="mascot-mouth" />
-      </div>
-      <div className="mascot-body" />
-    </div>
-  );
-}
-
 function Badge({ children, tone = 'neutral' }: { children: React.ReactNode; tone?: string }) {
   return <span className={`badge badge-${tone}`}>{children}</span>;
 }
 
-interface ModelOption {
-  id: string;
-  label?: string;
-  reasoningLevels?: string[];
-}
-
-interface ModelProvider {
-  id: string;
-  label: string;
-  source: string;
-  enabled: boolean;
-  models: ModelOption[];
-}
-
-interface ModelInventory {
-  providers: ModelProvider[];
-  currentDefault: string | null;
-  globalDefault: string | null;
-}
-
-/** Shared dropdown over the ZCode-connected providers; '' means "ZCode default". */
-function ModelSelect({
-  inventory,
-  value,
-  onChange,
-  title,
-  onOpen,
-}: {
-  inventory: ModelInventory | null;
-  value: string;
-  onChange: (value: string) => void;
-  title?: string;
-  onOpen?: () => void;
-}) {
-  return (
-    <select
-      className="model-select"
-      title={title ?? 'Model'}
-      value={value}
-      onFocus={onOpen}
-      onChange={(e) => onChange(e.target.value)}
-    >
-      <option value="">Model: automatic</option>
-      {(inventory?.providers ?? [])
-        .filter((provider) => provider.enabled)
-        .map((provider) => (
-          <optgroup key={provider.id} label={provider.label}>
-            {provider.models.map((model) => {
-              const base = `${provider.id}/${model.id}`;
-              const levels = model.reasoningLevels?.length ? model.reasoningLevels : [null];
-              return levels.map((level) => (
-                <option key={`${base}${level ?? ''}`} value={level ? `${base}$${level}` : base}>
-                  {model.label ?? model.id}
-                  {level ? ` · ${level}` : ''}
-                </option>
-              ));
-            })}
-          </optgroup>
-        ))}
-    </select>
-  );
-}
-
 function ApprovalCard({
   approval,
+  botsById,
   onDecide,
 }: {
   approval: Approval;
+  botsById: Map<string, BotSummary>;
   onDecide: (id: string, decision: 'allow' | 'deny', scope: 'once' | 'always' | 'task') => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -171,6 +102,9 @@ function ApprovalCard({
     }
   };
   const tone = approval.action_class === 'A5' ? 'danger' : approval.action_class === 'A4' ? 'warn' : 'cyan';
+  const bot = approval.botId ? botsById.get(approval.botId) : undefined;
+  const botName = approval.botName ?? bot?.name ?? null;
+  const botAvatarUpdatedAt = approval.botAvatarUpdatedAt ?? bot?.avatarUpdatedAt ?? bot?.avatar_updated_at ?? null;
   let rawText = approval.args_redacted_json ?? '';
   try {
     rawText = rawText ? JSON.stringify(JSON.parse(rawText), null, 2) : '';
@@ -205,6 +139,14 @@ function ApprovalCard({
         </div>
       ) : null}
       <div className="approval-meta">
+        {botName || approval.botId ? (
+          <BotChip
+            botId={approval.botId}
+            botName={botName}
+            avatarUpdatedAt={botAvatarUpdatedAt}
+            hasAvatar={bot?.hasAvatar ?? Boolean(botAvatarUpdatedAt)}
+          />
+        ) : null}
         <Badge tone="neutral">{approval.origin === 'chat' ? 'Chat' : approval.origin}</Badge>
         {approval.expires_at ? <span className="muted">expires {time(approval.expires_at)}</span> : <span className="muted">waits for you</span>}
       </div>
@@ -227,19 +169,32 @@ export default function App() {
   const [ready, setReady] = useState(false);
   const [hostError, setHostError] = useState('');
   const [restartingHost, setRestartingHost] = useState(false);
-  const [bots, setBots] = useState<Bot[]>([]);
+  const [bots, setBots] = useState<BotSummary[]>([]);
   const [activeBot, setActiveBot] = useState('');
   const [sessions, setSessions] = useState<any[]>([]);
   const [sessionId, setSessionId] = useState('');
   const [messages, setMessages] = useState<Message[]>([]);
   const [streamingMap, setStreamingMap] = useState<Record<string, string>>({});
   const [running, setRunning] = useState(false);
+  const [runningBotId, setRunningBotId] = useState('');
+  const [runningBotName, setRunningBotName] = useState('');
+  const [queuedNotice, setQueuedNotice] = useState('');
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [vaultRequests, setVaultRequests] = useState<VaultRequest[]>([]);
   const [activity, setActivity] = useState<ActivityItem[]>([]);
-  const [tab, setTab] = useState<Tab>('chat');
+  const [tab, setTab] = useState<Tab>('bots');
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [tasksBotFilter, setTasksBotFilter] = useState('');
   const [routines, setRoutines] = useState<any[]>([]);
+  const [routineBotId, setRoutineBotId] = useState('');
+  const [showCustomRoutine, setShowCustomRoutine] = useState(false);
+  const [customRoutineName, setCustomRoutineName] = useState('');
+  const [customRoutineCron, setCustomRoutineCron] = useState('0 9 * * *');
+  const [customRoutineInstructions, setCustomRoutineInstructions] = useState('');
+  const [editingRoutineId, setEditingRoutineId] = useState('');
+  const [editRoutineName, setEditRoutineName] = useState('');
+  const [editRoutineCron, setEditRoutineCron] = useState('');
+  const [editRoutineBotId, setEditRoutineBotId] = useState('');
   const [google, setGoogle] = useState<{ configured: boolean; accounts: any[] }>({
     configured: false,
     accounts: [],
@@ -248,6 +203,7 @@ export default function App() {
   const [clientSecret, setClientSecret] = useState('');
   const [projectPath, setProjectPath] = useState('');
   const [codingPrompt, setCodingPrompt] = useState('');
+  const [codingBotId, setCodingBotId] = useState('');
   const [codingBusy, setCodingBusy] = useState(false);
   const [approvalMode, setApprovalMode] = useState('auto_review');
   const [toast, setToast] = useState('');
@@ -266,6 +222,7 @@ export default function App() {
   const [codingModel, setCodingModel] = useState(() => localStorage.getItem('bb.codingModel') ?? '');
   const [globalModel, setGlobalModel] = useState('');
   const [feed, setFeed] = useState<any[]>([]);
+  const [activityBotFilter, setActivityBotFilter] = useState('');
   const [shotUrls, setShotUrls] = useState<Record<string, string>>({});
   const [paused, setPaused] = useState(false);
   const [sending, setSending] = useState(false);
@@ -273,17 +230,37 @@ export default function App() {
   const [openTask, setOpenTask] = useState('');
   const [timeline, setTimeline] = useState<any>(null);
   const [onboardingStep, setOnboardingStep] = useState(-1);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [settingsBotId, setSettingsBotId] = useState<string | null>(null);
 
   const sessionRef = useRef('');
+  const activeBotRef = useRef('');
   const initialized = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
   const messagesRef = useRef<Message[]>([]);
   const vaultReconcileWarned = useRef(false);
 
+  const botsById = useMemo(() => new Map(bots.map((bot) => [bot.id, bot])), [bots]);
+  const primaryBot = useMemo(() => bots.find((bot) => isPrimaryBot(bot)) ?? bots[0] ?? null, [bots]);
+  const activeBotObj = useMemo(
+    () => (activeBot ? botsById.get(activeBot) ?? primaryBot : primaryBot),
+    [activeBot, botsById, primaryBot],
+  );
+
   useEffect(() => {
     sessionRef.current = sessionId;
   }, [sessionId]);
+
+  useEffect(() => {
+    activeBotRef.current = activeBot;
+  }, [activeBot]);
+
+  useEffect(() => {
+    if (!primaryBot) return;
+    if (!routineBotId || !botsById.has(routineBotId)) setRoutineBotId(primaryBot.id);
+    if (!codingBotId || !botsById.has(codingBotId)) setCodingBotId(primaryBot.id);
+  }, [primaryBot, botsById, routineBotId, codingBotId]);
 
   /** Model inventory is small and read-only — safe to re-fetch whenever the UI needs it. */
   const loadModels = async () => {
@@ -394,9 +371,32 @@ export default function App() {
     );
   };
 
-  const refreshState = async () => {
+  const refreshBotsOnly = async () => {
+    try {
+      const list = (await api.request({ path: '/bots' })) as BotSummary[];
+      if (Array.isArray(list)) {
+        setBots(list);
+        const working = list.find((b) => b.status === 'working');
+        if (working) {
+          setRunning(true);
+          setRunningBotId(working.id);
+          setRunningBotName(working.name);
+        }
+      }
+    } catch {
+      /* ignore transient refresh error */
+    }
+  };
+
+  const refreshState = async (preferredBotId?: string) => {
     const state = await api.request({ path: '/state' });
-    setBots(state.bots ?? []);
+    const botList: BotSummary[] = Array.isArray(state.bots) ? state.bots : [];
+    setBots(botList);
+    const working = botList.find((b) => b.status === 'working');
+    setRunning(Boolean(working));
+    setRunningBotId(working?.id ?? '');
+    setRunningBotName(working?.name ?? '');
+
     const pending = await api.request({ path: '/approvals?status=pending' });
     setApprovals(pending ?? []);
     // V-07 reconciliation: pending vault requests ride the same boot/reconnect refresh as
@@ -415,30 +415,79 @@ export default function App() {
         }
       });
     void loadModels(); // part of the retried bootstrap so a host restart can't leave the picker empty
-    const bot = state.bots?.[0];
-    if (!bot) return;
-    setActiveBot(bot.id);
-    const list = await api.request({ path: `/sessions?botId=${bot.id}` });
-    setSessions(list ?? []);
-    if (!initialized.current && list?.[0]) {
+
+    // Never overwrite activeBot with bots[0] once set — only fall back if empty or deleted.
+    const desiredId = preferredBotId ?? activeBotRef.current;
+    const preserved = desiredId ? botList.find((b) => b.id === desiredId) : undefined;
+    const fallback = botList.find((b) => isPrimaryBot(b)) ?? botList[0];
+    const chosen = preserved ?? fallback;
+    if (!chosen) return;
+
+    const botChanged = chosen.id !== activeBotRef.current;
+    if (botChanged) {
+      activeBotRef.current = chosen.id;
+      setActiveBot(chosen.id);
+    }
+
+    const list = (await api.request({ path: `/sessions?botId=${encodeURIComponent(chosen.id)}` })) ?? [];
+    setSessions(list);
+    if (!initialized.current) {
       initialized.current = true;
-      await loadSession(list[0].id);
-    } else if (!list?.length) {
+      if (list[0]) {
+        await loadSession(list[0].id);
+      } else {
+        setMessages([]);
+        setSessionId('');
+        sessionRef.current = '';
+      }
+    } else if (botChanged) {
+      if (list[0]) {
+        await loadSession(list[0].id);
+      } else {
+        setMessages([]);
+        setSessionId('');
+        sessionRef.current = '';
+      }
+    } else if (sessionRef.current && !list.some((s: any) => s.id === sessionRef.current)) {
       setMessages([]);
       setSessionId('');
+      sessionRef.current = '';
     }
   };
 
   const loadSession = async (id: string) => {
     setSessionId(id);
+    sessionRef.current = id;
     setStreamingMap({});
-    const list = await api.request({ path: `/messages?sessionId=${id}` });
+    const list = await api.request({ path: `/messages?sessionId=${encodeURIComponent(id)}` });
     setMessages(list ?? []);
+  };
+
+  const selectBot = async (
+    botId: string,
+    opts: { newChat?: boolean; openChatTab?: boolean } = {},
+  ) => {
+    activeBotRef.current = botId;
+    setActiveBot(botId);
+    setQueuedNotice('');
+    setStreamingMap({});
+    const list = (await api.request({ path: `/sessions?botId=${encodeURIComponent(botId)}` })) ?? [];
+    setSessions(list);
+    if (opts.newChat || !list[0]) {
+      setSessionId('');
+      sessionRef.current = '';
+      setMessages([]);
+      if (opts.openChatTab !== false) setTab('chat');
+      setTimeout(() => textRef.current?.focus(), 0);
+    } else {
+      await loadSession(list[0].id);
+      if (opts.openChatTab !== false) setTab('chat');
+    }
   };
 
   const reloadMessages = async (id: string) => {
     if (!id) return;
-    const list = await api.request({ path: `/messages?sessionId=${id}` });
+    const list = await api.request({ path: `/messages?sessionId=${encodeURIComponent(id)}` });
     setMessages(list ?? []);
     setStreamingMap({});
   };
@@ -454,8 +503,15 @@ export default function App() {
     const off = api.onEvent(({ event, data }) => {
       if (event === 'approval.created') {
         setApprovals((prev) => [data, ...prev.filter((item) => item.id !== data.id)]);
+        // Enrich with bot metadata from /approvals and refresh bot Needs-you badges.
+        void api
+          .request({ path: '/approvals?status=pending' })
+          .then((list) => setApprovals(list ?? []))
+          .catch(() => {});
+        void refreshBotsOnly();
       } else if (event === 'approval.decided') {
         setApprovals((prev) => prev.filter((item) => item.id !== data.id));
+        void refreshBotsOnly();
       } else if (event === 'vault.requested') {
         // V-07: the agent hit a vault gap mid-task — the task is parked on a vault_request
         // wait until the owner answers here. Titles/sites are agent data, rendered as data.
@@ -464,12 +520,35 @@ export default function App() {
           data as VaultRequest,
         ]);
         pushActivity({ kind: 'status', title: 'Buddy needs vault information', detail: String(data.title ?? '') });
+        void refreshBotsOnly();
       } else if (event === 'vault.resolved') {
         setVaultRequests((prev) => prev.filter((request) => request.requestId !== data.requestId));
+        void refreshBotsOnly();
+      } else if (event === 'bot.created' || event === 'bot.updated') {
+        void refreshBotsOnly();
+      } else if (event === 'bot.deleted') {
+        if (data?.botId && data.botId === activeBotRef.current) {
+          activeBotRef.current = '';
+          setSessionId('');
+          sessionRef.current = '';
+          setMessages([]);
+          setStreamingMap({});
+          setTab('bots');
+        }
+        void refreshState();
       } else if (event === 'run.started') {
         setRunning(true);
-        setStreamingMap({});
-        pushActivity({ kind: 'status', title: 'Bot started a turn' });
+        setRunningBotId(String(data?.botId ?? ''));
+        setRunningBotName(String(data?.botName ?? ''));
+        if (data?.sessionId === sessionRef.current) {
+          setStreamingMap({});
+          setQueuedNotice('');
+        }
+        pushActivity({
+          kind: 'status',
+          title: `${data?.botName ? `${data.botName} ` : 'Bot '}started a turn`,
+        });
+        void refreshBotsOnly();
       } else if (event === 'message.delta') {
         // One streaming bubble per message id — the host closes a message at paragraph
         // and tool boundaries and starts the next one, so replies arrive as separate
@@ -508,6 +587,9 @@ export default function App() {
                   },
                 ],
           );
+          if (data.activeBotId && data.activeBotId !== activeBotRef.current && data.activeBotName) {
+            setQueuedNotice(`Queued behind ${data.activeBotName}…`);
+          }
         }
       } else if (event === 'run.event') {
         if (data.type === 'tool.use') {
@@ -528,7 +610,12 @@ export default function App() {
         }
       } else if (event === 'run.finished') {
         setRunning(false);
-        void reloadMessages(data.sessionId);
+        setRunningBotId('');
+        setRunningBotName('');
+        if (data.sessionId && data.sessionId === sessionRef.current) {
+          setQueuedNotice('');
+          void reloadMessages(data.sessionId);
+        }
         void refreshState();
       } else if (event === 'notify') {
         setToast(data.message ?? 'Buddy has an update');
@@ -592,10 +679,15 @@ export default function App() {
   }, [messages]);
 
   useEffect(() => {
-    if (tab === 'tasks') void api.request({ path: '/tasks' }).then((value) => setTasks(value ?? []));
+    if (tab === 'bots') void refreshBotsOnly();
+    if (tab === 'tasks') {
+      const qs = tasksBotFilter ? `?botId=${encodeURIComponent(tasksBotFilter)}` : '';
+      void api.request({ path: `/tasks${qs}` }).then((value) => setTasks(value ?? []));
+    }
     if (tab === 'routines') void api.request({ path: '/routines' }).then((value) => setRoutines(value ?? []));
     if (tab === 'activity') {
-      void api.request({ path: '/activity' }).then(async (value) => {
+      const qs = activityBotFilter ? `?botId=${encodeURIComponent(activityBotFilter)}` : '';
+      void api.request({ path: `/activity${qs}` }).then(async (value) => {
         setFeed(value ?? []);
         const shots = (value ?? []).filter((item: any) => item.kind === 'screenshot' && item.file).slice(0, 6);
         const urls: Record<string, string> = {};
@@ -610,14 +702,15 @@ export default function App() {
       });
     }
     if (tab === 'settings') {
-      void api.request({ path: '/memory' }).then((value) => setMemory(value ?? []));
+      const memQs = activeBot ? `?botId=${encodeURIComponent(activeBot)}` : '';
+      void api.request({ path: `/memory${memQs}` }).then((value) => setMemory(value ?? []));
       void api.request({ path: '/google/status' }).then((value) => setGoogle(value));
       void api
         .request({ path: '/settings/approvalMode' })
         .then((value) => setApprovalMode(value?.value ?? 'auto_review'));
       // The Vault manager and the Skills & plugins screen load their own data on mount.
     }
-  }, [tab]);
+  }, [tab, tasksBotFilter, activityBotFilter, activeBot]);
 
   useEffect(() => {
     if (!toast) return;
@@ -631,9 +724,69 @@ export default function App() {
   };
 
   const addRoutine = async (preset: string) => {
-    await api.request({ path: '/routines', method: 'POST', body: { preset } });
-    await loadRoutines();
-    setToast('Routine added');
+    try {
+      await api.request({
+        path: '/routines',
+        method: 'POST',
+        body: { preset, botId: routineBotId || undefined },
+      });
+      await loadRoutines();
+      setToast('Routine added');
+    } catch (error) {
+      setToast(parseHostError(error, 'Could not add routine'));
+    }
+  };
+
+  const createCustomRoutine = async () => {
+    if (!customRoutineName.trim() || !customRoutineCron.trim() || !customRoutineInstructions.trim()) return;
+    try {
+      await api.request({
+        path: '/routines',
+        method: 'POST',
+        body: {
+          name: customRoutineName.trim(),
+          cron: customRoutineCron.trim(),
+          instructions: customRoutineInstructions.trim(),
+          botId: routineBotId || undefined,
+        },
+      });
+      setCustomRoutineName('');
+      setCustomRoutineInstructions('');
+      setShowCustomRoutine(false);
+      await loadRoutines();
+      setToast('Custom routine added');
+    } catch (error) {
+      setToast(parseHostError(error, 'Could not create routine'));
+    }
+  };
+
+  const beginEditRoutine = (routine: any) => {
+    let spec: any = {};
+    try {
+      spec = JSON.parse(routine.spec_json ?? '{}');
+    } catch {
+      spec = {};
+    }
+    setEditingRoutineId(routine.id);
+    setEditRoutineName(routine.name ?? '');
+    setEditRoutineCron(spec.cron ?? '');
+    setEditRoutineBotId(routine.bot_id ?? primaryBot?.id ?? '');
+  };
+
+  const saveEditRoutine = async (routineId: string) => {
+    try {
+      const body: Record<string, unknown> = {
+        name: editRoutineName.trim() || undefined,
+        botId: editRoutineBotId || undefined,
+      };
+      if (editRoutineCron.trim()) body.cron = editRoutineCron.trim();
+      await api.request({ path: `/routines/${routineId}`, method: 'PATCH', body });
+      setEditingRoutineId('');
+      await loadRoutines();
+      setToast('Routine updated');
+    } catch (error) {
+      setToast(parseHostError(error, 'Could not update routine'));
+    }
   };
 
   const toggleRoutine = async (id: string, enabled: boolean) => {
@@ -674,18 +827,31 @@ export default function App() {
     if (!projectPath.trim() || !codingPrompt.trim()) return;
     setCodingBusy(true);
     try {
+      const targetBotId = codingBotId || primaryBot?.id || undefined;
       const result = await api.request({
         path: '/coding/start',
         method: 'POST',
-        body: { projectPath: projectPath.trim(), prompt: codingPrompt.trim(), model: codingModel || undefined },
+        body: {
+          projectPath: projectPath.trim(),
+          prompt: codingPrompt.trim(),
+          botId: targetBotId,
+          model: codingModel || undefined,
+        },
       });
+      if (targetBotId) {
+        activeBotRef.current = targetBotId;
+        setActiveBot(targetBotId);
+        const list = (await api.request({ path: `/sessions?botId=${encodeURIComponent(targetBotId)}` })) ?? [];
+        setSessions(list);
+      }
       if (result?.sessionId) {
-        setSessionId(result.sessionId);
-        sessionRef.current = result.sessionId;
+        await loadSession(result.sessionId);
       }
       setCodingPrompt('');
       setTab('chat');
       setToast(`Coding run started in ${result.overlay}`);
+    } catch (error) {
+      setToast(parseHostError(error, 'Could not start coding run'));
     } finally {
       setCodingBusy(false);
     }
@@ -711,8 +877,9 @@ export default function App() {
   const doSend = async (text: string, interrupt: boolean) => {
     setComposer('');
     setTab('chat');
+    const targetBotName = botsById.get(activeBot)?.name ?? 'Buddy';
     // While a run is active: plain send = queue (host answers right after the current
-    // step); interrupt = cancel the run and start fresh with this instruction.
+    // step, FIFO across bots); interrupt = cancel the run and start fresh with this instruction.
     if (running && !interrupt) {
       try {
         const result = await api.request({
@@ -720,20 +887,32 @@ export default function App() {
           method: 'POST',
           body: { botId: activeBot, text, sessionId: sessionId || undefined, interrupt: false },
         });
-        if (!sessionId) setSessionId(result.sessionId);
-        sessionRef.current = result.sessionId;
-        setToast('Queued — Buddy answers after the current step');
+        if (!sessionId && result?.sessionId) setSessionId(result.sessionId);
+        if (result?.sessionId) sessionRef.current = result.sessionId;
+        const list = await api.request({ path: `/sessions?botId=${encodeURIComponent(activeBot)}` });
+        setSessions(list ?? []);
+        if (result?.activeBotId && result.activeBotId !== activeBot) {
+          const notice = `Queued behind ${result.activeBotName || runningBotName || 'another bot'}…`;
+          setQueuedNotice(notice);
+          setToast(notice);
+        } else {
+          const notice = `Queued — ${targetBotName} answers after the current step`;
+          setQueuedNotice(notice);
+          setToast(notice);
+        }
       } catch (error) {
-        setToast(`Queue failed: ${String(error).slice(0, 120)}`);
+        setToast(`Queue failed: ${parseHostError(error)}`);
       }
       return;
     }
+    setQueuedNotice('');
     setRunning(true);
     setStreamingMap({});
+    const optimisticId = `local-${Date.now()}`;
     if (!running || interrupt) {
       setMessages((prev) => [
         ...prev,
-        { id: `local-${Date.now()}`, role: 'user', content: text, createdAt: new Date().toISOString() },
+        { id: optimisticId, role: 'user', content: text, createdAt: new Date().toISOString() },
       ]);
     }
     try {
@@ -746,22 +925,36 @@ export default function App() {
           sessionId: sessionId || undefined,
           mode: 'guarded',
           model: chatModel || undefined,
+          elevated: elevated || undefined,
           interrupt,
         },
       });
-      if (!sessionId) setSessionId(result.sessionId);
-      sessionRef.current = result.sessionId;
-      const list = await api.request({ path: `/sessions?botId=${activeBot}` });
+      if (!sessionId && result?.sessionId) setSessionId(result.sessionId);
+      if (result?.sessionId) sessionRef.current = result.sessionId;
+      const list = await api.request({ path: `/sessions?botId=${encodeURIComponent(activeBot)}` });
       setSessions(list ?? []);
+      if (result?.queued) {
+        const activeName = result.activeBotName || 'another bot';
+        const notice =
+          result.activeBotId && result.activeBotId !== activeBot
+            ? `Queued behind ${activeName}…`
+            : `Queued — ${targetBotName} answers after the current step`;
+        setQueuedNotice(notice);
+        setToast(notice);
+        if (result.activeBotId) setRunningBotId(result.activeBotId);
+        if (result.activeBotName) setRunningBotName(result.activeBotName);
+        if (result.sessionId) void reloadMessages(result.sessionId);
+      }
     } catch (error) {
       setRunning(false);
-      pushActivity({ kind: 'error', title: 'send failed', detail: String(error) });
+      pushActivity({ kind: 'error', title: 'send failed', detail: parseHostError(error) });
+      setToast(`Send failed: ${parseHostError(error)}`);
     }
   };
 
   const doSendRef = useRef(doSend);
   doSendRef.current = doSend;
-  // Widget buttons take priority over a running Buddy: they interrupt and start fresh.
+  // Widget buttons take priority over a running bot: they interrupt and start fresh.
   const widgetSend = useCallback((text: string) => {
     void doSendRef.current(text, true);
   }, []);
@@ -770,9 +963,12 @@ export default function App() {
     try {
       await api.request({ path: '/runs/cancel-all', method: 'POST' });
       setRunning(false);
+      setRunningBotId('');
+      setRunningBotName('');
+      setQueuedNotice('');
       setToast('Stopped');
     } catch (error) {
-      setToast(`Stop failed: ${String(error).slice(0, 120)}`);
+      setToast(`Stop failed: ${parseHostError(error)}`);
     }
   };
 
@@ -809,10 +1005,11 @@ export default function App() {
     await api.request({
       path: '/memory',
       method: 'POST',
-      body: { content: memoryDraft.trim(), kind: 'fact' },
+      body: { content: memoryDraft.trim(), kind: 'fact', botId: activeBot || undefined },
     });
     setMemoryDraft('');
-    const list = await api.request({ path: '/memory' });
+    const memQs = activeBot ? `?botId=${encodeURIComponent(activeBot)}` : '';
+    const list = await api.request({ path: `/memory${memQs}` });
     setMemory(list ?? []);
   };
 
@@ -830,6 +1027,7 @@ export default function App() {
   };
 
   const navItems: Array<{ id: Tab; icon: string; label: string; count?: number }> = [
+    { id: 'bots', icon: '◈', label: 'Bots' },
     { id: 'chat', icon: '●', label: 'Chat' },
     { id: 'tasks', icon: '◆', label: 'Tasks' },
     { id: 'routines', icon: '◷', label: 'Routines' },
@@ -841,6 +1039,10 @@ export default function App() {
 
   const activeSession = sessions.find((item) => item.id === sessionId);
   const lastActivity = activity[0];
+  const activeBotIsPrimary = isPrimaryBot(activeBotObj);
+  const activeBotDisplayName = activeBotObj?.name || 'Buddy';
+  const activeBotAvatarUpdatedAt = activeBotObj?.avatarUpdatedAt ?? activeBotObj?.avatar_updated_at ?? null;
+  const activeBotWorking = running && (!runningBotId || runningBotId === activeBotObj?.id);
 
   if (hostError) {
     return (
@@ -870,7 +1072,7 @@ export default function App() {
           <Mascot size={46} listening={running} />
           <div>
             <div className="brand-name">Bot Buddy</div>
-            <div className="brand-sub">{running ? 'working' : 'local · private'}</div>
+            <div className="brand-sub">{running ? `${runningBotName || 'working'}` : 'local · private'}</div>
           </div>
         </div>
 
@@ -888,19 +1090,33 @@ export default function App() {
           ))}
         </nav>
 
-        <div className="side-section">
-          <div className="side-title">Bot</div>
+        <div className="side-section side-bots">
+          <div className="side-title">
+            Bots
+            <button className="link-btn" onClick={() => setWizardOpen(true)}>
+              + new
+            </button>
+          </div>
           {bots.map((bot) => (
             <button
               key={bot.id}
               className={`bot-card ${activeBot === bot.id ? 'active' : ''}`}
-              onClick={() => setActiveBot(bot.id)}
+              onClick={() => void selectBot(bot.id, { openChatTab: true })}
             >
-              <Mascot size={26} />
-              <div>
+              <BotAvatar
+                botId={bot.id}
+                avatarUpdatedAt={bot.avatarUpdatedAt ?? bot.avatar_updated_at}
+                hasAvatar={bot.hasAvatar}
+                size={26}
+                listening={bot.status === 'working'}
+                alt={bot.name}
+              />
+              <div className="bot-card-text">
                 <div className="bot-name">{bot.name}</div>
-                <div className="bot-sub">{bot.slug}</div>
+                <div className="bot-sub">{bot.tagline || bot.slug}</div>
               </div>
+              {bot.status === 'needs_you' ? <span className="side-bot-dot warn" title="Needs you" /> : null}
+              {bot.status === 'working' ? <span className="side-bot-dot cyan" title="Working" /> : null}
             </button>
           ))}
         </div>
@@ -911,11 +1127,15 @@ export default function App() {
             <button
               className="link-btn"
               onClick={() => {
-                setSessionId('');
-                setMessages([]);
-                setStreamingMap({});
-                setTab('chat');
-                textRef.current?.focus();
+                if (activeBot) {
+                  void selectBot(activeBot, { newChat: true, openChatTab: true });
+                } else {
+                  setSessionId('');
+                  setMessages([]);
+                  setStreamingMap({});
+                  setTab('chat');
+                  textRef.current?.focus();
+                }
               }}
             >
               new
@@ -953,19 +1173,66 @@ export default function App() {
 
       <main className="main">
         <header className="topbar">
-          <div>
-            <div className="top-title">
-              {tab === 'chat' ? activeSession?.title || 'New chat' : navItems.find((item) => item.id === tab)?.label}
+          {tab === 'chat' && activeBotObj ? (
+            <div className="top-chat-head">
+              <button
+                className="btn ghost top-back-btn"
+                title="Back to all bots"
+                onClick={() => setTab('bots')}
+              >
+                ← All bots
+              </button>
+              <BotAvatar
+                botId={activeBotObj.id}
+                avatarUpdatedAt={activeBotAvatarUpdatedAt}
+                hasAvatar={activeBotObj.hasAvatar}
+                size={36}
+                listening={activeBotWorking}
+                alt={activeBotDisplayName}
+              />
+              <div className="top-chat-meta">
+                <div className="top-title">
+                  {activeBotDisplayName}
+                  {activeSession?.title ? (
+                    <span className="top-session-sep"> · {activeSession.title}</span>
+                  ) : null}
+                </div>
+                <div className="top-sub">
+                  {activeBotWorking
+                    ? `${activeBotDisplayName} is thinking…`
+                    : running && runningBotName
+                      ? `${runningBotName} is running another task…`
+                      : paused
+                        ? 'AUTONOMY PAUSED — resume from the tray'
+                        : activeBotObj.tagline || (activeBotIsPrimary ? 'Your all-purpose teammate' : 'Auto Review · gated actions')}
+                </div>
+              </div>
             </div>
-            <div className="top-sub">
-              {running
-                ? 'Buddy is thinking…'
-                : paused
-                  ? 'AUTONOMY PAUSED — resume from the tray'
-                  : 'Auto Review · gated actions'}
+          ) : (
+            <div>
+              <div className="top-title">
+                {navItems.find((item) => item.id === tab)?.label}
+              </div>
+              <div className="top-sub">
+                {running
+                  ? `${runningBotName || 'Buddy'} is thinking…`
+                  : paused
+                    ? 'AUTONOMY PAUSED — resume from the tray'
+                    : 'Auto Review · gated actions'}
+              </div>
             </div>
-          </div>
+          )}
           <div className="top-actions">
+            {tab === 'chat' && activeBotObj ? (
+              <button
+                className="icon-btn"
+                title={`${activeBotDisplayName} settings`}
+                aria-label={`${activeBotDisplayName} settings`}
+                onClick={() => setSettingsBotId(activeBotObj.id)}
+              >
+                ⚙
+              </button>
+            ) : null}
             {elevated ? <Badge tone="warn">elevated</Badge> : null}
             <button className="icon-btn" title="Minimize" onClick={() => api.window.minimize()}>
               –
@@ -979,24 +1246,51 @@ export default function App() {
           </div>
         </header>
 
+        {tab === 'bots' ? (
+          <BotInventory
+            bots={bots}
+            onOpenBot={(botId) => void selectBot(botId, { openChatTab: true })}
+            onNewChat={(botId) => void selectBot(botId, { newChat: true, openChatTab: true })}
+            onOpenSettings={(botId) => setSettingsBotId(botId)}
+            onNewBot={() => setWizardOpen(true)}
+          />
+        ) : null}
+
         {tab === 'chat' ? (
           <div className="chat-shell">
             <div className="messages" ref={scrollRef}>
               {messages.length === 0 && Object.keys(streamingMap).length === 0 ? (
                 <div className="welcome">
-                  <Mascot size={76} />
-                  <h2>Hey, I'm Buddy.</h2>
+                  <BotAvatar
+                    botId={activeBotObj?.id}
+                    avatarUpdatedAt={activeBotAvatarUpdatedAt}
+                    hasAvatar={activeBotObj?.hasAvatar}
+                    size={78}
+                    listening={activeBotWorking}
+                    alt={activeBotDisplayName}
+                  />
+                  <h2>Hey, I'm {activeBotDisplayName}.</h2>
                   <p>
-                    I can read your mail, make documents, use your browser, run routines, and work through
-                    multi-step tasks. Anything sensitive waits for your okay.
+                    {activeBotIsPrimary
+                      ? 'I can read your mail, make documents, use your browser, run routines, and work through multi-step tasks. Anything sensitive waits for your okay.'
+                      : activeBotObj?.tagline ||
+                        'I work from my own workspace folder, personality, and purpose instructions. Anything sensitive still waits for your okay.'}
                   </p>
                   <div className="suggestions">
-                    {[
-                      'What is on my calendar today?',
-                      'Draft a reply to the last unread email.',
-                      'Research a good pair of running shoes and show me options.',
-                      'Create a Word doc from my notes and email it to me.',
-                    ].map((text) => (
+                    {(activeBotIsPrimary
+                      ? [
+                          'What is on my calendar today?',
+                          'Draft a reply to the last unread email.',
+                          'Research a good pair of running shoes and show me options.',
+                          'Create a Word doc from my notes and email it to me.',
+                        ]
+                      : [
+                          'Introduce yourself and summarize how you can help me.',
+                          'Check what reference files are in my workspace folder.',
+                          'Help me plan our first task together.',
+                          'Create a summary document and save it to outputs/.',
+                        ]
+                    ).map((text) => (
                       <button key={text} className="suggestion" onClick={() => setComposer(text)}>
                         {text}
                       </button>
@@ -1007,7 +1301,15 @@ export default function App() {
 
               {messages.map((message) => (
                 <div key={message.id} className={`bubble-row ${message.role}`}>
-                  {message.role === 'assistant' ? <Mascot size={28} /> : null}
+                  {message.role === 'assistant' ? (
+                    <BotAvatar
+                      botId={activeBotObj?.id}
+                      avatarUpdatedAt={activeBotAvatarUpdatedAt}
+                      hasAvatar={activeBotObj?.hasAvatar}
+                      size={28}
+                      alt={activeBotDisplayName}
+                    />
+                  ) : null}
                   <div
                     className={`bubble ${message.role} ${message.pending ? 'pending' : ''} ${
                       message.role === 'assistant' && isRichContent(message.content) ? 'rich' : ''
@@ -1044,16 +1346,30 @@ export default function App() {
 
               {Object.entries(streamingMap).map(([messageId, text]) => (
                 <div key={messageId} className="bubble-row assistant">
-                  <Mascot size={28} listening />
+                  <BotAvatar
+                    botId={activeBotObj?.id}
+                    avatarUpdatedAt={activeBotAvatarUpdatedAt}
+                    hasAvatar={activeBotObj?.hasAvatar}
+                    size={28}
+                    listening
+                    alt={activeBotDisplayName}
+                  />
                   <div className="bubble assistant streaming">
                     <MemoMarkdown content={text} widgets onSend={widgetSend} onToast={setToast} />
                   </div>
                 </div>
               ))}
 
-              {running && Object.keys(streamingMap).length === 0 ? (
+              {activeBotWorking && Object.keys(streamingMap).length === 0 ? (
                 <div className="bubble-row assistant">
-                  <Mascot size={28} listening />
+                  <BotAvatar
+                    botId={activeBotObj?.id}
+                    avatarUpdatedAt={activeBotAvatarUpdatedAt}
+                    hasAvatar={activeBotObj?.hasAvatar}
+                    size={28}
+                    listening
+                    alt={activeBotDisplayName}
+                  />
                   <div className="bubble assistant streaming">Working on it…</div>
                 </div>
               ) : null}
@@ -1061,7 +1377,7 @@ export default function App() {
 
             <div className="approval-dock">
               {approvals.slice(0, 2).map((approval) => (
-                <ApprovalCard key={approval.id} approval={approval} onDecide={decide} />
+                <ApprovalCard key={approval.id} approval={approval} botsById={botsById} onDecide={decide} />
               ))}
               {vaultRequests.map((request) => (
                 <VaultRequestCard
@@ -1074,6 +1390,14 @@ export default function App() {
             </div>
 
             <div className="composer-wrap">
+              {queuedNotice ? (
+                <div className="queue-banner" role="status">
+                  <span>{queuedNotice}</span>
+                  <button className="link-btn" onClick={() => setQueuedNotice('')}>
+                    dismiss
+                  </button>
+                </div>
+              ) : null}
               {lastActivity ? (
                 <button className="activity-peek" onClick={() => setActivityOpen((value) => !value)}>
                   <span className={`peek-dot ${lastActivity.ok === false ? 'bad' : ''}`} />
@@ -1099,7 +1423,7 @@ export default function App() {
                 <textarea
                   ref={textRef}
                   value={composer}
-                  placeholder="Tell Buddy what to do…"
+                  placeholder={`Tell ${activeBotDisplayName} what to do…`}
                   onChange={(event) => setComposer(event.target.value)}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter' && !event.shiftKey) {
@@ -1115,7 +1439,12 @@ export default function App() {
                     value={chatModel}
                     onChange={pickChatModel}
                     onOpen={() => void loadModels()}
-                    title="Model for this chat (automatic = ZCode default)"
+                    placeholder={
+                      activeBotObj?.model
+                        ? `Bot default (${activeBotObj.model.split('/').pop()})`
+                        : 'Model: automatic'
+                    }
+                    title="Model override for this chat (default uses the bot's configured model)"
                   />
                   <label className={`elevate ${elevated ? 'on' : ''}`} title="Allow sends and ordinary writes for this task">
                     <input
@@ -1127,7 +1456,7 @@ export default function App() {
                   </label>
                   {running ? (
                     <>
-                      <button className="btn danger" title="Stop Buddy's current run" onClick={() => void stopRun()}>
+                      <button className="btn danger" title="Stop the current run" onClick={() => void stopRun()}>
                         Stop
                       </button>
                       <button
@@ -1151,78 +1480,112 @@ export default function App() {
 
         {tab === 'tasks' ? (
           <div className="panel">
-            <h2>Tasks</h2>
-            {tasks.length === 0 ? <p className="muted">No durable tasks yet. Ask Buddy for a multi-step job.</p> : null}
+            <div className="panel-head-row">
+              <h2>Tasks</h2>
+              <select
+                className="mode-select filter-select"
+                aria-label="Filter tasks by bot"
+                value={tasksBotFilter}
+                onChange={(event) => setTasksBotFilter(event.target.value)}
+              >
+                <option value="">All bots</option>
+                {bots.map((bot) => (
+                  <option key={bot.id} value={bot.id}>
+                    {bot.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {tasks.length === 0 ? (
+              <p className="muted">
+                {tasksBotFilter
+                  ? 'No durable tasks for this bot yet.'
+                  : 'No durable tasks yet. Ask a bot for a multi-step job.'}
+              </p>
+            ) : null}
             <div className="cards">
-              {tasks.map((task) => (
-                <div key={task.id} className="task-card">
-                  <button className="task-click" onClick={() => void openTimeline(task.id)}>
-                    <div className="task-top">
-                      <span className="task-title">{task.title}</span>
-                      <Badge tone={task.status === 'done' ? 'cyan' : task.status === 'waiting' ? 'warn' : 'neutral'}>
-                        {task.status}
-                      </Badge>
-                    </div>
-                    <div className="task-goal">{task.goal}</div>
-                    <div className="task-meta">
-                      {task.origin} · {task.autonomy} · {time(task.updated_at)} · click for timeline
-                    </div>
-                  </button>
-                  {openTask === task.id && timeline ? (
-                    <div className="timeline">
-                      <div className="tl-section">
-                        <div className="tl-title">Runs</div>
-                        {(timeline.runs ?? []).map((run: any) => (
-                          <div key={run.id} className="tl-row">
-                            <Badge tone={run.status === 'completed' ? 'cyan' : run.status === 'running' ? 'warn' : 'neutral'}>
-                              {run.status}
-                            </Badge>
-                            <span className="tl-detail">
-                              {run.mode} {run.model ? `· ${run.model}` : ''} · {time(run.started_at)}
-                            </span>
-                          </div>
-                        ))}
-                        {(timeline.runs ?? []).length === 0 ? <div className="muted">no runs yet</div> : null}
+              {tasks.map((task) => {
+                const taskBot = task.bot_id ? botsById.get(task.bot_id) : undefined;
+                return (
+                  <div key={task.id} className="task-card">
+                    <button className="task-click" onClick={() => void openTimeline(task.id)}>
+                      <div className="task-top">
+                        <div className="task-title-group">
+                          <span className="task-title">{task.title}</span>
+                          <BotChip
+                            botId={task.bot_id}
+                            botName={task.botName ?? taskBot?.name}
+                            avatarUpdatedAt={
+                              task.botAvatarUpdatedAt ?? taskBot?.avatarUpdatedAt ?? taskBot?.avatar_updated_at
+                            }
+                            hasAvatar={taskBot?.hasAvatar ?? Boolean(task.botAvatarUpdatedAt)}
+                          />
+                        </div>
+                        <Badge tone={task.status === 'done' ? 'cyan' : task.status === 'waiting' ? 'warn' : 'neutral'}>
+                          {task.status}
+                        </Badge>
                       </div>
-                      <div className="tl-section">
-                        <div className="tl-title">Waits</div>
-                        {(timeline.waits ?? []).map((wait: any) => (
-                          <div key={wait.id} className="tl-row">
-                            <Badge tone={wait.status === 'pending' ? 'warn' : 'neutral'}>
-                              {wait.kind} · {wait.status}
-                            </Badge>
-                            {wait.kind === 'owner' && wait.status === 'pending' ? (
-                              <span className="tl-actions">
-                                <button className="btn ghost" onClick={() => void takeControl(task.id)}>
-                                  Take control
-                                </button>
-                                <button className="btn primary" onClick={() => void resumeOwnerWait(wait.id)}>
-                                  Resume
-                                </button>
+                      <div className="task-goal">{task.goal}</div>
+                      <div className="task-meta">
+                        {task.origin} · {task.autonomy} · {time(task.updated_at)} · click for timeline
+                      </div>
+                    </button>
+                    {openTask === task.id && timeline ? (
+                      <div className="timeline">
+                        <div className="tl-section">
+                          <div className="tl-title">Runs</div>
+                          {(timeline.runs ?? []).map((run: any) => (
+                            <div key={run.id} className="tl-row">
+                              <Badge tone={run.status === 'completed' ? 'cyan' : run.status === 'running' ? 'warn' : 'neutral'}>
+                                {run.status}
+                              </Badge>
+                              <span className="tl-detail">
+                                {run.mode} {run.model ? `· ${run.model}` : ''} · {time(run.started_at)}
                               </span>
-                            ) : null}
-                          </div>
-                        ))}
-                        {(timeline.waits ?? []).length === 0 ? <div className="muted">no waits</div> : null}
+                            </div>
+                          ))}
+                          {(timeline.runs ?? []).length === 0 ? <div className="muted">no runs yet</div> : null}
+                        </div>
+                        <div className="tl-section">
+                          <div className="tl-title">Waits</div>
+                          {(timeline.waits ?? []).map((wait: any) => (
+                            <div key={wait.id} className="tl-row">
+                              <Badge tone={wait.status === 'pending' ? 'warn' : 'neutral'}>
+                                {wait.kind} · {wait.status}
+                              </Badge>
+                              {wait.kind === 'owner' && wait.status === 'pending' ? (
+                                <span className="tl-actions">
+                                  <button className="btn ghost" onClick={() => void takeControl(task.id)}>
+                                    Take control
+                                  </button>
+                                  <button className="btn primary" onClick={() => void resumeOwnerWait(wait.id)}>
+                                    Resume
+                                  </button>
+                                </span>
+                              ) : null}
+                            </div>
+                          ))}
+                          {(timeline.waits ?? []).length === 0 ? <div className="muted">no waits</div> : null}
+                        </div>
+                        <div className="tl-section">
+                          <div className="tl-title">Approvals</div>
+                          {(timeline.approvals ?? []).map((approval: any) => (
+                            <div key={approval.id} className="tl-row">
+                              <Badge tone={approval.status === 'allowed' ? 'cyan' : approval.status === 'denied' ? 'danger' : 'warn'}>
+                                {approval.status}
+                              </Badge>
+                              <span className="tl-detail">
+                                {approval.tool_name} · {time(approval.created_at)}
+                              </span>
+                            </div>
+                          ))}
+                          {(timeline.approvals ?? []).length === 0 ? <div className="muted">no approvals</div> : null}
+                        </div>
                       </div>
-                      <div className="tl-section">
-                        <div className="tl-title">Approvals</div>
-                        {(timeline.approvals ?? []).map((approval: any) => (
-                          <div key={approval.id} className="tl-row">
-                            <Badge tone={approval.status === 'allowed' ? 'cyan' : approval.status === 'denied' ? 'danger' : 'warn'}>
-                              {approval.status}
-                            </Badge>
-                            <span className="tl-detail">
-                              {approval.tool_name} · {time(approval.created_at)}
-                            </span>
-                          </div>
-                        ))}
-                        {(timeline.approvals ?? []).length === 0 ? <div className="muted">no approvals</div> : null}
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-              ))}
+                    ) : null}
+                  </div>
+                );
+              })}
             </div>
           </div>
         ) : null}
@@ -1234,14 +1597,64 @@ export default function App() {
               Scheduled work runs with the window closed. Routine email is always a draft; sensitive actions
               still card.
             </p>
-            <div className="row wrap">
+            <div className="row wrap" style={{ alignItems: 'center' }}>
+              <label className="picker-label">
+                <span className="muted">Run as:</span>
+                <select
+                  className="mode-select"
+                  aria-label="Bot for new routines"
+                  value={routineBotId}
+                  onChange={(event) => setRoutineBotId(event.target.value)}
+                >
+                  {bots.map((bot) => (
+                    <option key={bot.id} value={bot.id}>
+                      {bot.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <button className="btn ghost" onClick={() => void addRoutine('morning_briefing')}>
                 + 08:00 briefing
               </button>
               <button className="btn ghost" onClick={() => void addRoutine('inbox_triage')}>
                 + 08:00 inbox triage
               </button>
+              <button className="btn primary" onClick={() => setShowCustomRoutine((v) => !v)}>
+                {showCustomRoutine ? 'Cancel custom' : '+ Custom routine'}
+              </button>
             </div>
+            {showCustomRoutine ? (
+              <section className="settings-card" style={{ marginBottom: 14 }}>
+                <h3>New scheduled routine</h3>
+                <div className="row wrap">
+                  <input
+                    value={customRoutineName}
+                    placeholder="Routine name (e.g. Weekly fitness check-in)"
+                    onChange={(event) => setCustomRoutineName(event.target.value)}
+                  />
+                  <input
+                    value={customRoutineCron}
+                    placeholder="Cron (e.g. 0 9 * * 1)"
+                    style={{ maxWidth: 180 }}
+                    onChange={(event) => setCustomRoutineCron(event.target.value)}
+                  />
+                </div>
+                <textarea
+                  className="coding-prompt"
+                  rows={3}
+                  placeholder="Instructions for the bot when this routine runs…"
+                  value={customRoutineInstructions}
+                  onChange={(event) => setCustomRoutineInstructions(event.target.value)}
+                />
+                <button
+                  className="btn primary"
+                  disabled={!customRoutineName.trim() || !customRoutineCron.trim() || !customRoutineInstructions.trim()}
+                  onClick={() => void createCustomRoutine()}
+                >
+                  Create routine
+                </button>
+              </section>
+            ) : null}
             <div className="cards">
               {routines.map((routine) => {
                 let spec: any = {};
@@ -1250,10 +1663,24 @@ export default function App() {
                 } catch {
                   spec = {};
                 }
+                const routineBot = routine.bot_id ? botsById.get(routine.bot_id) : undefined;
+                const isEditing = editingRoutineId === routine.id;
                 return (
                   <div key={routine.id} className="task-card">
                     <div className="task-top">
-                      <span className="task-title">{routine.name}</span>
+                      <div className="task-title-group">
+                        <span className="task-title">{routine.name}</span>
+                        <BotChip
+                          botId={routine.bot_id}
+                          botName={routine.botName ?? routineBot?.name}
+                          avatarUpdatedAt={
+                            routine.botAvatarUpdatedAt ??
+                            routineBot?.avatarUpdatedAt ??
+                            routineBot?.avatar_updated_at
+                          }
+                          hasAvatar={routineBot?.hasAvatar ?? Boolean(routine.botAvatarUpdatedAt)}
+                        />
+                      </div>
                       <Badge tone={routine.enabled ? 'cyan' : 'neutral'}>
                         {routine.enabled ? 'enabled' : 'paused'}
                       </Badge>
@@ -1263,17 +1690,58 @@ export default function App() {
                       {spec.cron ?? 'cron'} · next {spec.nextRunAt ? new Date(spec.nextRunAt).toLocaleString() : '—'} ·
                       runs {routine.consecutive_unopened ?? 0} unopened
                     </div>
-                    <div className="approval-actions">
-                      <button className="btn primary" onClick={() => void runRoutineNow(routine.id)}>
-                        Run now
-                      </button>
-                      <button
-                        className="btn ghost"
-                        onClick={() => void toggleRoutine(routine.id, !routine.enabled)}
-                      >
-                        {routine.enabled ? 'Pause' : 'Enable'}
-                      </button>
-                    </div>
+                    {isEditing ? (
+                      <div className="routine-edit-box">
+                        <div className="row wrap">
+                          <input
+                            value={editRoutineName}
+                            placeholder="Routine name"
+                            onChange={(event) => setEditRoutineName(event.target.value)}
+                          />
+                          <input
+                            value={editRoutineCron}
+                            placeholder="Cron (e.g. 0 8 * * *)"
+                            style={{ maxWidth: 160 }}
+                            onChange={(event) => setEditRoutineCron(event.target.value)}
+                          />
+                          <select
+                            className="mode-select"
+                            aria-label="Bot for this routine"
+                            value={editRoutineBotId}
+                            onChange={(event) => setEditRoutineBotId(event.target.value)}
+                          >
+                            {bots.map((bot) => (
+                              <option key={bot.id} value={bot.id}>
+                                {bot.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="approval-actions">
+                          <button className="btn primary" onClick={() => void saveEditRoutine(routine.id)}>
+                            Save routine
+                          </button>
+                          <button className="btn ghost" onClick={() => setEditingRoutineId('')}>
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="approval-actions" style={{ marginTop: 8 }}>
+                        <button className="btn primary" onClick={() => void runRoutineNow(routine.id)}>
+                          Run now
+                        </button>
+                        <button
+                          className="btn ghost"
+                          onClick={() => void toggleRoutine(routine.id, !routine.enabled)}
+                        >
+                          {routine.enabled ? 'Pause' : 'Enable'}
+                        </button>
+                        <button className="btn ghost" onClick={() => beginEditRoutine(routine)}>
+                          Edit
+                        </button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1282,7 +1750,7 @@ export default function App() {
                   <Mascot size={44} />
                   <div>
                     <div>No routines yet</div>
-                    <div className="muted">Add the 08:00 briefing and inbox triage presets above.</div>
+                    <div className="muted">Add the 08:00 briefing, inbox triage, or a custom routine above.</div>
                   </div>
                 </div>
               ) : null}
@@ -1318,17 +1786,32 @@ export default function App() {
               <textarea
                 className="coding-prompt"
                 rows={5}
-                placeholder="What should Buddy change or add? Include how to run the tests."
+                placeholder="What should the bot change or add? Include how to run the tests."
                 value={codingPrompt}
                 onChange={(event) => setCodingPrompt(event.target.value)}
               />
-              <div className="row">
+              <div className="row wrap" style={{ alignItems: 'center' }}>
+                <label className="picker-label">
+                  <span className="muted">Bot:</span>
+                  <select
+                    className="mode-select"
+                    aria-label="Bot for coding run"
+                    value={codingBotId}
+                    onChange={(event) => setCodingBotId(event.target.value)}
+                  >
+                    {bots.map((bot) => (
+                      <option key={bot.id} value={bot.id}>
+                        {bot.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 <ModelSelect
                   inventory={modelInventory}
                   value={codingModel}
                   onChange={pickCodingModel}
                   onOpen={() => void loadModels()}
-                  title="Model for this coding run (automatic = ZCode default)"
+                  title="Model for this coding run (automatic = bot / ZCode default)"
                 />
               </div>
               <button
@@ -1344,30 +1827,62 @@ export default function App() {
 
         {tab === 'activity' ? (
           <div className="panel">
-            <h2>Activity</h2>
+            <div className="panel-head-row">
+              <h2>Activity</h2>
+              <select
+                className="mode-select filter-select"
+                aria-label="Filter activity by bot"
+                value={activityBotFilter}
+                onChange={(event) => setActivityBotFilter(event.target.value)}
+              >
+                <option value="">All bots</option>
+                {bots.map((bot) => (
+                  <option key={bot.id} value={bot.id}>
+                    {bot.name}
+                  </option>
+                ))}
+              </select>
+            </div>
             {paused ? (
               <p className="bad-text">Autonomy is paused — scheduled triggers stop and write actions are refused.</p>
             ) : null}
             <p className="muted">Persisted on this machine; survives restarts. Newest first.</p>
             <div className="activity-list">
-              {feed.map((item, index) => (
-                <div key={`${item.ts}-${index}`} className="activity-row">
-                  <span className="activity-time">{time(item.ts)}</span>
-                  <span className={`activity-kind ${item.kind}`}>{item.kind}</span>
-                  <div className="activity-body">
-                    <span className="activity-title">{item.title}</span>
-                    {item.detail ? (
-                      <div className="activity-detail">
-                        <MemoMarkdown content={item.detail} widgets={false} />
-                      </div>
+              {feed.map((item, index) => {
+                const feedBot = item.botId ? botsById.get(item.botId) : undefined;
+                return (
+                  <div key={`${item.ts}-${index}`} className="activity-row">
+                    <span className="activity-time">{time(item.ts)}</span>
+                    <span className={`activity-kind ${item.kind}`}>{item.kind}</span>
+                    {item.botName || item.botId ? (
+                      <BotChip
+                        botId={item.botId}
+                        botName={item.botName ?? feedBot?.name}
+                        avatarUpdatedAt={
+                          item.botAvatarUpdatedAt ?? feedBot?.avatarUpdatedAt ?? feedBot?.avatar_updated_at
+                        }
+                        hasAvatar={feedBot?.hasAvatar ?? Boolean(item.botAvatarUpdatedAt)}
+                      />
                     ) : null}
-                    {item.kind === 'screenshot' && shotUrls[item.file] ? (
-                      <img className="activity-shot" src={shotUrls[item.file]} alt="screenshot" />
-                    ) : null}
+                    <div className="activity-body">
+                      <span className="activity-title">{item.title}</span>
+                      {item.detail ? (
+                        <div className="activity-detail">
+                          <MemoMarkdown content={item.detail} widgets={false} />
+                        </div>
+                      ) : null}
+                      {item.kind === 'screenshot' && shotUrls[item.file] ? (
+                        <img className="activity-shot" src={shotUrls[item.file]} alt="screenshot" />
+                      ) : null}
+                    </div>
                   </div>
-                </div>
-              ))}
-              {feed.length === 0 ? <p className="muted">Loading the activity feed…</p> : null}
+                );
+              })}
+              {feed.length === 0 ? (
+                <p className="muted">
+                  {activityBotFilter ? 'No activity recorded for this bot yet.' : 'No activity yet.'}
+                </p>
+              ) : null}
             </div>
           </div>
         ) : null}
@@ -1378,7 +1893,7 @@ export default function App() {
             {approvals.length === 0 ? <p className="muted">No pending approvals.</p> : null}
             <div className="cards">
               {approvals.map((approval) => (
-                <ApprovalCard key={approval.id} approval={approval} onDecide={decide} />
+                <ApprovalCard key={approval.id} approval={approval} botsById={botsById} onDecide={decide} />
               ))}
             </div>
             {vaultRequests.length ? (
@@ -1417,16 +1932,29 @@ export default function App() {
               Load recent history
             </button>
             <div className="memory-list">
-              {approvalHistory.map((item) => (
-                <div key={item.id} className="memory-item">
-                  <Badge tone={item.status === 'allowed' ? 'cyan' : item.status === 'denied' ? 'danger' : 'neutral'}>
-                    {item.status}
-                  </Badge>
-                  <span>
-                    {item.tool_name} · {time(item.created_at)}
-                  </span>
-                </div>
-              ))}
+              {approvalHistory.map((item) => {
+                const histBot = item.botId ? botsById.get(item.botId) : undefined;
+                return (
+                  <div key={item.id} className="memory-item">
+                    <Badge tone={item.status === 'allowed' ? 'cyan' : item.status === 'denied' ? 'danger' : 'neutral'}>
+                      {item.status}
+                    </Badge>
+                    {item.botName || item.botId ? (
+                      <BotChip
+                        botId={item.botId}
+                        botName={item.botName ?? histBot?.name}
+                        avatarUpdatedAt={
+                          item.botAvatarUpdatedAt ?? histBot?.avatarUpdatedAt ?? histBot?.avatar_updated_at
+                        }
+                        hasAvatar={histBot?.hasAvatar ?? Boolean(item.botAvatarUpdatedAt)}
+                      />
+                    ) : null}
+                    <span>
+                      {item.tool_name} · {time(item.created_at)}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           </div>
         ) : null}
@@ -1736,6 +2264,43 @@ export default function App() {
             ) : null}
           </div>
         </div>
+      ) : null}
+      {wizardOpen ? (
+        <BotWizard
+          modelInventory={modelInventory}
+          docsHome={info?.docsHome}
+          onRefreshModels={() => void loadModels()}
+          onClose={() => setWizardOpen(false)}
+          onCreated={(created) => {
+            setWizardOpen(false);
+            void refreshState(created.id).then(() =>
+              selectBot(created.id, { newChat: true, openChatTab: true }),
+            );
+          }}
+          onToast={setToast}
+        />
+      ) : null}
+      {settingsBotId ? (
+        <BotSettingsModal
+          botId={settingsBotId}
+          modelInventory={modelInventory}
+          onRefreshModels={() => void loadModels()}
+          onClose={() => setSettingsBotId(null)}
+          onUpdated={() => void refreshState()}
+          onDeleted={(deletedId) => {
+            setSettingsBotId(null);
+            if (activeBotRef.current === deletedId) {
+              activeBotRef.current = '';
+              setSessionId('');
+              sessionRef.current = '';
+              setMessages([]);
+              setStreamingMap({});
+              setTab('bots');
+            }
+            void refreshState();
+          }}
+          onToast={setToast}
+        />
       ) : null}
       {toast ? <div className="toast">{toast}</div> : null}
     </div>

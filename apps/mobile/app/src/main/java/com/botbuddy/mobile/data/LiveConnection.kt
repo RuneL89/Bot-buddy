@@ -28,6 +28,7 @@ class LiveConnection(
     private val tasks: TasksStore,
     private val routines: RoutinesStore? = null,
     private val vaultRequests: VaultRequestsStore? = null,
+    private val bots: BotsStore? = null,
 ) {
 
     val client = OkHttpClient.Builder()
@@ -52,6 +53,9 @@ class LiveConnection(
      * whose POST response was lost while the link was down. Called on the SSE thread.
      */
     var onReconnected: (() -> Unit)? = null
+
+    /** Fired when bot inventory state may have changed (`bot.*`, `run.*`, approvals/waits). */
+    var onBotsRefreshRequested: (() -> Unit)? = null
 
     /** Raw events for the notification service; replay-free, drops on overflow. */
     val rawEvents = MutableSharedFlow<Pair<String, JSONObject>>(
@@ -154,20 +158,33 @@ class LiveConnection(
                 "run.started" -> {
                     chat.onRunStarted(payload)
                     runs.onRunStarted(payload) // the card's acknowledged → running hand-over
+                    onBotsRefreshRequested?.invoke()
                 }
                 "message.delta" -> chat.onDelta(payload)
                 "run.finished" -> {
                     chat.onRunFinished(payload)
                     runs.onRunFinished(payload) // the card collapses into the run summary row
+                    onBotsRefreshRequested?.invoke()
+                }
+                // Multi-bot lifecycle SSE events (docs/MULTI_BOT_PLAN.md §7): keep the
+                // inventory and per-screen pickers fresh across Desktop & Phone.
+                "bot.created", "bot.updated" -> onBotsRefreshRequested?.invoke()
+                "bot.deleted" -> {
+                    bots?.onBotDeleted(payload.optText("botId"))
+                    onBotsRefreshRequested?.invoke()
                 }
                 // R1-07/HOST-01: every event below used to be silently dropped.
                 "message.queued" -> chat.onQueuedMessage(payload) // CHAT-11: the queued badge
                 "notify" -> chat.onNotify(payload) // CHAT-13: Buddy's own line in the chat
                 "autonomy.changed" -> chat.onAutonomyChanged(payload) // laptop-wide pause flag
-                "approval.created" -> approvals.onCreated(payload)
+                "approval.created" -> {
+                    approvals.onCreated(payload)
+                    onBotsRefreshRequested?.invoke()
+                }
                 "approval.decided" -> {
                     approvals.onDecided(payload)
                     chat.onApprovalDecided(payload) // F-21: the run summary's "· 1 ask" count
+                    onBotsRefreshRequested?.invoke()
                 }
                 "run.event" -> {
                     activity.onRunEvent(payload)
@@ -187,8 +204,14 @@ class LiveConnection(
                 // V-14 (docs/VAULT_PLAN.md §8): the capture loop — a run asked for vault
                 // information; the requests store holds it until `vault.resolved` (any
                 // outcome: fulfilled, denied, expired) removes it.
-                "vault.requested" -> vaultRequests?.onRequested(payload)
-                "vault.resolved" -> vaultRequests?.onResolved(payload)
+                "vault.requested" -> {
+                    vaultRequests?.onRequested(payload)
+                    onBotsRefreshRequested?.invoke()
+                }
+                "vault.resolved" -> {
+                    vaultRequests?.onResolved(payload)
+                    onBotsRefreshRequested?.invoke()
+                }
                 "gmail.newMessage",
                 "event.emitted",
                 -> Unit

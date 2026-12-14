@@ -15,6 +15,7 @@ Kotlin/Compose client. UI changes follow `docs/MOBILE_UX_PLAN.md` §5; features 
 - **Tests are pure JVM** (`app/src/test/...`, no Android framework): business logic lives in `data/` classes so it stays unit-testable. House style: `FinalEarlierTest.kt`, `VaultTest.kt`, `ClassificationCacheTest.kt`.
 - **Visibility bias**: classification/unavailable/offline failures must never hide content — rows render visible until a confirmed label folds them.
 - **Approval/decision cards always render on pinned surfaces** above the composer — collapse/fold logic must never make an ask unreachable (AC-CU-3 pattern).
+- **Bottom navigation is exactly 4 tabs** (`Bots · Chat · Tasks · Hub`, landing on `Bots`): new screens live inside a tab as sub-screens — never a fifth tab.
 - Secrets, tokens, env values: masked or names-only in UI; never logged; never persisted.
 - `X-BB-Device` + Bearer headers ride `ApiClient.request` for every device call; the host allowlist is the security boundary — the phone never assumes a route exists.
 
@@ -26,7 +27,7 @@ Kotlin/Compose client. UI changes follow `docs/MOBILE_UX_PLAN.md` §5; features 
 
 ## Verification
 
-`./gradlew testReleaseUnitTest --rerun-tasks` and `./gradlew assembleRelease` from `apps/mobile` — full suite green (450+ tests), release build succeeds. Evidence tails with EXIT CODE markers under `.state/evidence/`.
+`./gradlew testReleaseUnitTest --rerun-tasks` and `./gradlew assembleRelease` from `apps/mobile` — full suite green (465+ tests), release build succeeds. Evidence tails with EXIT CODE markers under `.state/evidence/`.
 
 ## Child DOX Index
 

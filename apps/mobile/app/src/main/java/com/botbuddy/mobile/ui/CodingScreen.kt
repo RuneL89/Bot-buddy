@@ -2,7 +2,10 @@ package com.botbuddy.mobile.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,10 +28,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,6 +43,8 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
+import com.botbuddy.mobile.data.BotSummaryUi
+import com.botbuddy.mobile.data.BotsStore
 import com.botbuddy.mobile.data.FolderChoice
 import com.botbuddy.mobile.data.ModelOption
 import com.botbuddy.mobile.data.filterModelOptions
@@ -56,6 +63,7 @@ import org.json.JSONObject
  * roots (HW-3) — plus model selection, and after start an in-place task link that jumps
  * to the run's live card in Tasks. The prompt field and the full-auto start are unchanged.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CodingScreen(
     api: ApiClient,
@@ -65,7 +73,17 @@ fun CodingScreen(
     pendingCount: Int = 0,
     onOpenDecisions: () -> Unit = {},
     onBack: () -> Unit = {},
+    botsStore: BotsStore? = null,
 ) {
+    val fallbackBots = remember { kotlinx.coroutines.flow.MutableStateFlow<List<BotSummaryUi>>(emptyList()) }
+    val bots by (botsStore?.bots ?: fallbackBots).collectAsState()
+    var selectedBotId by rememberSaveable { mutableStateOf("") }
+    var botMenuOpen by remember { mutableStateOf(false) }
+    val primaryBot = bots.firstOrNull { it.isPrimary } ?: bots.firstOrNull()
+    val effectiveBot = bots.firstOrNull { it.id == selectedBotId } ?: primaryBot
+    val effectiveBotId = effectiveBot?.id.orEmpty()
+    val effectiveBotName = effectiveBot?.name?.ifBlank { null } ?: "Bot Buddy"
+
     var projectPath by remember { mutableStateOf("") }
     var prompt by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -124,6 +142,7 @@ fun CodingScreen(
                 val body = JSONObject()
                     .put("projectPath", projectPath.trim())
                     .put("prompt", prompt.trim())
+                if (effectiveBotId.isNotEmpty()) body.put("botId", effectiveBotId)
                 if (modelRef.isNotEmpty()) body.put("model", modelRef)
                 val result = withContext(Dispatchers.IO) { JSONObject(api.request("/coding/start", "POST", body)) }
                 onToast("Coding run started")
@@ -173,41 +192,64 @@ fun CodingScreen(
                 OutlinedTextField(
                     value = prompt,
                     onValueChange = { prompt = it },
-                    label = { Text("What should Buddy do?") },
+                    label = { Text("What should $effectiveBotName do?") },
                     modifier = Modifier.fillMaxWidth(),
                     minLines = 3,
                     maxLines = 6,
                 )
-                Row(modifier = Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(top = 10.dp),
+                ) {
                     Button(
                         onClick = { start() },
                         enabled = !busy && projectPath.isNotBlank() && prompt.isNotBlank(),
                     ) { Text(if (busy) "Starting…" else "Start coding run") }
-                    Spacer(Modifier.width(12.dp))
-                    // Model for this run (existing /models; same refs the chat composer sends).
-                    androidx.compose.material3.OutlinedButton(onClick = { modelsOpen = true }) {
-                        Text(
-                            models.firstOrNull { it.ref == modelRef }?.label ?: "Model: automatic",
-                            maxLines = 1,
-                            softWrap = false,
-                        )
+                    if (bots.isNotEmpty()) {
+                        Box {
+                            OutlinedButton(onClick = { botMenuOpen = true }) {
+                                Text("Bot: $effectiveBotName ⌄", maxLines = 1, softWrap = false)
+                            }
+                            DropdownMenu(expanded = botMenuOpen, onDismissRequest = { botMenuOpen = false }) {
+                                for (bot in bots) {
+                                    DropdownMenuItem(
+                                        text = { Text(bot.name) },
+                                        onClick = {
+                                            selectedBotId = bot.id
+                                            botMenuOpen = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
                     }
-                    DropdownMenu(expanded = modelsOpen, onDismissRequest = { modelsOpen = false }) {
-                        DropdownMenuItem(
-                            text = { Text("Model: automatic") },
-                            onClick = {
-                                modelRef = ""
-                                modelsOpen = false
-                            },
-                        )
-                        for (option in filterModelOptions(models, "")) {
+                    // Model for this run (existing /models; same refs the chat composer sends).
+                    Box {
+                        androidx.compose.material3.OutlinedButton(onClick = { modelsOpen = true }) {
+                            Text(
+                                models.firstOrNull { it.ref == modelRef }?.label ?: "Model: automatic",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        DropdownMenu(expanded = modelsOpen, onDismissRequest = { modelsOpen = false }) {
                             DropdownMenuItem(
-                                text = { Text(option.label) },
+                                text = { Text("Model: automatic") },
                                 onClick = {
-                                    modelRef = option.ref
+                                    modelRef = ""
                                     modelsOpen = false
                                 },
                             )
+                            for (option in filterModelOptions(models, "")) {
+                                DropdownMenuItem(
+                                    text = { Text(option.label) },
+                                    onClick = {
+                                        modelRef = option.ref
+                                        modelsOpen = false
+                                    },
+                                )
+                            }
                         }
                     }
                 }

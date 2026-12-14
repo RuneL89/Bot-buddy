@@ -1,12 +1,23 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import type { BotRecord } from '@botbuddy/shared';
-import { botsRoot } from './paths.js';
+import type { BotFileEntry, BotRecord } from '@botbuddy/shared';
+import { botsRoot, docsHome } from './paths.js';
 
-const DOCTRINE = `# Bot Buddy workspace
+export const BOT_MARKER_FILE = '.botbuddy-bot';
+export const PERSONALITY_FILE = 'personality.md';
+export const PURPOSE_FILE = 'purpose.md';
 
-You are **Buddy**, the owner's local desktop agent. You run on the owner's Windows PC through Bot Buddy.
-You are not a coding assistant first: you are a capable assistant who can use the whole machine.
+const RESERVED_SLUGS = new Set(['primary', 'wizard', 'bots', 'new', 'default', 'system', 'admin']);
+
+function buildDoctrine(botName: string, isPrimary: boolean): string {
+  const roleHeader = isPrimary
+    ? `You are **Buddy**, the owner's local desktop agent. You run on the owner's Windows PC through Bot Buddy.\nYou are not a coding assistant first: you are a capable assistant who can use the whole machine.`
+    : `You are **${botName}**, a specialized Bot Buddy agent running on the owner's Windows PC.\nBefore starting any new task, ALWAYS consult your workspace's \`personality.md\` and \`purpose.md\` and stay faithful to your defined role, tone, and operating rules.\n- Place reference materials and user-uploaded documents in \`files/\`.\n- Save deliverables and generated artifacts in \`outputs/\` (and Office documents under the Bot Buddy Office folder when using ArtCraft).\n- Do not modify \`personality.md\`, \`purpose.md\`, or \`AGENTS.md\` unless the owner explicitly asks you to (edits require an approval card).`;
+
+  return `# Bot Buddy workspace
+
+${roleHeader}
 
 ## Operating doctrine
 - Prefer the narrowest tool that does the job. Use Bot Buddy MCP tools (botbuddy-gmail, botbuddy-calendar,
@@ -28,18 +39,221 @@ You are not a coding assistant first: you are a capable assistant who can use th
 - Keep the owner informed with short, concrete messages. Ask only when a decision is genuinely theirs.
 - When a multi-step task is done, report the outcome and the artifacts you produced.
 `;
+}
 
-export function ensureBotWorkspace(bot: BotRecord): string {
-  const ws = bot.workspacePath ?? (bot as unknown as { workspace_path?: string }).workspace_path;
-  if (!ws) throw new Error('bot workspace path is missing');
-  for (const dir of ['files', 'skills', 'notes', 'downloads', path.join('.zcode')]) {
+export function isPrimaryBotRecord(bot: any): boolean {
+  return Boolean(bot?.is_primary === 1 || bot?.isPrimary === true || bot?.slug === 'primary');
+}
+
+export function slugifyBotName(input: string): string {
+  const cleaned = String(input ?? '')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  if (!cleaned || RESERVED_SLUGS.has(cleaned)) {
+    return `${cleaned || 'bot'}-specialist`;
+  }
+  return cleaned;
+}
+
+export function botWorkspacePath(bot: BotRecord | any): string {
+  const ws = bot?.workspacePath ?? bot?.workspace_path;
+  if (!ws || typeof ws !== 'string') throw new Error('bot workspace path is missing');
+  return ws;
+}
+
+export function ensureBotWorkspace(
+  bot: BotRecord | any,
+  seed?: { personalityMd?: string; purposeMd?: string; refreshAgents?: boolean },
+): string {
+  const ws = botWorkspacePath(bot);
+  const primary = isPrimaryBotRecord(bot);
+  const dirs = primary
+    ? ['files', 'outputs', 'skills', 'notes', 'downloads', '.zcode']
+    : ['files', 'outputs', 'skills', 'notes', 'downloads', '.zcode'];
+  for (const dir of dirs) {
     mkdirSync(path.join(ws, dir), { recursive: true });
   }
+  if (!primary) {
+    const markerPath = path.join(ws, BOT_MARKER_FILE);
+    if (!existsSync(markerPath)) {
+      writeFileSync(
+        markerPath,
+        JSON.stringify(
+          {
+            botId: bot.id,
+            slug: bot.slug,
+            createdAt: bot.created_at ?? bot.createdAt ?? new Date().toISOString(),
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+    }
+    const personalityPath = path.join(ws, PERSONALITY_FILE);
+    if (typeof seed?.personalityMd === 'string') {
+      writeFileSync(personalityPath, seed.personalityMd, 'utf8');
+    } else if (!existsSync(personalityPath)) {
+      writeFileSync(personalityPath, `# ${bot.name} — Personality\n\n`, 'utf8');
+    }
+    const purposePath = path.join(ws, PURPOSE_FILE);
+    if (typeof seed?.purposeMd === 'string') {
+      writeFileSync(purposePath, seed.purposeMd, 'utf8');
+    } else if (!existsSync(purposePath)) {
+      writeFileSync(purposePath, `# ${bot.name} — Purpose\n\n`, 'utf8');
+    }
+  }
   const agents = path.join(ws, 'AGENTS.md');
-  if (!existsSync(agents)) {
-    writeFileSync(agents, `${DOCTRINE}\n## Bot\n- Name: ${bot.name}\n- Slug: ${bot.slug}\n`, 'utf8');
+  if (!existsSync(agents) || seed?.refreshAgents) {
+    writeFileSync(
+      agents,
+      `${buildDoctrine(bot.name, primary)}\n## Bot\n- Name: ${bot.name}\n- Slug: ${bot.slug}\n`,
+      'utf8',
+    );
   }
   return ws;
+}
+
+export interface BotDocs {
+  personalityMd: string;
+  purposeMd: string;
+  hash: string | null;
+}
+
+/** Read personality.md and purpose.md straight from disk (single source of truth, D-MB-4). */
+export function readBotDocs(workspacePath: string): BotDocs {
+  const readOne = (file: string): string => {
+    const full = path.join(workspacePath, file);
+    if (!existsSync(full)) return '';
+    try {
+      return readFileSync(full, 'utf8');
+    } catch {
+      return '';
+    }
+  };
+  const personalityMd = readOne(PERSONALITY_FILE);
+  const purposeMd = readOne(PURPOSE_FILE);
+  const combined = `${personalityMd.trim()}\0${purposeMd.trim()}`;
+  const hash =
+    personalityMd.trim() || purposeMd.trim()
+      ? createHash('sha256').update(combined, 'utf8').digest('hex')
+      : null;
+  return { personalityMd, purposeMd, hash };
+}
+
+/** Write personality.md and/or purpose.md directly to the bot's PC folder. */
+export function writeBotDocs(
+  workspacePath: string,
+  patch: { personalityMd?: string; purposeMd?: string },
+): BotDocs {
+  mkdirSync(workspacePath, { recursive: true });
+  if (typeof patch.personalityMd === 'string') {
+    writeFileSync(path.join(workspacePath, PERSONALITY_FILE), patch.personalityMd, 'utf8');
+  }
+  if (typeof patch.purposeMd === 'string') {
+    writeFileSync(path.join(workspacePath, PURPOSE_FILE), patch.purposeMd, 'utf8');
+  }
+  return readBotDocs(workspacePath);
+}
+
+/**
+ * Guard before permanently wiping a bot folder (D-MB-9):
+ * refuses drive roots, system directories, user home, docsHome, botsRoot itself,
+ * and any folder that does not carry a matching `.botbuddy-bot` marker for `botId`.
+ */
+export function isSafeBotFolderForDeletion(workspacePath: string, botId: string): { ok: boolean; reason?: string } {
+  const resolved = path.resolve(workspacePath);
+  const parsed = path.parse(resolved);
+  if (resolved.toLowerCase() === parsed.root.toLowerCase()) {
+    return { ok: false, reason: 'refused: workspace path is a drive root' };
+  }
+  const forbidden = [
+    process.env.USERPROFILE,
+    docsHome,
+    botsRoot,
+    path.join(botsRoot, 'primary'),
+    process.env.SystemRoot,
+    process.env.ProgramFiles,
+    process.env['ProgramFiles(x86)'],
+    process.env.APPDATA,
+    process.env.LOCALAPPDATA,
+  ]
+    .filter((entry): entry is string => Boolean(entry))
+    .map((entry) => path.resolve(entry).toLowerCase());
+  const lower = resolved.toLowerCase();
+  if (forbidden.includes(lower)) {
+    return { ok: false, reason: 'refused: workspace path is a protected directory' };
+  }
+  if (/^[a-z]:\\(?:windows|program files|program files \(x86\)|programdata)(?:\\|$)/i.test(resolved)) {
+    return { ok: false, reason: 'refused: workspace path is inside a system directory' };
+  }
+  if (!existsSync(resolved)) {
+    return { ok: true };
+  }
+  const markerPath = path.join(resolved, BOT_MARKER_FILE);
+  if (!existsSync(markerPath)) {
+    return { ok: false, reason: `refused: missing ${BOT_MARKER_FILE} ownership marker` };
+  }
+  try {
+    const marker = JSON.parse(readFileSync(markerPath, 'utf8')) as { botId?: string };
+    if (marker?.botId !== botId) {
+      return { ok: false, reason: 'refused: workspace marker belongs to a different bot' };
+    }
+  } catch {
+    return { ok: false, reason: 'refused: unreadable workspace marker' };
+  }
+  return { ok: true };
+}
+
+export function listBotFolderFiles(workspacePath: string): BotFileEntry[] {
+  const entries: BotFileEntry[] = [];
+  for (const folder of ['files', 'outputs'] as const) {
+    const dir = path.join(workspacePath, folder);
+    if (!existsSync(dir)) continue;
+    let names: string[] = [];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const full = path.join(dir, name);
+      try {
+        const st = statSync(full);
+        if (!st.isFile()) continue;
+        entries.push({
+          folder,
+          name,
+          relativePath: `${folder}/${name}`,
+          size: st.size,
+          mtime: st.mtime.toISOString(),
+        });
+      } catch {
+        /* ignore unreadable entry */
+      }
+    }
+  }
+  entries.sort((a, b) => b.mtime.localeCompare(a.mtime));
+  return entries;
+}
+
+export function resolveBotSubfolderFile(
+  workspacePath: string,
+  folder: 'files' | 'outputs',
+  name: string,
+): string | null {
+  const clean = String(name ?? '').trim();
+  if (!clean || clean.includes('\0') || clean.includes('/') || clean.includes('\\') || clean === '.' || clean === '..') {
+    return null;
+  }
+  const baseDir = path.resolve(path.join(workspacePath, folder));
+  const full = path.resolve(path.join(baseDir, clean));
+  if (!full.toLowerCase().startsWith(baseDir.toLowerCase() + path.sep)) return null;
+  return full;
 }
 
 export function ensureBotRoots(): void {
@@ -52,9 +266,32 @@ export function composePrompt(input: {
   memoryDigest?: string;
   skillsDigest?: string;
   addressesDigest?: string;
+  personalityMd?: string;
+  purposeMd?: string;
+  instructionsChanged?: boolean;
+  isPrimary?: boolean;
   isNewSession: boolean;
 }): string {
-  if (!input.isNewSession) return input.userText;
+  const personality = input.personalityMd?.trim();
+  const purpose = input.purposeMd?.trim();
+  const hasSpecialistDocs = !input.isPrimary && Boolean(personality || purpose);
+
+  if (!input.isNewSession) {
+    if (input.instructionsChanged && hasSpecialistDocs) {
+      return [
+        `Updated bot instructions for ${input.botName} (personality.md / purpose.md changed on disk since your last turn — adopt these immediately):`,
+        personality ? `--- personality.md ---\n${personality}\n--- end personality.md ---` : '',
+        purpose ? `--- purpose.md ---\n${purpose}\n--- end purpose.md ---` : '',
+        '',
+        'Owner message:',
+        input.userText,
+      ]
+        .filter(Boolean)
+        .join('\n');
+    }
+    return input.userText;
+  }
+
   const memory = input.memoryDigest?.trim();
   const skills = input.skillsDigest?.trim();
   const addresses = input.addressesDigest?.trim();
@@ -75,9 +312,21 @@ export function composePrompt(input: {
     '- chips {items:["..."]} for suggested follow-ups.',
     'Prefer a widget over a plain-text list whenever the content matches one. Keep widget JSON on a single fence with no blank lines, and use normal markdown (tables, bold, links) for everything else.',
   ].join('\n');
+
+  const specialistBlock = hasSpecialistDocs
+    ? [
+        `Before starting this task, consult and follow your specialist persona and purpose below (source of truth: personality.md and purpose.md in your workspace; read reference documents from files/ and save deliverables to outputs/):`,
+        personality ? `--- personality.md ---\n${personality}\n--- end personality.md ---` : '',
+        purpose ? `--- purpose.md ---\n${purpose}\n--- end purpose.md ---` : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : '';
+
   return [
     `You are ${input.botName}, the owner's Bot Buddy agent on this Windows PC.`,
     'Follow the workspace AGENTS.md doctrine exactly.',
+    specialistBlock,
     memory ? `Known owner context (from memory):\n${memory}` : '',
     addresses
       ? `Owner addresses (use for delivery/shipping questions):\n${addresses}\n\n${addressRule}`

@@ -25,11 +25,16 @@ android {
         // collapsed the whole final answer behind the expander). 1.3.1 / 22 is the fix
         // round: ask-ending narrowed to `choice` ask widgets (Transcript.kt
         // ASK_WIDGET_TYPE); the pending-ask branch is unchanged.
-        // 1.4.0 / 23 (docs/ANSWER_CLASSIFIER_PLAN.md CU-13) releases the smart
+        // 1.4.0 / 23 (docs/ANSWER_CLASSIFIER_PLAN.md CU-13) released the smart
         // final-answer classification loop: visibility-first rendering + per-run
         // model classification (1.3.1 / 22 stays pinned as the last heuristic build).
-        versionCode = 23
-        versionName = "1.4.0"
+        // 1.5.0 / 24 releases the multi-bot feature: 4-tab bottom navigation
+        // (Bots · Chat · Tasks · Hub, landing on Bots).
+        // 1.5.1 / 25 raises the wizard/mascot read timeout to 300 s so a slow
+        // reasoning model is never cut off by the phone before the host's
+        // 240 s PhotoCraft mascot cap.
+        versionCode = 25
+        versionName = "1.5.1"
     }
 
     signingConfigs {

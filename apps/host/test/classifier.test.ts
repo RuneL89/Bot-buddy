@@ -70,6 +70,78 @@ describe('action classifier', () => {
     expect(classifyToolCall('mcp__botbuddy-vault__mystery', {}).actionClass).toBe('A3');
   });
 
+  it('classifies writes, edits, and shell writes to bot instruction files as A4 (HW-25, D-MB-6)', () => {
+    // Direct file tool writes/edits/patches — even when the file does not exist yet (existingPath omitted).
+    expect(
+      classifyToolCall('Write', { file_path: 'C:\\Users\\owner\\Documents\\Bot Buddy\\Bots\\travel\\personality.md', content: 'x' })
+        .actionClass,
+    ).toBe('A4');
+    expect(
+      classifyToolCall('Edit', { file_path: 'C:/Users/owner/Documents/Bot Buddy/Bots/travel/purpose.md', old_string: 'a', new_string: 'b' })
+        .actionClass,
+    ).toBe('A4');
+    expect(
+      classifyToolCall('ApplyPatch', { path: 'C:\\Users\\owner\\Documents\\Bot Buddy\\Bots\\travel\\personality.md' })
+        .actionClass,
+    ).toBe('A4');
+    expect(
+      classifyToolCall('Write', { file_path: 'C:\\Users\\owner\\Documents\\Bot Buddy\\Bots\\travel\\AGENTS.md', content: 'x' })
+        .actionClass,
+    ).toBe('A4');
+    expect(
+      classifyToolCall('Edit', { file_path: 'C:/Users/owner/Documents/Bot Buddy/Bots/fitness/AGENTS.md' })
+        .actionClass,
+    ).toBe('A4');
+
+    // Shell writes targeting personality.md, purpose.md, or AGENTS.md.
+    const shellCases = [
+      'Set-Content personality.md "new persona"',
+      'Add-Content -Path purpose.md -Value "extra"',
+      'echo "hi" | Out-File purpose.md',
+      'echo "hi" | tee personality.md',
+      'sed -i "s/old/new/" C:/Users/owner/Documents/Bot Buddy/Bots/travel/AGENTS.md',
+      'echo "x" > C:\\Users\\owner\\Documents\\Bot Buddy\\Bots\\travel\\personality.md',
+    ];
+    for (const command of shellCases) {
+      expect(classifyToolCall('Bash', { command }).actionClass, command).toBe('A4');
+    }
+  });
+
+  it('negative: reading personality.md/purpose.md stays A0 and creating a normal file in Bots\\travel\\outputs\\plan.md stays A2 (HW-25)', () => {
+    expect(
+      classifyToolCall('Read', { file_path: 'C:\\Users\\owner\\Documents\\Bot Buddy\\Bots\\travel\\personality.md' })
+        .actionClass,
+    ).toBe('A0');
+    expect(
+      classifyToolCall('Read', { file_path: 'C:/Users/owner/Documents/Bot Buddy/Bots/travel/purpose.md' })
+        .actionClass,
+    ).toBe('A0');
+    expect(
+      classifyToolCall('Read', { file_path: 'C:\\Users\\owner\\Documents\\Bot Buddy\\Bots\\travel\\AGENTS.md' })
+        .actionClass,
+    ).toBe('A0');
+    expect(classifyToolCall('Bash', { command: 'cat personality.md' }).actionClass).toBe('A1');
+    expect(
+      classifyToolCall('Write', {
+        file_path: 'C:\\Users\\owner\\Documents\\Bot Buddy\\Bots\\travel\\outputs\\plan.md',
+        content: '# Trip Plan',
+      }).actionClass,
+    ).toBe('A2');
+    expect(
+      classifyToolCall('Write', {
+        file_path: 'C:/Users/owner/Documents/Bot Buddy/Bots/travel/files/notes.md',
+        content: 'reference',
+      }).actionClass,
+    ).toBe('A2');
+    // Normal project AGENTS.md outside Bots\ is not matched by the Bots\<slug>\AGENTS.md rule.
+    expect(
+      classifyToolCall('Write', {
+        file_path: 'C:\\Users\\owner\\projects\\demo\\AGENTS.md',
+        content: '# Demo',
+      }).actionClass,
+    ).toBe('A2');
+  });
+
   it('fails closed for unknown tools', () => {
     expect(classifyToolCall('mcp__mystery__do_thing', {}).actionClass).toBe('A3');
   });

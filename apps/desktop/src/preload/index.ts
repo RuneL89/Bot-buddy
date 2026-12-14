@@ -3,6 +3,10 @@ import { contextBridge, ipcRenderer } from 'electron';
 const api = {
   request: (payload: { path: string; method?: string; body?: unknown }) =>
     ipcRenderer.invoke('host:request', payload),
+  requestDataUrl: (endpointPath: string) => ipcRenderer.invoke('host:requestDataUrl', endpointPath),
+  uploadFiles: (endpointPath: string) => ipcRenderer.invoke('host:uploadFiles', endpointPath),
+  downloadFile: (payload: { path: string; suggestedName: string; mode?: 'save' | 'open' }) =>
+    ipcRenderer.invoke('host:downloadFile', payload),
   fileUrl: (file: string) => ipcRenderer.invoke('host:fileDataUrl', file),
   getInfo: () => ipcRenderer.invoke('app:info'),
   restartHost: () => ipcRenderer.invoke('host:restart'),

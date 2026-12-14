@@ -1,10 +1,13 @@
-import { mkdtempSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import { ApprovalManager } from '../src/approvals.js';
 import { PairingBroker, hashToken } from '../src/devices.js';
+import { mascotPreviewsDir, resolveBaseMascotPath } from '../src/mascot-gen.js';
+import { botsRoot } from '../src/paths.js';
 import { PolicyEngine } from '../src/policy.js';
 import { HostServer } from '../src/server.js';
 import { Store } from '../src/store.js';
@@ -659,6 +662,256 @@ describe('run classification device route (HW-26)', () => {
     ];
     for (const [method, url] of refused) {
       const res = await tailnet.inject({ method, url, headers });
+      expect(res.statusCode, `${method} ${url}`).toBe(403);
+    }
+
+    await server.app.close();
+    await tailnet.close();
+    store.close();
+  });
+});
+
+// Multi-bot system (owner-review list 2026-12-13, docs/MULTI_BOT_PLAN.md §4, HW-28/HW-29):
+// full Desktop + Phone parity for bot inventory, CRUD, AI setup wizard, ArtCraft mascot
+// preview/regeneration, and workspace files. POST /bots on phone always derives botsRoot/<slug>
+// server-side; POST /bots/:id/open-folder stays desktop-only (403).
+describe('multi-bot device routes (HW-28/HW-29)', () => {
+  function multipartFile(filename: string, content: string, contentType = 'text/plain') {
+    const boundary = '----BotBuddyMultiBotTestBoundary';
+    const payload = Buffer.from(
+      `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
+        `Content-Type: ${contentType}\r\n\r\n` +
+        `${content}\r\n` +
+        `--${boundary}--\r\n`,
+      'utf8',
+    );
+    return { contentType: `multipart/form-data; boundary=${boundary}`, payload };
+  }
+
+  it('admits every multi-bot tailnet rule, enforces botsRoot derivation, and attributes phone:<device-id>', async () => {
+    const store = tempStore();
+    const server = tempServer(store);
+    const tailnet = tailnetOf(server, store);
+    const device = store.createDevice({ name: 'Test Phone', tokenHash: hashToken('devtoken') });
+    const headers = { authorization: 'Bearer devtoken', 'x-bb-device': device.id };
+
+    const slug = `phone-bot-${randomBytes(4).toString('hex')}`;
+    const slugNoHeader = `phone-bot-nh-${randomBytes(4).toString('hex')}`;
+    const previewJobId = randomBytes(10).toString('hex');
+    const previewFile = path.join(mascotPreviewsDir(), `${previewJobId}.png`);
+    const createdPaths: string[] = [];
+
+    try {
+      // 1. POST /bots — phone ignores a custom workspacePath outside botsRoot and derives botsRoot/<slug>.
+      const outsidePath = path.join(os.tmpdir(), 'outside-phone-bot-attempt');
+      const createRes = await tailnet.inject({
+        method: 'POST',
+        url: '/bots',
+        headers,
+        payload: {
+          name: 'Travel Planner',
+          slug,
+          tagline: 'Plans itineraries',
+          model: 'deepseek/deepseek-chat',
+          workspacePath: outsidePath,
+          personalityMd: '# Travel Planner\nWarm and concise.\n',
+          purposeMd: '# Purpose\nPlan weekend trips.\n',
+        },
+      });
+      expect(createRes.statusCode).toBe(201);
+      const created = createRes.json();
+      createdPaths.push(created.workspace_path);
+      expect(path.resolve(created.workspace_path)).toBe(path.resolve(path.join(botsRoot, created.slug)));
+      expect(created.workspace_path).not.toBe(outsidePath);
+      expect(existsSync(outsidePath)).toBe(false);
+      expect(existsSync(path.join(created.workspace_path, '.botbuddy-bot'))).toBe(true);
+
+      const createAudit = store.listAudit(10).find((a) => a.botId === created.id && a.resultSummary?.includes('bot created'));
+      expect(createAudit?.actor).toBe(`phone:${device.id}`);
+
+      // Verify phone POST /bots WITHOUT X-BB-Device still enforces botsRoot & device actor via req.device.
+      const createNoHeader = await tailnet.inject({
+        method: 'POST',
+        url: '/bots',
+        headers: { authorization: 'Bearer devtoken' },
+        payload: {
+          name: 'No Header Bot',
+          slug: slugNoHeader,
+          model: 'deepseek/deepseek-chat',
+          workspacePath: outsidePath,
+        },
+      });
+      expect(createNoHeader.statusCode).toBe(201);
+      const createdNh = createNoHeader.json();
+      createdPaths.push(createdNh.workspace_path);
+      expect(path.resolve(createdNh.workspace_path)).toBe(path.resolve(path.join(botsRoot, createdNh.slug)));
+      const nhAudit = store.listAudit(10).find((a) => a.botId === createdNh.id && a.resultSummary?.includes('bot created'));
+      expect(nhAudit?.actor).toBe(`phone:${device.id}`);
+
+      // 2. GET /bots
+      const listRes = await tailnet.inject({ method: 'GET', url: '/bots', headers });
+      expect(listRes.statusCode).toBe(200);
+      expect((listRes.json() as any[]).some((b) => b.id === created.id)).toBe(true);
+
+      // 3. GET /bots/:id
+      const getRes = await tailnet.inject({ method: 'GET', url: `/bots/${created.id}`, headers });
+      expect(getRes.statusCode).toBe(200);
+      expect(getRes.json().personalityMd).toContain('Warm and concise.');
+      expect(getRes.json().purposeMd).toContain('Plan weekend trips.');
+
+      // 4. PUT /bots/:id — updates disk docs and attributes phone:<device-id>
+      const putRes = await tailnet.inject({
+        method: 'PUT',
+        url: `/bots/${created.id}`,
+        headers,
+        payload: {
+          tagline: 'Weekend trip specialist',
+          personalityMd: '# Travel Planner\nUpbeat and practical.\n',
+        },
+      });
+      expect(putRes.statusCode).toBe(200);
+      expect(putRes.json().tagline).toBe('Weekend trip specialist');
+      expect(putRes.json().personalityMd).toContain('Upbeat and practical.');
+      const updateAudit = store.listAudit(10).find((a) => a.botId === created.id && a.resultSummary?.includes('bot updated'));
+      expect(updateAudit?.actor).toBe(`phone:${device.id}`);
+
+      // 5-7. Wizard routes: POST /bots/wizard/questions, /draft, /mascot (400 validation proves admission without network/CLI).
+      const qRes = await tailnet.inject({
+        method: 'POST',
+        url: '/bots/wizard/questions',
+        headers,
+        payload: { pitch: '' },
+      });
+      expect(qRes.statusCode).toBe(400);
+
+      const dRes = await tailnet.inject({
+        method: 'POST',
+        url: '/bots/wizard/draft',
+        headers,
+        payload: { pitch: '' },
+      });
+      expect(dRes.statusCode).toBe(400);
+
+      const mRes = await tailnet.inject({
+        method: 'POST',
+        url: '/bots/wizard/mascot',
+        headers,
+        payload: { name: '' },
+      });
+      expect(mRes.statusCode).toBe(400);
+
+      // 8. GET /bots/wizard/mascot/:jobId (valid 16-32 hex id admitted -> 200 image/png).
+      const basePng = readFileSync(resolveBaseMascotPath());
+      writeFileSync(previewFile, basePng);
+      const previewRes = await tailnet.inject({
+        method: 'GET',
+        url: `/bots/wizard/mascot/${previewJobId}`,
+        headers,
+      });
+      expect(previewRes.statusCode).toBe(200);
+      expect(previewRes.headers['content-type']).toContain('image/png');
+      expect(previewRes.rawPayload.subarray(0, 8).equals(basePng.subarray(0, 8))).toBe(true);
+
+      // 9. GET /bots/:id/avatar (404 when absent, 200 image/png when present).
+      const noAvatar = await tailnet.inject({ method: 'GET', url: `/bots/${created.id}/avatar`, headers });
+      expect(noAvatar.statusCode).toBe(404);
+      writeFileSync(path.join(created.workspace_path, 'avatar.png'), basePng);
+      const hasAvatar = await tailnet.inject({ method: 'GET', url: `/bots/${created.id}/avatar`, headers });
+      expect(hasAvatar.statusCode).toBe(200);
+      expect(hasAvatar.headers['content-type']).toContain('image/png');
+
+      // 10. POST /bots/:id/avatar/generate (400 on bad model proves admission without spawning runner).
+      const genAvatar = await tailnet.inject({
+        method: 'POST',
+        url: `/bots/${created.id}/avatar/generate`,
+        headers,
+        payload: { model: 'not-a-valid-ref' },
+      });
+      expect(genAvatar.statusCode).toBe(400);
+
+      // 11-14. Workspace files: POST / GET / download / DELETE /bots/:id/files.
+      const mp = multipartFile('itinerary.txt', 'Day 1: Helsinki');
+      const uploadRes = await tailnet.inject({
+        method: 'POST',
+        url: `/bots/${created.id}/files`,
+        headers: { ...headers, 'content-type': mp.contentType },
+        payload: mp.payload,
+      });
+      expect(uploadRes.statusCode).toBe(200);
+      expect(uploadRes.json().ok).toBe(true);
+      expect(uploadRes.json().files).toEqual([{ name: 'itinerary.txt', size: 15, folder: 'files' }]);
+
+      const listFiles = await tailnet.inject({ method: 'GET', url: `/bots/${created.id}/files`, headers });
+      expect(listFiles.statusCode).toBe(200);
+      expect((listFiles.json().files as any[]).some((f) => f.folder === 'files' && f.name === 'itinerary.txt')).toBe(true);
+
+      const dlRes = await tailnet.inject({
+        method: 'GET',
+        url: `/bots/${created.id}/files/download?folder=files&name=itinerary.txt`,
+        headers,
+      });
+      expect(dlRes.statusCode).toBe(200);
+      expect(dlRes.body).toBe('Day 1: Helsinki');
+
+      const delFileRes = await tailnet.inject({
+        method: 'DELETE',
+        url: `/bots/${created.id}/files?folder=files&name=itinerary.txt`,
+        headers,
+      });
+      expect(delFileRes.statusCode).toBe(200);
+      expect(delFileRes.json()).toEqual({ ok: true });
+
+      // 15. DELETE /bots/:id — deletes DB rows + workspace folder, attributes phone:<device-id>.
+      const delRes = await tailnet.inject({ method: 'DELETE', url: `/bots/${created.id}`, headers });
+      expect(delRes.statusCode).toBe(200);
+      expect(delRes.json()).toEqual({ ok: true, deletedId: created.id });
+      expect(existsSync(created.workspace_path)).toBe(false);
+      const deleteAudit = store.listAudit(10).find((a) => a.botId === created.id && a.resultSummary?.includes('bot deleted'));
+      expect(deleteAudit?.actor).toBe(`phone:${device.id}`);
+
+      // Clean up the second bot through the route too.
+      expect((await tailnet.inject({ method: 'DELETE', url: `/bots/${createdNh.id}`, headers })).statusCode).toBe(200);
+    } finally {
+      rmSync(previewFile, { force: true });
+      for (const dir of createdPaths) {
+        if (dir && existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+      }
+      await server.app.close();
+      await tailnet.close();
+      store.close();
+    }
+  });
+
+  it('refuses desktop-only open-folder and every multi-bot near-miss at the allowlist (403)', async () => {
+    const store = tempStore();
+    const server = tempServer(store);
+    const tailnet = tailnetOf(server, store);
+    const device = store.createDevice({ name: 'Test Phone', tokenHash: hashToken('devtoken') });
+    const headers = { authorization: 'Bearer devtoken', 'x-bb-device': device.id };
+    const bot = store.createBot({ slug: 'near-miss-bot', name: 'Helper', workspacePath: 'C:\\tmp\\near-miss' });
+
+    const refused: Array<[string, string]> = [
+      ['POST', `/bots/${bot.id}/open-folder`],
+      ['DELETE', '/bots'],
+      ['PUT', '/bots'],
+      ['GET', '/bots/wizard/mascot/not-hex'],
+      ['GET', '/bots/wizard/mascot/deadbeef'], // too short (<16 hex chars)
+      ['GET', '/bots/wizard/mascot/0123456789abcdef0123/extra'],
+      ['GET', '/bots/wizard/questions'],
+      ['GET', '/bots/wizard/draft'],
+      ['GET', `/bots/${bot.id}/files/extra`],
+      ['POST', `/bots/${bot.id}/avatar/extra`],
+      ['DELETE', `/bots/${bot.id}/avatar`],
+      ['PUT', `/bots/${bot.id}/files`],
+    ];
+    for (const [method, url] of refused) {
+      const res = await tailnet.inject({
+        method,
+        url,
+        headers,
+        payload: method === 'GET' || method === 'DELETE' ? undefined : {},
+      });
       expect(res.statusCode, `${method} ${url}`).toBe(403);
     }
 

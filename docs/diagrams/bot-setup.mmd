@@ -1,0 +1,22 @@
+%% Render: ~/.zcode/tools/mermaid-render/render.sh -i bot-setup.mmd -o ../images/bot-setup.png -b white -s 2 -w 1600
+flowchart TD
+    start["You tap + New bot"]
+    pitch["You describe the job and pick a model"]
+    ask["AI asks two to four clarifying questions"]
+    skip["Skip the questions"]
+    draft["AI drafts name, personality.md, purpose.md and suggested tools"]
+    review["You review and edit"]
+    mascot["PhotoCraft draws a custom mascot"]
+    look{"Happy with it?"}
+    tweak["Tweak or regenerate"]
+    useDefault["Skip and keep the Buddy look"]
+    create["Bot created with its own folder and mascot"]
+    ready["The new bot joins your Bots page"]
+    start --> pitch --> ask
+    ask -- "you answer" --> draft
+    ask -- "skip" --> skip --> draft
+    draft --> review --> mascot --> look
+    look -- "not yet" --> tweak --> mascot
+    look -- "approve" --> create
+    look -- "skip" --> useDefault --> create
+    create --> ready

@@ -35,6 +35,10 @@ data class TasksTask(
     val startedAtMs: Long,
     /** updated_at in epoch ms — the host stamps it on every status change. */
     val finishedAtMs: Long,
+    /** Multi-bot attribution (HW-27 / D-MB-11). */
+    val botId: String = "",
+    val botName: String = "",
+    val botAvatarUpdatedAt: String = "",
 )
 
 /** Segment counts over the whole list (the chips show them even when filtered). */
@@ -60,6 +64,9 @@ fun parseTasks(body: String): List<TasksTask> {
             error = row.optText("error"),
             startedAtMs = parseIsoMs(row.optText("created_at")),
             finishedAtMs = parseIsoMs(row.optText("updated_at")),
+            botId = row.optText("bot_id").ifBlank { row.optText("botId") },
+            botName = row.optText("botName"),
+            botAvatarUpdatedAt = row.optText("botAvatarUpdatedAt"),
         )
     }
 }
@@ -111,6 +118,10 @@ fun tasksInSegment(tasks: List<TasksTask>, segment: TaskSegment): List<TasksTask
 /** null kind = the All chip: everything, unfiltered. */
 fun filterByKind(tasks: List<TasksTask>, kind: TaskKind?): List<TasksTask> =
     if (kind == null) tasks else tasks.filter { taskKind(it) == kind }
+
+/** Blank botId = All bots; otherwise keeps tasks belonging to that bot (D-MB-11). */
+fun filterTasksByBot(tasks: List<TasksTask>, botId: String): List<TasksTask> =
+    if (botId.isBlank()) tasks else tasks.filter { it.botId == botId }
 
 // ---------- F-41: statuses speak, and a stuck task says so ----------
 
