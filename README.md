@@ -57,6 +57,26 @@ When it works, the desktop opens on the Bots page with Buddy's card at the top, 
 
 **Used, never shown.** Buddy signs in and fills checkouts straight from the vault without printing a secret; saved-card checkouts re-read the total before submitting and refuse a mismatch. Reveals, edits, and deletes are written to the audit log. Purchases still require their own approval card.
 
+## Inside the vault
+
+How the secrets are kept, and what Buddy can and cannot see during a run.
+
+**Encrypted with Windows DPAPI.** Passwords, card numbers (with expiry and CVV), secure note text, and ID numbers are encrypted with Windows DPAPI — bound to your Windows user account — and stored as `.dpapi` files in `%LOCALAPPDATA%\Bot Buddy\secrets`. The local database holds only the non-secret fields the lists need: site, username hint, card brand, last four digits, expiry and holder, labels, personal-info fields, and ID metadata. Addresses are ordinary database records, not encrypted secrets. There is no master password and no cloud sync. Passwords and card numbers never reach a tool result, a chat message, a log line, or the model provider; the only way to see one is to reveal it on your own desktop or paired phone.
+
+**Reveals are explicit and logged.** A value appears on your screen only through the Reveal action — behind a confirm dialog on the desktop or a press-and-hold on the phone — and re-masks itself after 30 seconds. Every save, reveal, edit, and delete is written to the audit log with a masked summary ("card ••4242", "login for amazon.com") and who did it (the desktop owner or the paired phone); the secret itself never enters the log.
+
+**What Buddy sees during a run.**
+
+- **Passwords are never returned.** `autofill_login` looks up the saved site (dot-boundary matching, so a saved `amazon.com` matches `amazon.com` and `www.amazon.com` but not `evil-amazon.com`), fills the username and password from the local browser helper, and tells the agent only that the form was filled. Each release is audited.
+- **Card numbers are never returned.** `pay_with_saved_card` is always an approval card. After you approve, the host issues a one-time, run-bound, 120-second payment grant; the browser helper checks the visible total before filling, re-checks before submitting, and hands off to you for 3-D Secure or CAPTCHA. The tool result carries only the last four digits, merchant, amount, and fill status.
+- **Secure notes and ID numbers are readable into the conversation.** `read_entry` returns a note's text or an ID's number in the tool result, so it enters that run's conversation. Login and card entries are refused by this tool. By default, reading a note or ID needs no approval card.
+- **Addresses are visible.** Saved addresses are included in the agent's prompt when a new chat starts, and the agent can list them with `list_owner_addresses`; `autofill_address` fills forms without returning values.
+- **Personal info is stored in the clear.** Its fields live in the database and show in the vault screens; no agent tool returns them.
+- **Capture answers are never shown.** Values typed into a capture card exist only in the submit request: they are saved into the vault and the task resumes without them — nothing is echoed to the agent, chat, event streams, audit entries, or the resume message. The agent is told to continue with its fill-only tools.
+- **Screenshots hide filled fields.** For ten minutes after a login or card fill, screenshots of that page black out password and card input fields.
+
+**The boundary is policy, not a sandbox.** Buddy runs as your Windows user and has a shell; the separation comes from the host routes and tool design, plus the hard deny list that refuses commands touching the `.dpapi` files or credential stores. The agent never receives a password or card secret from a tool.
+
 ## A chat that reads like an answer
 
 When a run finishes, the work narration folds behind a small "Earlier updates" line, and the reply keeps the part you asked for: the table, the notes, and the question Buddy ended with. Tables render as stacked cards instead of sideways scrolling. A "Thought process" chip opens the raw reasoning behind an answer. If a run ends by asking you something, the question stays up front.
