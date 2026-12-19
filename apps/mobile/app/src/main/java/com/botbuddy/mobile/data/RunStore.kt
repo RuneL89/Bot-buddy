@@ -6,9 +6,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * The run card's state machine (sprint 6, R2-01; plan §4.2) — WHAT Buddy's working state
- * is, kept free of Android classes so the JVM tests pin every transition. How it looks
- * lives in `ui/RunCard.kt`.
+ * The active run's state machine (sprint 6, R2-01; plan §4.2) — WHAT Buddy's working
+ * state is, kept free of Android classes so the JVM tests pin every transition. How it
+ * looks lives in the UI layer, where the composer strip reads [stripLine].
  *
  * One state per session: `acknowledged` (the send is in flight, before `run.started`)
  * → `running` → a finished status (`completed` | `failed` | `stopped`), with the two
@@ -31,10 +31,10 @@ enum class RunCardStatus {
 val RunCardStatus.isFinished: Boolean
     get() = this == RunCardStatus.COMPLETED || this == RunCardStatus.FAILED || this == RunCardStatus.STOPPED
 
-/** One tool call of the active run, as the Details step list renders it (✓ / ⟳ / ✗ + duration). */
+/** One tool call of the active run (outcome + duration; drives the strip's step count). */
 data class StepUi(
     val toolCallId: String,
-    /** The raw tool name — exact names stay in the step list (plan §4.2); phrases live above. */
+    /** The raw tool name (plan §4.2); phrases live above. */
     val name: String,
     /** The human action phrase for the current-action line (see [actionPhrase]). */
     val phrase: String,
@@ -47,10 +47,9 @@ data class StepUi(
 }
 
 /**
- * One run's card state. [reasoning] keeps a capped TAIL of the streamed reasoning (the
- * Details peek shows the latest thought, not the first — and the cap keeps a chatty
- * model from growing memory without bound); [currentAction] is the human phrase for the
- * action line; [lastEventAtMs] drives the reassurance timing in [cardLine].
+ * One run's live state. [currentAction] is the human phrase for the strip's action line;
+ * [lastEventAtMs] drives the reassurance timing in [stripLine]; [steps] feeds the strip's
+ * step count.
  */
 data class RunState(
     val sessionId: String,
@@ -60,7 +59,6 @@ data class RunState(
     val lastEventAtMs: Long = startedAtMs,
     val steps: List<StepUi> = emptyList(),
     val currentAction: String = ACTION_GETTING_STARTED,
-    val reasoning: String = "",
     val error: String = "",
 ) {
     val openSteps: Int get() = steps.count { it.isOpen }
@@ -72,13 +70,10 @@ data class RunState(
         copy(currentAction = action, lastEventAtMs = eventAtMs)
 }
 
-/** How long of the reasoning stream the card may hold (memory safety; tail is what peeks). */
-const val REASONING_CAP_CHARS = 16_384
-
 /** The action phrase before the run exists at all (the send is on the wire). */
 const val ACTION_GETTING_STARTED = "Getting started"
 
-/** Reasoning-silence thresholds for the reassurance line (plan §4.2 timing rules). */
+/** Event-silence thresholds for the strip's reassurance line (plan §4.2 timing rules). */
 const val REASSURANCE_AFTER_MS = 10_000L
 const val TAKING_LONGER_AFTER_MS = 60_000L
 
@@ -90,15 +85,6 @@ const val TAKING_LONGER_AFTER_MS = 60_000L
  * neutral status so no state can spin (or report phantom work) forever.
  */
 const val ACKNOWLEDGED_TIMEOUT_MS = 120_000L
-
-/**
- * Append to the reasoning buffer keeping only the last [REASONING_CAP_CHARS] characters.
- * Pure so the cap behaviour is testable without wall-clock or store state.
- */
-fun appendReasoning(existing: String, delta: String): String {
-    val grown = existing + delta
-    return if (grown.length <= REASONING_CAP_CHARS) grown else grown.substring(grown.length - REASONING_CAP_CHARS)
-}
 
 /**
  * The action phrase (WORK-04: progress says what Buddy is doing in words). Derived from
@@ -165,32 +151,34 @@ private fun hostPhrase(url: String, prefix: String): String {
 }
 
 /**
- * The card's action line (plan §4.2 timing rules): the plain phrase while the run talks
- * to us; "Still {action} — {elapsed}" after 10 s of silence; "This is taking longer than
- * usual ▸" after 60 s. Timing is presentation, derived here so the JVM tests pin the
- * exact boundaries. Elapsed is the run's total age — the number the owner would say.
+ * The composer strip's display-only status line (run-strip loop; plan §4.2 timing
+ * rules). The status special cases come first: a pending decision stops the run on the
+ * owner ("Waiting for your okay…"), and a dropped link says so in words (WORK-08),
+ * whatever the run state. Then the silence reassurance: "Still {action} — {elapsed}"
+ * after 10 s without an event, "This is taking longer than usual" after 60 s (no
+ * trailing ▸ — the strip is display-only). Otherwise the plain phrase with the run's
+ * elapsed age — "Step N · {elapsed}" once tool calls exist — the number the owner would
+ * say. Timing is presentation, derived here so the JVM tests pin the exact boundaries.
  * F-02: an ACKNOWLEDGED card (send on the wire, run.started not yet in) gets the SAME
- * reassurance — a card sitting silent for minutes must not keep saying "Getting started"
- * as if nothing was wrong.
+ * reassurance — a strip sitting silent for minutes must not keep saying "Getting
+ * started" as if nothing was wrong. No special case for WAITING_OWNER (the old card
+ * line had none).
  */
-fun cardLine(state: RunState, nowMs: Long, status: RunCardStatus = state.status): String {
-    // Honest above all: a dropped link says so in words (WORK-08), whatever the run state.
+fun stripLine(state: RunState, nowMs: Long, status: RunCardStatus = state.status): String {
+    // Honest above all: a pending decision or a dropped link says so in words.
+    if (status == RunCardStatus.WAITING_DECISION) return "Waiting for your okay…"
     if (status == RunCardStatus.CONNECTION_LOST) return "Connection lost — Buddy is still working on the laptop"
     val silence = (nowMs - state.lastEventAtMs).coerceAtLeast(0L)
-    if (silence >= TAKING_LONGER_AFTER_MS) return "This is taking longer than usual ▸"
+    if (silence >= TAKING_LONGER_AFTER_MS) return "This is taking longer than usual"
+    val elapsed = formatToolDuration((nowMs - state.startedAtMs).coerceAtLeast(0L))
     if (silence >= REASSURANCE_AFTER_MS) {
         val action = state.currentAction.replaceFirstChar { it.lowercase() }
-        return "Still $action — ${formatToolDuration(nowMs - state.startedAtMs)}"
+        return "Still $action — $elapsed"
     }
-    return state.currentAction
-}
-
-/** The progress line: "Step 5 · 1 m 32 s" (step count = tool calls so far, plan §4.2). */
-fun progressLine(state: RunState, nowMs: Long): String {
-    val elapsed = formatToolDuration((nowMs - state.startedAtMs).coerceAtLeast(0L))
-    return when {
-        state.steps.isEmpty() -> elapsed
-        else -> "Step ${state.steps.size} · $elapsed"
+    return if (state.steps.isEmpty()) {
+        "${state.currentAction} · $elapsed"
+    } else {
+        "Step ${state.steps.size} · $elapsed"
     }
 }
 
@@ -208,45 +196,9 @@ fun displayStatus(state: RunState, pendingDecisions: Int, linkLive: Boolean): Ru
 }
 
 /**
- * Newest screenshot file of an `/activity` payload, or "" — the host does not attach
- * screenshots to run events; the activity feed (which lists every screenshot file the
- * laptop saved, newest first) is the only signal a phone has. Pure parse, JVM-tested.
- */
-fun newestScreenshotFile(activityBody: String): String {
-    val array = runCatching { JSONArray(activityBody) }.getOrNull() ?: return ""
-    for (index in 0 until array.length()) {
-        val row = array.optJSONObject(index) ?: continue
-        if (row.optText("kind") == "screenshot") {
-            val file = row.optText("file")
-            if (file.isNotBlank()) return file
-        }
-    }
-    return ""
-}
-
-/**
- * F-44: THIS run's newest screenshot — the host tags screenshot rows with the run that
- * took them, so the card shows its OWN work and never another run's. A card without a
- * run id (the acknowledged gap) shows nothing: an untagged screenshot proves nothing
- * about this run. Pure parse, JVM-tested.
- */
-fun screenshotForRun(activityBody: String, runId: String): String {
-    if (runId.isBlank()) return ""
-    val array = runCatching { JSONArray(activityBody) }.getOrNull() ?: return ""
-    for (index in 0 until array.length()) {
-        val row = array.optJSONObject(index) ?: continue
-        if (row.optText("kind") == "screenshot" && row.optText("runId") == runId) {
-            val file = row.optText("file")
-            if (file.isNotBlank()) return file
-        }
-    }
-    return ""
-}
-
-/**
- * The run card's state, one entry per session (WORK-06: running is per chat). Fed by the
- * same SSE events the chat store consumes, plus two UI calls: [onSendRequested] the
- * instant the owner sends (the card must be up before `run.started`, acceptance check 1)
+ * The active run's state, one entry per session (WORK-06: running is per chat). Fed by
+ * the same SSE events the chat store consumes, plus two UI calls: [onSendRequested] the
+ * instant the owner sends (the state must be up before `run.started`, acceptance check 1)
  * and [onSendAbandoned] when that send turns out queued or failed (no run will start).
  * Reconciled from REST after a reconnect by [reconcile] (R2-07, host `GET /runs/:id`).
  */
@@ -419,14 +371,13 @@ class RunStore {
                 )
             }
             "reasoning.delta" -> {
+                // The reasoning text itself lives in ChatStore's thinking buffers (CU-04);
+                // the strip only needs to know the run is thinking and the stream is alive.
                 val text = payload.optText("text")
                 if (text.isNotEmpty()) {
                     _states.value = _states.value + Pair(
                         session,
-                        state.copy(reasoning = appendReasoning(state.reasoning, text)).with(
-                            action = "Thinking",
-                            eventAtMs = nowMs,
-                        ),
+                        state.with(action = "Thinking", eventAtMs = nowMs),
                     )
                 }
             }
@@ -551,8 +502,6 @@ class RunStore {
                 lastEventAtMs = lastEventAtMs,
                 steps = steps,
                 currentAction = steps.lastOrNull { it.isOpen }?.phrase ?: "Thinking",
-                // The peek keeps what was streamed live; REST carries no reasoning deltas.
-                reasoning = previous?.reasoning.orEmpty(),
             ),
         )
         return RunCardStatus.RUNNING

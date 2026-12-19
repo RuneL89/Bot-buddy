@@ -6,13 +6,9 @@ import com.botbuddy.mobile.data.RunStore
 import com.botbuddy.mobile.data.RunState
 import com.botbuddy.mobile.data.StepUi
 import com.botbuddy.mobile.data.actionPhrase
-import com.botbuddy.mobile.data.appendReasoning
-import com.botbuddy.mobile.data.cardLine
 import com.botbuddy.mobile.data.displayStatus
 import com.botbuddy.mobile.data.isFinished
-import com.botbuddy.mobile.data.newestScreenshotFile
-import com.botbuddy.mobile.data.progressLine
-import com.botbuddy.mobile.data.screenshotForRun
+import com.botbuddy.mobile.data.stripLine
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -204,28 +200,18 @@ class RunStoreTest {
         assertEquals(RunCardStatus.COMPLETED, displayStatus(state, pendingDecisions = 3, linkLive = false))
     }
 
-    // ---------- reasoning peek (R2-03) ----------
+    // ---------- reasoning deltas (run-strip: action only, no buffer) ----------
 
     @Test
-    fun `reasoning deltas keep a capped tail`() {
-        val store = steppedStore(1)
+    fun `reasoning deltas keep the thinking action and refresh the activity clock`() {
+        val store = steppedStore(10)
         store.currentSessionId.value = "s1"
         store.onRunStarted(runStarted())
         store.onRunEvent(JSONObject().put("type", "reasoning.delta").put("text", "Check the shops "))
-        assertEquals("Check the shops ", store.cardFor("s1")!!.reasoning)
-
-        val chunk = "x".repeat(com.botbuddy.mobile.data.REASONING_CAP_CHARS)
-        store.onRunEvent(JSONObject().put("type", "reasoning.delta").put("text", chunk))
         val card = store.cardFor("s1")!!
-        assertEquals(com.botbuddy.mobile.data.REASONING_CAP_CHARS, card.reasoning.length)
-        assertTrue("the cap keeps the TAIL (the latest thought peeks)", card.reasoning.endsWith(chunk))
-    }
-
-    @Test
-    fun `appendReasoning stays within the cap for pure input`() {
-        assertEquals("ab", appendReasoning("a", "b"))
-        val capped = appendReasoning("12345", "6789")
-        assertTrue(capped.length <= 16_384)
+        assertEquals("Thinking", card.currentAction)
+        assertEquals(1_000_000L, card.startedAtMs)
+        assertEquals(1_000_010L, card.lastEventAtMs)
     }
 
     // ---------- action phrases (WORK-04) ----------
@@ -277,7 +263,7 @@ class RunStoreTest {
         assertEquals("Running a command", actionPhrase("Bash", ""))
     }
 
-    // ---------- card line timing (WORK-10) ----------
+    // ---------- strip line timing (WORK-10) ----------
 
     private fun runningCard(startedAt: Long, eventAt: Long): RunState =
         RunState(
@@ -289,41 +275,73 @@ class RunStoreTest {
         )
 
     @Test
-    fun `the plain phrase shows while the run talks to us`() {
-        assertEquals("Searching Boozt", cardLine(runningCard(0, 90_000), nowMs = 95_000))
+    fun `the strip shows the action and elapsed while the run talks to us`() {
+        assertEquals("Searching Boozt · 1 m 35 s", stripLine(runningCard(0, 90_000), nowMs = 95_000))
+    }
+
+    @Test
+    fun `the strip counts steps once tool calls exist`() {
+        val empty = RunState(
+            sessionId = "s1",
+            status = RunCardStatus.RUNNING,
+            startedAtMs = 0L,
+            lastEventAtMs = 45_000L,
+            currentAction = "Thinking",
+        )
+        assertEquals("Thinking · 45 s", stripLine(empty, nowMs = 45_000))
+        val stepped = empty.copy(
+            steps = listOf(StepUi("c1", "read_page", "Reading the page", 0), StepUi("c2", "click", "Clicking the page", 10)),
+            lastEventAtMs = 65_000L,
+        )
+        assertEquals("Step 2 · 1 m 5 s", stripLine(stepped, nowMs = 65_000))
     }
 
     @Test
     fun `after ten seconds of silence the still line appears`() {
-        // One second before the boundary: still the plain phrase.
-        assertEquals("Searching Boozt", cardLine(runningCard(0, 0), nowMs = 9_999))
-        val line = cardLine(runningCard(0, 0), nowMs = 10_000)
+        // One second before the boundary: still the plain action line.
+        assertEquals("Searching Boozt · 9 s", stripLine(runningCard(0, 0), nowMs = 9_999))
+        val line = stripLine(runningCard(0, 0), nowMs = 10_000)
         assertEquals("Still searching Boozt — 10 s", line)
     }
 
     @Test
     fun `after sixty seconds of silence the taking-longer line wins`() {
         // One second before the boundary the reassurance line is still the still-line.
-        assertEquals("Still searching Boozt — 59 s", cardLine(runningCard(0, 0), nowMs = 59_999))
-        assertEquals("This is taking longer than usual ▸", cardLine(runningCard(0, 0), nowMs = 60_000))
+        assertEquals("Still searching Boozt — 59 s", stripLine(runningCard(0, 0), nowMs = 59_999))
+        assertEquals("This is taking longer than usual", stripLine(runningCard(0, 0), nowMs = 60_000))
     }
 
     @Test
     fun `acknowledged cards get the same reassurance while the send sits unanswered`() {
-        // F-02: the acknowledged gap is a wait like any other — the plain phrase early,
+        // F-02: the acknowledged gap is a wait like any other — the plain action line early,
         // "Still getting started" after 10 s of silence, "taking longer" after 60 s.
         val state = RunState("s1", RunCardStatus.ACKNOWLEDGED, startedAtMs = 0L, currentAction = ACTION_GETTING_STARTED)
-        assertEquals(ACTION_GETTING_STARTED, cardLine(state, nowMs = 9_999))
-        assertEquals("Still getting started — 17 s", cardLine(state, nowMs = 17_000))
-        assertEquals("This is taking longer than usual ▸", cardLine(state, nowMs = 120_000))
+        assertEquals("Getting started · 9 s", stripLine(state, nowMs = 9_999))
+        assertEquals("Still getting started — 17 s", stripLine(state, nowMs = 17_000))
+        assertEquals("This is taking longer than usual", stripLine(state, nowMs = 120_000))
     }
 
     @Test
-    fun `progress line counts steps and elapsed`() {
-        val empty = RunState("s1", RunCardStatus.RUNNING, startedAtMs = 0L)
-        assertEquals("45 s", progressLine(empty, nowMs = 45_000))
-        val stepped = empty.copy(steps = listOf(StepUi("c1", "read_page", "Reading the page", 0), StepUi("c2", "click", "Clicking the page", 10)))
-        assertEquals("Step 2 · 1 m 5 s", progressLine(stepped, nowMs = 65_000))
+    fun `the strip names a pending decision and a dropped link`() {
+        val card = runningCard(0, 0)
+        assertEquals(
+            "Waiting for your okay…",
+            stripLine(card, nowMs = 5_000, status = RunCardStatus.WAITING_DECISION),
+        )
+        // The status special cases win over the silence timing.
+        assertEquals(
+            "Waiting for your okay…",
+            stripLine(card, nowMs = 120_000, status = RunCardStatus.WAITING_DECISION),
+        )
+        assertEquals(
+            "Connection lost — Buddy is still working on the laptop",
+            stripLine(card, nowMs = 5_000, status = RunCardStatus.CONNECTION_LOST),
+        )
+        // WAITING_OWNER has no special case — it falls through to the ordinary line.
+        assertEquals(
+            "Searching Boozt · 1 m 35 s",
+            stripLine(runningCard(0, 90_000), nowMs = 95_000, status = RunCardStatus.WAITING_OWNER),
+        )
     }
 
     // ---------- reconnect reconcile (R2-07) ----------
@@ -387,34 +405,5 @@ class RunStoreTest {
         assertNull(store.reconcile("s1", "not json"))
         assertNull(store.reconcile("s1", JSONObject().put("error", "nope").toString()))
         assertNull(store.cardFor("s1"))
-    }
-
-    // ---------- screenshot signal ----------
-
-    @Test
-    fun `newest screenshot file comes from the activity feed`() {
-        val body = JSONArray()
-            .put(JSONObject().put("kind", "tool").put("title", "Tool: read_page"))
-            .put(JSONObject().put("kind", "screenshot").put("file", "shot-2.png"))
-            .put(JSONObject().put("kind", "screenshot").put("file", "shot-1.png"))
-            .toString()
-        assertEquals("shot-2.png", newestScreenshotFile(body))
-        assertEquals("", newestScreenshotFile("[]"))
-        assertEquals("", newestScreenshotFile("garbage"))
-    }
-
-    @Test
-    fun `the run card shows only its own run's screenshot`() {
-        // F-44: screenshot rows are run-tagged; the card filters on ITS run id — another
-        // run's screenshot never appears, and an acknowledged card (blank id) shows none.
-        val body = JSONArray()
-            .put(JSONObject().put("kind", "screenshot").put("file", "mine.png").put("runId", "run_me"))
-            .put(JSONObject().put("kind", "screenshot").put("file", "theirs.png").put("runId", "run_other"))
-            .toString()
-        assertEquals("mine.png", screenshotForRun(body, "run_me"))
-        assertEquals("theirs.png", screenshotForRun(body, "run_other"))
-        assertEquals("", screenshotForRun(body, "run_unknown"))
-        assertEquals("", screenshotForRun(body, ""))
-        assertEquals("", screenshotForRun("garbage", "run_me"))
     }
 }

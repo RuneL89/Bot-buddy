@@ -189,7 +189,7 @@ class LiveConnection(
                 "run.event" -> {
                     activity.onRunEvent(payload)
                     chat.onToolEvent(payload) // run errors land here as outcome FAILED (CHAT-12)
-                    runs.onRunEvent(payload) // R2-01: steps, action phrase, reasoning buffer
+                    runs.onRunEvent(payload) // R2-01: steps + action phrase (the run card's reasoning buffer is gone — thinking lives in ChatStore's per-runId 64 KB-tail buffers)
                 }
                 // Task/routine/gmail status reaches the phone through REST refreshes of
                 // their screens and through LiveService notifications (rawEvents above) —

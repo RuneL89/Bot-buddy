@@ -69,15 +69,14 @@ data class ChatNotice(val id: String, val text: String, val atMs: Long)
 
 /**
  * CU-04 (docs/CHAT_UX_PLAN.md §5.1): how much of one run's reasoning stream the chat may
- * hold — a TAIL, 4× the run card's 16 KB peek (`REASONING_CAP_CHARS`), because the owner
- * reads the whole thought in the sheet, not just the latest line.
+ * hold — a TAIL, because the owner reads the whole thought in the sheet, not just the
+ * latest line.
  */
 const val THINKING_CAP_CHARS = 64_000
 
 /**
- * Append to a run's thinking buffer keeping only the last [cap] characters (D-CU-9). Same
- * fold shape as [appendReasoning]; pure so append, cap and fold are pinned without store
- * state or wall clock.
+ * Append to a run's thinking buffer keeping only the last [cap] characters (D-CU-9); pure
+ * so append, cap and fold are pinned without store state or wall clock.
  */
 fun appendThinkingTail(existing: String, delta: String, cap: Int = THINKING_CAP_CHARS): String {
     val grown = existing + delta
@@ -657,11 +656,11 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
             }
             "reasoning.delta" -> {
                 // CU-04 (D-CU-9): the model's reasoning stream gets its own per-run surface
-                // (live bubble + finished chip + sheet) — the run card's 16 KB peek is
-                // untouched and keeps consuming the same payloads via RunStore. Every
-                // run.event payload carries the runId (the host's emit wrapper stamps it);
-                // blank text is ignored, mirroring RunStore. Unknown types still fall
-                // through silently (HOST-01 doctrine — no else branch).
+                // (live bubble + finished chip + sheet) — the only buffer now that the run
+                // card's peek is gone. Every run.event payload carries the runId (the
+                // host's emit wrapper stamps it); blank text is ignored, mirroring
+                // RunStore. Unknown types still fall through silently (HOST-01 doctrine —
+                // no else branch).
                 val runId = payload.optText("runId")
                 val text = payload.optText("text")
                 if (runId.isNotEmpty() && text.isNotEmpty()) {

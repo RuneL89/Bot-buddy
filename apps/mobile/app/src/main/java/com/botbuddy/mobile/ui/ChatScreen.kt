@@ -44,6 +44,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -82,9 +83,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -109,6 +114,7 @@ import com.botbuddy.mobile.data.BotsStore
 import com.botbuddy.mobile.data.ChatMessageUi
 import com.botbuddy.mobile.data.ChatNotice
 import com.botbuddy.mobile.data.ChatStore
+import com.botbuddy.mobile.data.ComposerButtonMode
 import com.botbuddy.mobile.data.ConnState
 import com.botbuddy.mobile.data.ConnectionStore
 import com.botbuddy.mobile.data.HAPPY_HOLD_MS
@@ -138,6 +144,7 @@ import com.botbuddy.mobile.data.needsYouCount
 import com.botbuddy.mobile.data.attachmentLimitReason
 import com.botbuddy.mobile.data.buildTranscript
 import com.botbuddy.mobile.data.chipLineLabel
+import com.botbuddy.mobile.data.composerButtonMode
 import com.botbuddy.mobile.data.ClassificationState
 import com.botbuddy.mobile.data.duplicateTitles
 import com.botbuddy.mobile.data.filterModelOptions
@@ -234,6 +241,28 @@ private class BubbleShape(tail: TailSide) : Shape {
 
 private const val ASSISTANT_AVATAR_DP = 28
 private const val AVATAR_GAP_DP = 8
+
+/**
+ * Material's "Stop" glyph (the filled 6..18 square) as a local [ImageVector]: the app
+ * depends only on material-icons-core, which has no Stop (material-icons-extended is not
+ * a dependency and this loop is UI-only). Same 24 dp viewport as `Icons.Default.Stop`, so
+ * `Icon` tints it like any core icon.
+ */
+private val StopGlyph: ImageVector = ImageVector.Builder(
+    name = "Stop",
+    defaultWidth = 24.dp,
+    defaultHeight = 24.dp,
+    viewportWidth = 24f,
+    viewportHeight = 24f,
+).apply {
+    path(fill = SolidColor(Color.Black)) {
+        moveTo(6f, 6f)
+        horizontalLineToRelative(12f)
+        verticalLineToRelative(12f)
+        horizontalLineToRelative(-12f)
+        close()
+    }
+}.build()
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -362,11 +391,16 @@ fun ChatScreen(
     val liveGroupKey = transcript.filterIsInstance<TranscriptItem.AssistantGroup>().lastOrNull()?.key
     val showWelcome = messages.isEmpty() && !running && sendState is SendState.Idle
     val alertLineVisible = !running && pendingCards.isNotEmpty() && !showWelcome
-    // The run card (R2-01): the open session's active run state, present from the instant
-    // a send is requested (ACKNOWLEDGED) until the run finishes — one component owns
-    // everything while Buddy works (plan §4.2).
+    // The active run state (R2-01): the open session's run, present from the instant a
+    // send is requested (ACKNOWLEDGED) until the run finishes. Since the run-strip loop
+    // (2026-12-19) it feeds the composer's display-only RunStrip (which dissolved the
+    // run card), the alert-mascot hand-off and sentinel-placeholder suppression below.
     val runStates by runs.states.collectAsState()
     val runCard = remember(runStates, sessionId) { runs.cardFor(sessionId) }
+    // Conditional presence of the strip inside the composer card — keys the
+    // composer-height viewport effects (the same role an appearing attachments FlowRow
+    // plays through viewportEnd); RunState changes every event, presence does not.
+    val stripVisible = runCard != null
     // R2-04 (APPR-02): approvals that belong to THIS chat surface above the composer.
     // A card belongs here when its run matches the open session's run (kept even after
     // the card finished — the 80-second window outlives the run row) or when its
@@ -671,9 +705,12 @@ fun ChatScreen(
     // newest line instead of freezing on its first screen.
     // F-07: the viewport end is part of the key — when the run ends the composer shrinks
     // back to one line, the list grows, and WITHOUT this key nothing re-followed (the
-    // "✓ Done" row ended up just below the fold).
+    // "✓ Done" row ended up just below the fold). The dissolved run card adds no list item
+    // any more (run-strip loop, 2026-12-19); the strip's conditional presence keys the
+    // composer-height re-follow the same way the attachments FlowRow's height change is
+    // felt through viewportEnd.
     val viewportEnd by remember { derivedStateOf { listState.layoutInfo.viewportEndOffset } }
-    LaunchedEffect(transcript.size, messages.lastOrNull()?.content?.length, sendState, runCard, follow, viewportEnd, showWelcome) {
+    LaunchedEffect(transcript.size, messages.lastOrNull()?.content?.length, sendState, stripVisible, follow, viewportEnd, showWelcome) {
         if (!follow || listState.isScrollInProgress) return@LaunchedEffect
         // F-27: the welcome opens at its TOP — the mascot and greeting are the point of
         // the screen, and pinning an empty list's end scrolled them off the first frame.
@@ -683,9 +720,6 @@ fun ChatScreen(
         }
         val pendingVisible = sendState !is SendState.Idle
         val trailing = (if (pendingVisible) 1 else 0) +
-            // The run card counts, not `running`: it is also up in the acknowledged gap
-            // before run.started, and the end of the list is what follows.
-            (if (runCard != null) 1 else 0) +
             (if (alertLineVisible) 1 else 0) +
             (if (showWelcome) 1 else 0) +
             // Buddy's notify lines are transcript items rendered after the messages.
@@ -700,11 +734,13 @@ fun ChatScreen(
         if (last != null && last.index == lastIndex) listState.scrollBy(last.size.toFloat())
     }
 
-    // F-07: the frame the run card turns null the list is still settling (the card's item
-    // is leaving, the composer shrinks on the next layout pass) — re-pin the end once the
-    // frames land, so the "✓ Done" row is visible without a manual scroll.
-    LaunchedEffect(runCard, follow, showWelcome) {
-        if (runCard == null && follow && transcript.isNotEmpty() && !showWelcome) {
+    // F-07: the frame the run strip turns absent (run finished → runCard flips to null)
+    // the composer is still shrinking on the next layout pass — re-pin the end once the
+    // frames land, so the "✓ Done" row is visible without a manual scroll. Keyed on the
+    // strip's conditional presence, not the RunState object: only appear/disappear changes
+    // composer height, and idle scroll behaviour is untouched.
+    LaunchedEffect(stripVisible, follow, showWelcome) {
+        if (!stripVisible && follow && transcript.isNotEmpty() && !showWelcome) {
             withFrameNanos { }
             withFrameNanos { }
             if (!listState.isScrollInProgress) {
@@ -859,7 +895,7 @@ fun ChatScreen(
         // so a slow or broken link still shows the send (COMP-06). Also retires the last
         // run's outcome row — a failed run's CONCERNED face lasts until the next message.
         chat.onSendRequested(trimmed)
-        // R2-01: the run card appears on the same instant — before run.started arrives
+        // R2-01: the run strip appears on the same instant — before run.started arrives
         // (acceptance check 1). The store skips this itself when a run is already active
         // (a send while Buddy works is queued, never a new acknowledged card).
         // F-01: capture the session id NOW — this is the key the instant card lives under
@@ -875,6 +911,30 @@ fun ChatScreen(
         if (text.isEmpty() || chat.sendState.value is SendState.InFlight) return
         setComposer("")
         sendText(text, interrupt)
+    }
+
+    /**
+     * F-05 (amended 2026-12-19, run-strip loop): THE one Stop now lives on the composer's
+     * morphing Send↔Stop button (the dissolved run card's pill is gone). It cancels THIS
+     * run by id; cancel-all remains only as the fallback for a run state that has no id
+     * yet (the acknowledged gap). A second run in another chat must keep running. It is
+     * an independent wire — usable while a send POST is InFlight and with a blank draft.
+     */
+    fun stopRun() {
+        val runId = runCard?.runId.orEmpty()
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    if (runId.isNotBlank()) {
+                        api.request("/runs/$runId/cancel", "POST")
+                    } else {
+                        api.request("/runs/cancel-all", "POST")
+                    }
+                }
+            }
+            chat.stopLocalRun()
+            runs.onStoppedLocally(sessionId)
+        }
     }
 
     fun retryFailedSend() {
@@ -932,12 +992,14 @@ fun ChatScreen(
         // One row with the plan's pill slot: Needs-you pill (R2-04) + the ⋮ overflow
         // (R2-05 "Pause all Buddy's work", the phone's kill-switch equivalent). Sprint 8
         // (R3-01, plan §5.4) adds Buddy in the 20 dp top-bar slot — a still frame wearing
-        // the chat's live mood; the one ANIMATED mascot stays the group avatar / run card.
+        // the chat's live mood; the one ANIMATED mascot stays the group avatar / run strip.
         // F-04: the title gets weight(1f) + one line with an ellipsis so a long name can
         // never extend under the ⋮ button, and the ⋮ is a full 48 dp IconButton — a 40-
         // character title used to bury the overflow so its taps opened the chat drawer.
-        // F-05: the session bar has NO Stop any more — the run card owns Stop (one visible
-        // control, one meaning); the ⋮ entry keeps the global pause meaning.
+        // F-05 (amended 2026-12-19, run-strip loop): the session bar has NO Stop — the
+        // composer's morphing Send↔Stop button owns Stop now (one visible control, one
+        // meaning), superseding the sprint-6 run-card placement; the ⋮ entry keeps the
+        // global pause meaning.
         val view = LocalView.current
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             BotAvatar(
@@ -1078,13 +1140,13 @@ fun ChatScreen(
                             // When Buddy's spoken alert line is up, THAT avatar carries the
                             // entrance bounce — otherwise the group avatar and the line's
                             // mascot would both bounce on a pending decision. With the run
-                            // card up, the card's mascot is the live one instead (single-
+                            // strip up, the strip's mascot is the live one instead (single-
                             // animated-mascot rule, sprint 3).
                             animated = live && !alertLineVisible && runCard == null,
                             // Tool chips belong to the latest reply group — ChatStore keeps the
                             // most recent run's calls until the next run starts (R1-09).
                             tools = if (live) toolCalls else emptyList(),
-                            // F-32: the run card narrates — the sentinel row stays hidden.
+                            // F-32: the run strip narrates — the sentinel row stays hidden.
                             suppressPlaceholder = live && runCard != null,
                             askFocus = askFocus,
                             thinkingActive = item.isLive && item.runId == thinkingLiveRunId,
@@ -1128,43 +1190,9 @@ fun ChatScreen(
             if (sendState !is SendState.Idle) {
                 item(key = "pending-send") { PendingSendBubble(sendState, onRetry = ::retryFailedSend) }
             }
-            // The run card (R2-01, plan §4.2) replaces the old ThinkingRow: mascot, action
-            // phrase, progress, screenshot, Details and Stop in one component — shown from
-            // the acknowledged send until the run finishes, not keyed on `running`.
-            if (runCard != null) {
-                item(key = "run-card") {
-                    RunCardView(
-                        state = runCard,
-                        pendingDecisions = pendingCards.size,
-                        linkLive = conn.live,
-                        alert = pendingCards.firstOrNull(),
-                        api = api,
-                        // F-05: THE one Stop — cancels THIS run by id; cancel-all remains only
-                        // as the fallback for a card that has no run id yet (the acknowledged
-                        // gap). A second run in another chat must keep running.
-                        onStop = { runId ->
-                            scope.launch {
-                                runCatching {
-                                    withContext(Dispatchers.IO) {
-                                        if (runId.isNotBlank()) {
-                                            api.request("/runs/$runId/cancel", "POST")
-                                        } else {
-                                            api.request("/runs/cancel-all", "POST")
-                                        }
-                                    }
-                                }
-                                chat.stopLocalRun()
-                                runs.onStoppedLocally(sessionId)
-                            }
-                        },
-                        // Long-press asks Buddy for a progress summary — a normal send the
-                        // host queues behind the current step (plan §4.2).
-                        onAskProgress = { sendText("Give me a progress summary", interrupt = false) },
-                        onOpenAlert = onOpenApprovals,
-                        activeBot = activeBot,
-                    )
-                }
-            }
+            // The live run card was the last LazyColumn item (R2-01). The run-strip loop
+            // (owner-directed 2026-12-19) dissolved it: the transcript keeps only the
+            // streamed live rows, and the status now rides the composer's RunStrip below.
         }
 
         // R0-06: while the owner reads up-screen, a tap jumps back down without stealing the scroll.
@@ -1219,6 +1247,21 @@ fun ChatScreen(
 
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.padding(8.dp)) {
             Column(modifier = Modifier.padding(8.dp)) {
+                // The display-only run strip (run-strip loop, 2026-12-19): FIRST child inside
+                // the composer card, above the input row. Guarded by the same runCard state
+                // the dissolved run-card LazyColumn item used; its 10 dp headroom is inside
+                // its own layout height, so nothing above (the pinned approval/vault cards,
+                // AC-CU-3) is ever overlapped. The strip rides the shell's imePadding.
+                if (runCard != null) {
+                    RunStrip(
+                        state = runCard,
+                        pendingDecisions = pendingCards.size,
+                        linkLive = conn.live,
+                        api = api,
+                        activeBot = activeBot,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
                 if (attachments.isNotEmpty()) {
                     // Wraps instead of overflowing: several attachments must stay visible (R0-12).
                     // F-24: each chip = type icon or image thumbnail + name + size + state, and
@@ -1301,17 +1344,19 @@ fun ChatScreen(
                     OutlinedTextField(
                         value = composer,
                         onValueChange = { setComposer(it) },
-                        // F-25: the keyboard's primary action is SEND (one tap, one POST);
-                        // multi-line input keeps its own newline button in the row below.
+                        // F-25 (amended 2026-12-19, run-strip loop): keyboard enter now
+                        // INSERTS A NEWLINE — ImeAction.Default on a multi-line field
+                        // (singleLine = false, maxLines = 5) makes the keyboard's enter
+                        // key a newline, so sending happens only via the morphing send
+                        // button / "Send now"; the old ↵ chip button is retired.
                         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                            imeAction = androidx.compose.ui.text.input.ImeAction.Send,
-                        ),
-                        keyboardActions = androidx.compose.foundation.text.KeyboardActions(
-                            onSend = { doSend(interrupt = false) },
+                            imeAction = androidx.compose.ui.text.input.ImeAction.Default,
                         ),
                         modifier = Modifier.weight(1f),
-                        // While Buddy works, typing turns the trailing button into Queue — the host
-                        // answers after the current step (the run card owns Stop; F-05).
+                        // Queue semantics (run-strip loop, 2026-12-19): the trailing button
+                        // morphs Send↔Stop — a blank draft during a run shows Stop (F-05:
+                        // the composer owns Stop now), typing morphs it back to Send, which
+                        // queues behind the current step.
                         // F-07: the placeholder stays ONE line in every state — the wrapped
                         // two-liner grew the field from 56 px to 80 px mid-run and un-followed
                         // the transcript end when the run finished.
@@ -1340,18 +1385,44 @@ fun ChatScreen(
                             Text("Send now", maxLines = 1, softWrap = false)
                         }
                     }
-                    Button(
-                        onClick = {
-                            view.hapticSendTick()
-                            doSend(interrupt = false)
-                        },
-                        enabled = composer.isNotBlank() && !sending && modelRef.isNotBlank(),
-                        modifier = Modifier.size(52.dp).semantics {
-                            contentDescription = if (running) "Queue message" else "Send message"
-                        },
-                        contentPadding = PaddingValues(0.dp),
-                    ) {
-                        Icon(Icons.Default.Send, contentDescription = null)
+                    // The morphing send button (run-strip loop, 2026-12-19): driven by the
+                    // same `running` signal as the placeholder and "Send now" — Stop iff
+                    // running && draft blank, else Send (SendStateMachine.composerButtonMode).
+                    when (composerButtonMode(running = running, draftBlank = composer.isBlank())) {
+                        ComposerButtonMode.Stop -> Button(
+                            onClick = {
+                                view.hapticStopFirm()
+                                stopRun()
+                            },
+                            // Always enabled: cancel is an independent wire — it works
+                            // during the ACKNOWLEDGED window (blank runId → cancel-all
+                            // fallback inside stopRun()) and while a send is InFlight with
+                            // a blank draft.
+                            enabled = true,
+                            modifier = Modifier.size(52.dp).semantics {
+                                contentDescription = "Stop the run"
+                            },
+                            contentPadding = PaddingValues(0.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError,
+                            ),
+                        ) {
+                            Icon(StopGlyph, contentDescription = null)
+                        }
+                        ComposerButtonMode.Send -> Button(
+                            onClick = {
+                                view.hapticSendTick()
+                                doSend(interrupt = false)
+                            },
+                            enabled = composer.isNotBlank() && !sending && modelRef.isNotBlank(),
+                            modifier = Modifier.size(52.dp).semantics {
+                                contentDescription = if (running) "Queue message" else "Send message"
+                            },
+                            contentPadding = PaddingValues(0.dp),
+                        ) {
+                            Icon(Icons.Default.Send, contentDescription = null)
+                        }
                     }
                 }
                 // Scrolls sideways as one line: a control must never be squeezed to zero width
@@ -1397,11 +1468,9 @@ fun ChatScreen(
                             )
                         }
                     }
-                    // F-25: the newline affordance — the IME's action is Send, so multi-line
-                    // input gets its own button instead of losing the ability entirely.
-                    TextButton(onClick = { setComposer("$composer\n") }) {
-                        Text("↵", style = MaterialTheme.typography.titleSmall)
-                    }
+                    // F-25 (amended 2026-12-19, run-strip loop): the old ↵ newline chip is
+                    // retired — keyboard enter inserts a newline directly now; sending is
+                    // via the morphing send button / "Send now".
                     // Model picker (R1-04): the trigger opens the grouped bottom sheet below.
                     TextButton(onClick = { modelsOpen = true }) {
                         Text(
@@ -1860,7 +1929,7 @@ private fun AssistantGroupRow(
     mood: Mood,
     animated: Boolean,
     tools: List<ToolCallUi>,
-    // F-32: while the run card is on screen it narrates the work — the host's "Working
+    // F-32: while the run strip is on screen it narrates the work — the host's "Working
     // on it…" sentinel would be a third working indicator saying nothing new, so it is
     // not drawn until real text streams (the blinking cursor takes over from there).
     suppressPlaceholder: Boolean = false,
@@ -1917,7 +1986,7 @@ private fun AssistantGroupRow(
     }
     // The blinking cursor (CHAT-16, WORK-05) rides on the group's still-pending tail message:
     // visible once real text streams, hidden while the row is still the waiting sentinel
-    // (the run card covers "waiting", the cursor covers "writing"). HOST-05:
+    // (the run strip covers "waiting", the cursor covers "writing"). HOST-05:
     // the host's `placeholder` flag decides; the literal string stays as fallback.
     val tail = group.messages.lastOrNull()
     val streamingCursor = group.isLive && tail != null && tail.pending &&
@@ -2310,7 +2379,7 @@ private fun EarlierUpdatesHeader(
 /**
  * CU-04 live bubble (D-CU-10): "Thinking…" + the latest-sentence preview (≤ 2 lines,
  * ellipsised) for the run currently streaming reasoning, next to the mascot. Tapping opens
- * the ThinkingSheet. ≥ 48 dp tap target; coexists with the run card and the cursor.
+ * the ThinkingSheet. ≥ 48 dp tap target; coexists with the run strip and the cursor.
  */
 @Composable
 private fun ThinkingLiveBubble(preview: String, onOpen: () -> Unit) {
@@ -2616,8 +2685,8 @@ private fun AlertLine(approval: ApprovalUi, onOpen: () -> Unit) {
         verticalAlignment = Alignment.Top,
     ) {
         // The one visible alert avatar animates its §5.4 double-bounce; alertLineVisible is
-        // already mutually exclusive with the run card's own alert mascot (the card shows
-        // its alert block when a decision pends mid-run).
+        // already mutually exclusive with the run strip's own alert mascot (the strip shows
+        // its ALERT face and "Waiting for your okay…" line when a decision pends mid-run).
         BuddyMascot(mood = Mood.ALERT, size = ASSISTANT_AVATAR_DP.dp, animated = true)
         Spacer(Modifier.width(AVATAR_GAP_DP.dp))
         Column {

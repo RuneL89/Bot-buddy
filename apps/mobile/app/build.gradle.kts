@@ -39,8 +39,9 @@ android {
         // 1.7.0 / 28 releases the Android refinements: explicit model + effort slider, Full Access default, quiet notifications.
         // 1.7.1 / 29 makes effort levels model-specific, inherited from ZCode's effective catalog (fixes invalid levels like DeepSeek Medium).
         // 1.7.2 / 30 marks routines opened when the phone shows their results (detail view), so the host's 3-unopened-runs auto-pause never fires on a routine the owner actually reads (2026-12-19 owner report).
-        versionCode = 30
-        versionName = "1.7.2"
+        // 1.7.3 / 31 dissolves the live run card into a slim display-only RunStrip above the input row; Stop morphs into the composer's circular button and enter inserts a newline (2026-12-19 owner de-cram order).
+        versionCode = 31
+        versionName = "1.7.3"
     }
 
     signingConfigs {

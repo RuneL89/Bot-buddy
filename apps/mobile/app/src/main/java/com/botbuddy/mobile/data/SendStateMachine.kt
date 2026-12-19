@@ -54,3 +54,13 @@ fun SendState.retry(): SendState = when (this) {
     is SendState.Failed -> SendState.InFlight(text)
     else -> this
 }
+
+/** The composer's one morphing button (run-strip loop): Send, or Stop while a run works. */
+enum class ComposerButtonMode { Send, Stop }
+
+/**
+ * Stop iff a run is active and the draft is blank; typing morphs the button back to Send
+ * (queue semantics), and sending clears the draft so Stop returns. Pure, JVM-tested.
+ */
+fun composerButtonMode(running: Boolean, draftBlank: Boolean): ComposerButtonMode =
+    if (running && draftBlank) ComposerButtonMode.Stop else ComposerButtonMode.Send

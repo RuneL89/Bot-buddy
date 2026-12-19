@@ -7,7 +7,7 @@ import com.botbuddy.mobile.data.RunOutcome
 import com.botbuddy.mobile.data.RunState
 import com.botbuddy.mobile.data.TranscriptItem
 import com.botbuddy.mobile.data.buildTranscript
-import com.botbuddy.mobile.data.cardLine
+import com.botbuddy.mobile.data.stripLine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -28,20 +28,20 @@ class Sprint6FixTest {
     )
 
     @Test
-    fun cardLine_says_connection_lost_in_words() {
-        val line = cardLine(state(RunCardStatus.RUNNING), nowMs = 2_000L, status = RunCardStatus.CONNECTION_LOST)
+    fun stripLine_says_connection_lost_in_words() {
+        val line = stripLine(state(RunCardStatus.RUNNING), nowMs = 2_000L, status = RunCardStatus.CONNECTION_LOST)
         assertTrue(line, line.startsWith("Connection lost"))
         assertTrue(line, line.contains("still working"))
     }
 
     @Test
-    fun cardLine_defaults_to_the_state_status() {
-        assertEquals("Searching Boozt", cardLine(state(RunCardStatus.RUNNING), nowMs = 1_200L))
+    fun stripLine_defaults_to_the_state_status() {
+        assertEquals("Searching Boozt · <1 s", stripLine(state(RunCardStatus.RUNNING), nowMs = 1_200L))
     }
 
     @Test
-    fun cardLine_still_reassurance_after_ten_seconds() {
-        val line = cardLine(state(RunCardStatus.RUNNING), nowMs = 1_000L + 11_000L, status = RunCardStatus.RUNNING)
+    fun stripLine_still_reassurance_after_ten_seconds() {
+        val line = stripLine(state(RunCardStatus.RUNNING), nowMs = 1_000L + 11_000L, status = RunCardStatus.RUNNING)
         assertTrue(line, line.startsWith("Still searching Boozt — 11 s"))
     }
 

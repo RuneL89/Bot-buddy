@@ -209,6 +209,23 @@ Wireframes are for a 411 dp-wide phone; the 320 dp layout stacks or scrolls the 
 
 ### 4.2 Run card — the working state
 
+> **Superseded (2026-12-19, run-strip loop — owner-ordered chat de-cram, release
+> v1.7.3 / code 31):** the run card described below is dissolved. Its replacement: a
+> **display-only `RunStrip` inside the composer**, above the input row — mascot (head
+> poking over a `surfaceVariant` band, mood choreography as below) + a 1 Hz status line
+> ("{action} · {elapsed}" / "Step N · {elapsed}" / "Still …" / "This is taking longer
+> than usual" / "Waiting for your okay…" / "Connection lost — Buddy is still working on
+> the laptop"), no tap actions; the ▸ Details step list, the 16 KB "Thinking…" peek,
+> the screenshot thumbnail and the "Ask for a progress summary" long-press are removed
+> (the live transcript rows — thinking bubble, reply streaming, tool chips — carry the
+> narration; Tasks/Activity keep screenshots). **Stop moved into the composer's circular
+> button**, which morphs Send↔Stop (run active + empty draft → Stop; typing → Send with
+> queue semantics), superseding §4.3's "Stop lives in the run card"; §4.3's "an IME Send
+> action is available" is superseded by enter-inserts-a-newline (`ImeAction.Default`,
+> multi-line field; the ↵ chip button is retired). Pinned decision cards and the
+> Needs-you pill still render above the composer (AC-CU-3). Evidence:
+> `.state/evidence/run-strip/`; amendment note also in `docs/CHAT_UX_PLAN.md`.
+
 This is the fix for the core complaint. One component owns everything the user sees while Buddy works.
 
 **States:** `acknowledged` → `running` → (`waiting_decision` | `waiting_owner` | `connection_lost`) → `completed` | `failed` | `stopped`.

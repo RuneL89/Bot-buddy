@@ -1,6 +1,8 @@
 package com.botbuddy.mobile
 
+import com.botbuddy.mobile.data.ComposerButtonMode
 import com.botbuddy.mobile.data.SendState
+import com.botbuddy.mobile.data.composerButtonMode
 import com.botbuddy.mobile.data.confirmed
 import com.botbuddy.mobile.data.failed
 import com.botbuddy.mobile.data.posted
@@ -140,5 +142,28 @@ class SendStateMachineTest {
         // ...the next reload with it confirms.
         state = state.confirmed(serverHasText = true)
         assertEquals(SendState.Idle, state)
+    }
+
+    // ---------- composer button morph (run-strip) ----------
+
+    @Test
+    fun `running with a blank draft shows Stop`() {
+        assertEquals(ComposerButtonMode.Stop, composerButtonMode(running = true, draftBlank = true))
+    }
+
+    @Test
+    fun `running with text in the draft shows Send`() {
+        // Typing morphs the button back to Send — queue semantics while the run works.
+        assertEquals(ComposerButtonMode.Send, composerButtonMode(running = true, draftBlank = false))
+    }
+
+    @Test
+    fun `idle with a blank draft shows Send`() {
+        assertEquals(ComposerButtonMode.Send, composerButtonMode(running = false, draftBlank = true))
+    }
+
+    @Test
+    fun `idle with text in the draft shows Send`() {
+        assertEquals(ComposerButtonMode.Send, composerButtonMode(running = false, draftBlank = false))
     }
 }

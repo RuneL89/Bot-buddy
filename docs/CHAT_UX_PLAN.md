@@ -21,6 +21,24 @@ document is the law for every later implementer and the cold `canon-verifier`.
 > unchanged; CU-07…CU-09 remain retired and are not reused (the answer-classifier phone
 > items are CU-10…CU-13).
 
+> **Superseded in part (2026-12-19, run-strip loop — owner-ordered, release
+> v1.7.3 / code 31):** every statement here that the live **run card** continues to exist
+> is superseded by the owner's chat de-cram decision (screenshot + interview,
+> 2026-12-19; evidence `.state/evidence/run-strip/`). The run card is dissolved — its
+> ▸ Details / · Summary chips, step list, 16 KB reasoning peek, screenshot poll and Stop
+> pill are removed. Affected statements: §1(c)'s "today consumed only by the run card's
+> 16 KB peek", the non-goal row "the run card's reasoning peek … stay exactly as they
+> are" (the tool-chips half still stands), D-CU-10's "run card unchanged" rationale,
+> §5.2's "coexists with the run card (which keeps narrating actions)", §5.5's "The run
+> card's peek … untouched", and §8's "narrates live as today (cursor, tool chips, run
+> card)". The replacement surface is a display-only `RunStrip` inside the composer plus
+> a Send↔Stop morphing composer button (`docs/MOBILE_UX_PLAN.md` §4.2/§4.3 notes, same
+> date). CU-04's actual deliverables are UNCHANGED and are now the only reasoning
+> surface: the 64 KB per-runId buffers, the live "Thinking…" bubble, the finished
+> "✦ Thought process" chip, the ThinkingSheet and the probe LRU all stand exactly as
+> shipped. Tool chips, the streaming cursor, D-CU-5/6/7 ask-ending rules and AC-CU-3
+> remain in force.
+
 Item IDs
 (**CU-xx**) are stable — **never renumber**; partial deliveries are named, dropped items
 are recorded as deviations. **No new HW items: this loop has ZERO host changes** (locked
