@@ -18,6 +18,7 @@ Kotlin/Compose client. UI changes follow `docs/MOBILE_UX_PLAN.md` §5; features 
 - **Bottom navigation is exactly 4 tabs** (`Bots · Chat · Tasks · Hub`, landing on `Bots`): new screens live inside a tab as sub-screens — never a fifth tab.
 - Secrets, tokens, env values: masked or names-only in UI; never logged; never persisted.
 - `X-BB-Device` + Bearer headers ride `ApiClient.request` for every device call; the host allowlist is the security boundary — the phone never assumes a route exists.
+- **SSE liveness contract** (2026-12-19 stuck-chat fix): `LiveConnection`'s client carries a 75 s read timeout (`SSE_HEARTBEAT_TIMEOUT_MS`) against the host's 25 s `: hb` frames — never change it back to `readTimeout(0)`, a half-open socket then blocks forever and every run looks endless while HTTP still works. Transcript truth is also defended in depth: the chat screen reloads `/messages` on `ChatStore.runFinishedTick` (bumped per open-session `run.finished`, even when `run.started` was missed) and reconciles pending rows via `AppGraph.reconcileSession` on entry/reconnect.
 
 ## Work Guidance
 

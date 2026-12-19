@@ -9,7 +9,7 @@ import multipart from '@fastify/multipart';
 import { type ServerResponse } from 'node:http';
 import { chromium } from 'playwright-core';
 import type { AuditEntry, ChatMessage } from '@botbuddy/shared';
-import { ApprovalManager, approvalTitle, BACKGROUND_ORIGINS, BACKGROUND_TTL_MS } from './approvals.js';
+import { ApprovalManager, approvalTitle, BACKGROUND_ORIGINS, BACKGROUND_TTL_MS, FINALIZE_ORIGINS } from './approvals.js';
 import { classifyRunRows } from './answer-classifier.js';
 import { generateBotProposal, generateClarifyingQuestions } from './bot-wizard.js';
 import { PairingBroker, hashToken } from './devices.js';
@@ -4215,6 +4215,17 @@ export class HostServer {
     const modelRef =
       input.model ?? bot.model ?? this.store.getSetting<string | null>('model.default', null) ?? undefined;
     this.store.updateSession(session.id, { status: 'active' });
+    // A task that rides this run and is still 'created' is now actually executing — mark it
+    // so the run-end finalize (which keys on status==='running') can close it out. Elevated
+    // chat/queued sends create the task without a running flip, so before this line every
+    // Full Access send left a 'created' ghost in the Tasks list forever.
+    if (run.task_id) {
+      const startTask = this.store.getTask(run.task_id);
+      if (startTask && startTask.status === 'created') {
+        this.store.updateTask(run.task_id, { status: 'running' });
+        this.broadcast('task.updated', { taskId: run.task_id, status: 'running' });
+      }
+    }
     // The reply is streamed as SEPARATE chat messages: a blank line or a tool call closes
     // the current segment. `assistantId === null` means the next delta opens a new message.
     const segmenter = new MessageSegmenter();
@@ -4333,15 +4344,12 @@ export class HostServer {
       if (run.task_id && !wasCancelled) {
         const task = this.store.getTask(run.task_id);
         const pendingWait = this.store.listTaskWaits(run.task_id).some((wait) => wait.status === 'pending');
-        // Chat tasks finalize here (runRoutine owns its own done-write); background-origin
-        // tasks finalize here too — that is what closes out a vault_request capture after
-        // its fulfill/deny/expiry resume run ends with no wait pending (ruling 2, D-V3).
-        if (
-          task &&
-          task.status === 'running' &&
-          !pendingWait &&
-          (task.origin === 'chat' || BACKGROUND_ORIGINS.has(task.origin))
-        ) {
+        // Chat and phone tasks finalize here (runRoutine owns its own done-write);
+        // background-origin tasks finalize here too — that is what closes out a
+        // vault_request capture after its fulfill/deny/expiry resume run ends with no wait
+        // pending (ruling 2, D-V3). FINALIZE_ORIGINS includes 'phone' since 2026-12-19:
+        // a phone-origin capture task used to stay 'running' forever (found live).
+        if (task && task.status === 'running' && !pendingWait && FINALIZE_ORIGINS.has(task.origin)) {
           this.store.updateTask(task.id, { status: status === 'completed' ? 'done' : 'failed' });
           this.broadcast('task.updated', { taskId: task.id, status: status === 'completed' ? 'done' : 'failed' });
         }
@@ -4353,15 +4361,24 @@ export class HostServer {
         decision: status,
         resultSummary: result.response?.slice(0, 200),
       });
-      this.broadcast('run.finished', {
-        runId: run.id,
-        sessionId: session.id,
-        botId: bot.id,
-        botName: bot.name,
-        status: wasCancelled ? 'cancelled' : status,
-        exitCode: result.exitCode,
-        stderrTail: result.stderrTail.slice(-1000),
-      });
+      // A cancelled run already had its run.finished broadcast synchronously by the
+      // interrupter (/chat interrupt path). Broadcasting again here is a DUPLICATE that
+      // races the follow-up run's run.started — taskkill is slow, so this late event can
+      // land AFTER run.started(new) and every client then clears the new run's live state
+      // (the recorded v1.7.3 known issue: the new run's strip drops until it finishes).
+      // Cancel routes (/runs/:id/cancel, /runs/cancel-all) are optimistic on the clients
+      // and the pidSweep covers process_loss, so nothing needs a second broadcast.
+      if (!wasCancelled) {
+        this.broadcast('run.finished', {
+          runId: run.id,
+          sessionId: session.id,
+          botId: bot.id,
+          botName: bot.name,
+          status,
+          exitCode: result.exitCode,
+          stderrTail: result.stderrTail.slice(-1000),
+        });
+      }
       // Deliver anything the owner queued while this run was executing (same session or next bot FIFO).
       void this.drainQueuedMessages(session, bot).catch((error) =>
         log.error({ error, sessionId: session.id }, 'queue drain failed'),

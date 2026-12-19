@@ -281,6 +281,10 @@ fun ChatScreen(
     botsStore: BotsStore? = null,
     onOpenBots: () -> Unit = {},
     onOpenBotSettings: (String) -> Unit = {},
+    // Stuck-chat fix (2026-12-19): settles the open session against the laptop on entry /
+    // reconnect (GET /runs/:id for pending rows' run) — MainActivity wires AppGraph's
+    // reconcile; the screen never reaches the app graph directly.
+    onReconcileSession: (String) -> Unit = {},
 ) {
     val messages by chat.messages.collectAsState()
     val sessions by chat.sessions.collectAsState()
@@ -649,8 +653,12 @@ fun ChatScreen(
         }
     }
 
-    // The laptop owns message truth; refresh whenever a run ends (and on entry).
-    LaunchedEffect(running) {
+    // The laptop owns message truth; refresh whenever a run ends (and on entry). The tick,
+    // not just the `running` flip, is the trigger: when run.started was missed (SSE gap, a
+    // process opened mid-run) `running` never went true, so a flip-keyed effect never fired
+    // and the transcript sat with pending rows until the chat was reopened (2026-12-19 fix).
+    val runFinishedTick by chat.runFinishedTick.collectAsState()
+    LaunchedEffect(running, runFinishedTick) {
         if (!running) {
             kotlinx.coroutines.withContext(Dispatchers.IO) {
                 runCatching {
@@ -660,6 +668,14 @@ fun ChatScreen(
                 }
             }
         }
+    }
+
+    // WORK-08 sibling: settle THIS chat against the laptop on entry and on every (re)connect —
+    // pending rows whose run finished (or is still running) while the link was down are
+    // reconciled from GET /runs/:id, so the transcript, strip and outcome follow the host's
+    // truth even before the link's next event. The store early-returns when nothing pends.
+    LaunchedEffect(sessionId, conn.live) {
+        if (conn.live && sessionId.isNotBlank()) onReconcileSession(sessionId)
     }
 
     // A fresh process starts with an empty chat: reopen the conversation the owner left off in.

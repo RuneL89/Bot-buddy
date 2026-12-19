@@ -14,9 +14,21 @@ import java.util.concurrent.TimeUnit
 data class ConnState(val live: Boolean, val detail: String)
 
 /**
+ * Liveness contract with the host: the SSE stream carries `: hb` comment frames every
+ * 25 s (server.ts startHeartbeat), so a bounded read timeout SELF-HEALS a half-open
+ * socket. With the old readTimeout(0) a link that went silent mid-frame (phone sleep,
+ * Wi-Fi↔cellular, Tailscale path change) blocked readUtf8Line() forever: no IOException,
+ * conn stayed "live", the reconnect loop never ran — and every run looked endless until
+ * the owner re-entered the chat (HTTP still worked; only the event stream was dead).
+ * 75 s tolerates two missed heartbeats before declaring the link dead.
+ */
+const val SSE_HEARTBEAT_TIMEOUT_MS = 75_000L
+
+/**
  * One long-lived SSE connection to the laptop while the app is open, on a background
  * thread, with exponential-backoff reconnect (mirrors the desktop app's reconnect loop).
- * Comment frames (`: hb`) are heartbeats — they confirm the stream is alive.
+ * Comment frames (`: hb`) are heartbeats — they confirm the stream is alive, and their
+ * absence ([SSE_HEARTBEAT_TIMEOUT_MS]) breaks the read and starts a reconnect.
  * Every parsed event is dispatched to the in-memory stores; nothing is persisted.
  */
 class LiveConnection(
@@ -33,7 +45,7 @@ class LiveConnection(
 
     val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .readTimeout(SSE_HEARTBEAT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         .build()
 
     @Volatile

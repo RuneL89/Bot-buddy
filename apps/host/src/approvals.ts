@@ -167,6 +167,16 @@ export function alwaysAllowMatch(toolName: string, args: Record<string, unknown>
 
 /** D-V3: only unattended origins carry the 30-minute card clock; chat/phone never expire. */
 export const BACKGROUND_ORIGINS = new Set(['background', 'routine', 'trigger']);
+
+/**
+ * Task origins whose runs finalize their task when the run ends with no pending wait
+ * (executeRun's done/failed write). Every origin a task can carry is in the set — the
+ * explicit list (rather than "always finalize") keeps a future origin from being
+ * silently auto-finalized. 'phone' was missing until 2026-12-19, which left phone-origin
+ * vault-capture tasks running forever after their resumed run ended (found live:
+ * task_bc6758cc, the Partioaitta capture, stuck 'running' for days).
+ */
+export const FINALIZE_ORIGINS = new Set(['chat', 'phone', ...BACKGROUND_ORIGINS]);
 const HOOK_WAIT_MS = 80_000;
 export const BACKGROUND_TTL_MS = 30 * 60 * 1000;
 

@@ -225,6 +225,17 @@ object AppGraph {
     }
 
     /**
+     * Public entry for the screens (stuck-chat fix, 2026-12-19): settle ONE session
+     * against the laptop on IO — the chat screen calls this on entry and on every
+     * (re)connect. Early-returns when the session has nothing to settle (no active card
+     * and no pending row), so it is cheap to call unconditionally.
+     */
+    fun reconcileSession(session: String) {
+        if (session.isBlank()) return
+        ioScope.launch { reconcileRun(session) }
+    }
+
+    /**
      * Re-read the open session's run from REST. The run id comes from the card itself, or
      * — after a process restart, where the card is gone — from the transcript's still-
      * pending assistant rows (the host stamps runId on every /messages row).
@@ -252,6 +263,12 @@ object AppGraph {
                         },
                     ),
             )
+            // The outcome row alone leaves the transcript's pending rows pending (only a
+            // /messages reload clears them — on the SSE path the running flip drives that
+            // reload; the reconcile path must do it itself).
+            runCatching {
+                chat.loadMessages(session, api.request("/messages?sessionId=$session"))
+            }
         }
     }
 }

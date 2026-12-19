@@ -627,6 +627,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                             // sub-screen since the IA change, still one tap from chat.
                             onOpenApprovals = { tab = Destinations.APPROVALS },
                             botsStore = AppGraph.bots,
+                            onReconcileSession = { AppGraph.reconcileSession(it) },
                             onOpenBots = { tab = Destinations.BOTS },
                             onOpenBotSettings = { id ->
                                 settingsBotId = id

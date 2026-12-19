@@ -187,6 +187,15 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     val running = MutableStateFlow(false)
 
     /**
+     * Bumped every time a run finishes in the OPEN chat (2026-12-19 stuck-chat fix). The
+     * chat screen keys its /messages reload on this in ADDITION to [running]: a run whose
+     * `run.started` was missed never flipped running true→false, so the flip was the only
+     * reload trigger and the transcript kept its pending rows until the chat was reopened.
+     * A wall-clock stamp (not a counter) keeps the value meaningful across process lives.
+     */
+    val runFinishedTick = MutableStateFlow(0L)
+
+    /**
      * How the last run in a chat ended (WORK-09): the transcript renders a done/failure/
      * stopped row from it and the mascot reads its mood. Only for the open session; cleared
      * when a new send or run starts, and when the owner switches chats.
@@ -802,6 +811,12 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         val startedAtMs = runsBySession[session.ifEmpty { sessionId.value }]?.startedAt ?: 0L
         if (session.isNotEmpty()) runsBySession.remove(session) else runsBySession.clear()
         if (session.isEmpty() || session == sessionId.value) {
+            // Transcript-reload trigger (2026-12-19 stuck-chat fix): the screen reloads
+            // /messages on this tick, not only on a `running` true→false flip. When
+            // run.started was missed (SSE gap, process opened mid-run) `running` never
+            // went true, so a flip-keyed effect never fired and the transcript sat with
+            // pending rows ("running without end") until the chat was reopened.
+            runFinishedTick.value = System.currentTimeMillis()
             // WORK-09: remember how this chat's run ended — the transcript shows a done/
             // failure/stopped row and the mascot reads its mood from it. `finishedAtMs` is
             // the receipt time; the payload itself carries no timestamp. F-21: the run's

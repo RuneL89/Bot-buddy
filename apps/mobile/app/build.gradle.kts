@@ -40,8 +40,14 @@ android {
         // 1.7.1 / 29 makes effort levels model-specific, inherited from ZCode's effective catalog (fixes invalid levels like DeepSeek Medium).
         // 1.7.2 / 30 marks routines opened when the phone shows their results (detail view), so the host's 3-unopened-runs auto-pause never fires on a routine the owner actually reads (2026-12-19 owner report).
         // 1.7.3 / 31 dissolves the live run card into a slim display-only RunStrip above the input row; Stop morphs into the composer's circular button and enter inserts a newline (2026-12-19 owner de-cram order).
-        versionCode = 31
-        versionName = "1.7.3"
+        // 1.7.4 / 32 fixes the stuck-chat bug (2026-12-16 + 2026-12-19 owner reports): the SSE
+        // link self-heals on missed heartbeats (75 s read timeout vs the host's 25 s), a
+        // finished run reloads the transcript even when run.started was missed
+        // (ChatStore.runFinishedTick), and the chat reconciles pending rows against
+        // GET /runs/:id on entry/reconnect — half-open links no longer leave Buddy "running
+        // without end".
+        versionCode = 32
+        versionName = "1.7.4"
     }
 
     signingConfigs {
