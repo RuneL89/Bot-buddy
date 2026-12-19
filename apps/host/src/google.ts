@@ -10,6 +10,10 @@ const SCOPES = [
   'https://www.googleapis.com/auth/gmail.modify',
   'https://www.googleapis.com/auth/gmail.send',
   'https://www.googleapis.com/auth/calendar.events',
+  // calendar.events alone cannot enumerate calendars (calendarList.list returns
+  // "insufficient authentication scopes"), which breaks the calendar MCP's
+  // list_calendars tool.
+  'https://www.googleapis.com/auth/calendar.readonly',
 ];
 
 const REDIRECT_PORT = 53682;
@@ -61,12 +65,27 @@ export class GoogleConnector {
     if (!config) throw new Error('Google OAuth client is not configured (client id/secret missing)');
 
     if (this.pending) {
-      try {
-        this.pending.server.close();
-      } catch {
-        /* ignore */
-      }
+      // Wait for the old listener to actually release the port. close() is asynchronous and
+      // Windows happily double-binds the same port, which used to send the new flow's
+      // callback to the previous server (state mismatch) instead of this one.
+      const previous = this.pending.server;
       this.pending = null;
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+        previous.once('close', finish);
+        try {
+          previous.close(finish);
+        } catch {
+          finish();
+        }
+        setTimeout(finish, 1500).unref?.();
+      });
     }
 
     const oauth = new google.auth.OAuth2(config.clientId, config.clientSecret, REDIRECT_URI);
@@ -89,6 +108,14 @@ export class GoogleConnector {
       const returnedState = requestUrl.searchParams.get('state');
       if (!code || returnedState !== state) {
         res.writeHead(400).end('OAuth state or code invalid');
+        // A rejected callback must release this listener. Leaking it kept port 53682 bound
+        // forever, so every later consent redirect hit the wrong server and failed.
+        try {
+          server.close();
+        } catch {
+          /* ignore */
+        }
+        if (this.pending?.state === state) this.pending = null;
         return;
       }
       void this.finishFlow(config, code)
@@ -173,6 +200,17 @@ export class GoogleConnector {
       }
     }
     const id = newId('conn');
+    // Re-connecting an address must replace its previous grant. accessToken() picks the
+    // first row matching the email, so a stale older row would shadow the new token and
+    // every call would keep failing with invalid_grant.
+    for (const existing of this.listAccounts().filter((row) => row.email === email)) {
+      try {
+        this.vault.delete(existing.token_ref);
+      } catch {
+        /* a missing vault entry must not block the new connection */
+      }
+      this.store.db.prepare('DELETE FROM connectors WHERE id = ?').run(existing.id);
+    }
     const tokenRef = `google/${id}`;
     this.vault.put(
       tokenRef,

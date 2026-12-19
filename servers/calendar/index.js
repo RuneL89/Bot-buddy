@@ -1,4 +1,3 @@
-import { google } from 'googleapis';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -7,7 +6,16 @@ import { fail, hostRequest, text } from '../tasks/host-client.js';
 const server = new McpServer({ name: 'botbuddy-calendar', version: '0.1.0' });
 const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 
+// googleapis 190 takes ~12s to import; loading it eagerly blew past the MCP
+// handshake timeout and the server was reported as failed to connect.
+let googleModule = null;
+async function googleLib() {
+  googleModule ??= await import('googleapis');
+  return googleModule.google;
+}
+
 async function calendarFor(account) {
+  const google = await googleLib();
   const data = await hostRequest(`/internal/google/token?account=${encodeURIComponent(account ?? '')}`);
   const auth = new google.auth.OAuth2();
   auth.setCredentials({ access_token: data.accessToken });
