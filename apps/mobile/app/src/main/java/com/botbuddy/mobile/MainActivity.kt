@@ -366,7 +366,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
     /** Open a bot's latest conversation (or a fresh chat when it has none yet) in Chat. */
     fun openBotLatestChat(botId: String, knownLastSessionId: String? = null) {
         AppGraph.selectBot(botId)
-        AppGraph.chat.modelRef.value = ""
+        AppGraph.chat.resetPermissionForChat()
         val targetSession = knownLastSessionId?.ifBlank { null }
             ?: AppGraph.bots.botById(botId)?.lastChat?.sessionId?.ifBlank { null }
         if (targetSession != null) {
@@ -402,7 +402,6 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
     /** Switch to a bot and open a brand-new blank conversation for it in Chat. */
     fun startNewChatForBot(botId: String) {
         AppGraph.selectBot(botId)
-        AppGraph.chat.modelRef.value = ""
         AppGraph.chat.newChat()
         tab = Destinations.CHAT
         scope.launch {
@@ -450,6 +449,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                 val id = target.removePrefix(NavTargets.SESSION_PREFIX)
                 // Claim the session before the chat screen composes, so its own "reopen last chat"
                 // restore does not race this one; then load the transcript from the laptop.
+                AppGraph.chat.resetPermissionForChat()
                 AppGraph.chat.selectSession(id)
                 AppGraph.chat.messages.value = emptyList()
                 runCatching {
@@ -612,6 +612,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                                 tab = Destinations.BOTS
                             },
                             onToast = { toast = it },
+                            lastModelRef = AppGraph.chat.modelRef.value,
                         )
                         Destinations.CHAT -> ChatScreen(
                             api = AppGraph.api,
@@ -711,6 +712,7 @@ private fun MainTabs(navRequest: MutableState<Pair<Int, String?>>, onUnpair: () 
                         )
                         Destinations.CODING -> CodingScreen(
                             api = AppGraph.api,
+                            chat = AppGraph.chat,
                             onToast = { toast = it },
                             // R3-05: after start the run card lives in Tasks — the screen
                             // links there with the run's task id focused.

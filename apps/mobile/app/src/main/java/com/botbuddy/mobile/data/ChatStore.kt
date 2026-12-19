@@ -218,9 +218,12 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     /** Attachments picked but not yet sent (F-24: per-chip state, size, thumbnail). */
     val attachments = MutableStateFlow<List<AttachmentUi>>(emptyList())
 
-    /** Model inventory (R1-04) and the owner's pick; survives tab switches. */
+    /** Model inventory (R1-04) and the owner's last explicit pick (incl. effort), persisted. */
     val models = MutableStateFlow<List<ModelOption>>(emptyList())
-    val modelRef = MutableStateFlow("")
+    val modelRef = MutableStateFlow(uiPrefs?.getString(KEY_MODEL, "").orEmpty())
+
+    /** Chat-scoped permission: every chat opens Full Access; the choice sticks until changed. */
+    val elevated = MutableStateFlow(true)
 
     /**
      * Buddy's own update lines (CHAT-13): SSE `notify` events appended to the current
@@ -587,6 +590,33 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         }
     }
 
+    /** Remember the last explicitly picked model ref (base + effort) across restarts. */
+    fun selectModel(ref: String) {
+        val next = ref.trim()
+        if (next.isEmpty() || next == modelRef.value) return
+        modelRef.value = next
+        uiPrefs?.edit()?.putString(KEY_MODEL, next)?.apply()
+    }
+
+    /**
+     * Adopt a fresh /models catalog and keep the picker concrete. A resolved fallback is
+     * shown/sent but not written as "last explicit" — only a user pick enters prefs.
+     */
+    fun applyModelCatalog(catalog: ModelCatalog) {
+        models.value = catalog.models
+        val resolved = resolveInitialModelRef(catalog, modelRef.value)
+        if (resolved.isNotEmpty() && resolved != modelRef.value) modelRef.value = resolved
+    }
+
+    /** Permission chip: Full Access on every opened chat; the user's change sticks until changed. */
+    fun setElevated(on: Boolean) {
+        elevated.value = on
+    }
+
+    fun resetPermissionForChat() {
+        elevated.value = true
+    }
+
     fun newChat() {
         // F-47: New chat clears only ITS OWN (the empty session's) draft — chat A's
         // typing stays in chat A and comes back when the owner reopens it.
@@ -601,6 +631,7 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
         clearThinking()
         clearThinkingProbes()
         draft.value = ""
+        elevated.value = true
     }
 
     /** Live tool activity for the "Buddy is working" line (mirrors the desktop activity peek). */
@@ -870,6 +901,7 @@ class ChatStore(private val uiPrefs: SharedPreferences? = null) {
     private companion object {
         const val KEY_DRAFT = "composer_draft"
         const val KEY_DRAFTS = "composer_drafts_by_session"
+        const val KEY_MODEL = "last_explicit_model"
 
         /** CU-04: probed-runIds LRU bound (docs/CHAT_UX_PLAN.md §5.3). */
         const val THINKING_PROBED_MAX = 32

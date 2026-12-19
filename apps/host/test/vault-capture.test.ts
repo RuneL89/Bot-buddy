@@ -193,7 +193,14 @@ describe('capture request (HW-15)', () => {
       origin: 'chat',
       expiresAt: null,
     });
-    expect(h.sse.some((entry) => entry.event === 'task.updated' && entry.data.status === 'waiting')).toBe(true);
+    expect(
+      h.sse.some(
+        (entry) =>
+          entry.event === 'task.updated' &&
+          entry.data.status === 'waiting' &&
+          entry.data.waitKind === 'vault_request',
+      ),
+    ).toBe(true);
 
     const list = await h.server.app.inject({ method: 'GET', url: '/vault/requests', headers: DESKTOP });
     expect(list.statusCode).toBe(200);

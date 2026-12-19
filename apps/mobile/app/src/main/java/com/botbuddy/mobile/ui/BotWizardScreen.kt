@@ -56,11 +56,12 @@ import com.botbuddy.mobile.data.BotsStore
 import com.botbuddy.mobile.data.MascotGenResult
 import com.botbuddy.mobile.data.McpServerUi
 import com.botbuddy.mobile.data.ModelOption
+import com.botbuddy.mobile.data.modelDisplayLabel
+import com.botbuddy.mobile.data.parseModelCatalog
 import com.botbuddy.mobile.data.Mood
 import com.botbuddy.mobile.data.SkillsTools
 import com.botbuddy.mobile.data.ToolFlip
 import com.botbuddy.mobile.data.parseMcpServers
-import com.botbuddy.mobile.data.parseModelOptions
 import com.botbuddy.mobile.data.serverEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -133,8 +134,8 @@ fun BotWizardScreen(
     fun fetchModels() {
         scope.launch {
             try {
-                val loaded = withContext(Dispatchers.IO) { parseModelOptions(api.request("/models")) }
-                models = loaded
+                val loaded = withContext(Dispatchers.IO) { parseModelCatalog(api.request("/models")) }
+                models = loaded.models
                 modelsError = ""
             } catch (error: Exception) {
                 modelsError = error.message ?: "couldn't load models"
@@ -350,8 +351,7 @@ fun BotWizardScreen(
                             Text("Explicit model *", style = MaterialTheme.typography.labelMedium)
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                models.firstOrNull { it.ref == modelRef }?.label
-                                    ?: modelRef.ifBlank { "No model selected yet" },
+                                if (modelRef.isBlank()) "No model selected yet" else modelDisplayLabel(models, modelRef),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = if (modelRef.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                                 maxLines = 2,
@@ -808,7 +808,7 @@ fun BotWizardScreen(
                                 }
                             }
                             Text(
-                                "Model: ${models.firstOrNull { it.ref == modelRef }?.label ?: modelRef}",
+                                "Model: ${modelDisplayLabel(models, modelRef)}",
                                 style = MaterialTheme.typography.bodySmall,
                             )
                             Text(
@@ -868,11 +868,7 @@ fun BotWizardScreen(
             models = models,
             modelRef = modelRef,
             modelsError = modelsError,
-            allowAutomatic = false,
-            onPick = {
-                modelRef = it
-                modelsOpen = false
-            },
+            onPick = { modelRef = it },
             onRetry = { fetchModels() },
             onDismiss = { modelsOpen = false },
         )

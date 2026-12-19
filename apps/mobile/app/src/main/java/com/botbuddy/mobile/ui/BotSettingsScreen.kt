@@ -56,11 +56,17 @@ import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.BotDetailUi
 import com.botbuddy.mobile.data.BotFileUi
 import com.botbuddy.mobile.data.BotsStore
+import com.botbuddy.mobile.data.ModelCatalog
 import com.botbuddy.mobile.data.ModelOption
+import com.botbuddy.mobile.data.effortForRef
+import com.botbuddy.mobile.data.modelDisplayLabel
+import com.botbuddy.mobile.data.parseModelCatalog
+import com.botbuddy.mobile.data.resolveInitialModelRef
+import com.botbuddy.mobile.data.splitModelRef
+import com.botbuddy.mobile.data.withEffort
 import com.botbuddy.mobile.data.Mood
 import com.botbuddy.mobile.data.activityRelativeTime
 import com.botbuddy.mobile.data.formatFileSize
-import com.botbuddy.mobile.data.parseModelOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -89,6 +95,7 @@ fun BotSettingsScreen(
     onOpenSkills: () -> Unit,
     onDeleted: (String) -> Unit,
     onToast: (String) -> Unit,
+    lastModelRef: String = "",
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -107,8 +114,16 @@ fun BotSettingsScreen(
 
     // Models
     var models by remember { mutableStateOf<List<ModelOption>>(emptyList()) }
+    var modelCatalog by remember { mutableStateOf(ModelCatalog(emptyList())) }
     var modelsError by remember { mutableStateOf("") }
     var modelsOpen by remember { mutableStateOf(false) }
+
+    fun concreteOrResolved(raw: String): String {
+        if (raw.isBlank()) return resolveInitialModelRef(modelCatalog, lastModelRef)
+        val base = splitModelRef(raw).baseRef
+        val option = modelCatalog.models.firstOrNull { it.ref == base } ?: return raw.trim()
+        return withEffort(base, effortForRef(raw, option.reasoningLevels), option.reasoningLevels)
+    }
 
     // Mascot regeneration
     var regenBusy by remember { mutableStateOf(false) }
@@ -131,7 +146,14 @@ fun BotSettingsScreen(
     fun fetchModels() {
         scope.launch {
             try {
-                models = withContext(Dispatchers.IO) { parseModelOptions(api.request("/models")) }
+                val catalog = withContext(Dispatchers.IO) { parseModelCatalog(api.request("/models")) }
+                modelCatalog = catalog
+                models = catalog.models
+                modelRef = if (modelRef.isBlank()) {
+                    resolveInitialModelRef(catalog, lastModelRef)
+                } else {
+                    concreteOrResolved(modelRef)
+                }
                 modelsError = ""
             } catch (error: Exception) {
                 modelsError = error.message ?: "couldn't load models"
@@ -171,7 +193,7 @@ fun BotSettingsScreen(
                     detail = loaded
                     name = loaded.summary.name
                     tagline = loaded.summary.tagline
-                    modelRef = loaded.summary.model
+                    modelRef = concreteOrResolved(loaded.summary.model)
                     personalityMd = loaded.personalityMd
                     purposeMd = loaded.purposeMd
                 }
@@ -210,7 +232,7 @@ fun BotSettingsScreen(
                     detail = updated
                     name = updated.summary.name
                     tagline = updated.summary.tagline
-                    modelRef = updated.summary.model
+                    modelRef = concreteOrResolved(updated.summary.model)
                     personalityMd = updated.personalityMd
                     purposeMd = updated.purposeMd
                 }
@@ -441,8 +463,7 @@ fun BotSettingsScreen(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("Model", style = MaterialTheme.typography.labelMedium)
                                     Text(
-                                        models.firstOrNull { it.ref == modelRef }?.label
-                                            ?: modelRef.ifBlank { "Automatic (global default)" },
+                                        modelDisplayLabel(models, modelRef),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 2,
@@ -511,7 +532,7 @@ fun BotSettingsScreen(
 
                     Button(
                         onClick = { saveBot() },
-                        enabled = !saving && name.trim().isNotEmpty() && (isPrimary || modelRef.isNotBlank()),
+                        enabled = !saving && name.trim().isNotEmpty() && modelRef.isNotBlank(),
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     ) {
                         Text(if (saving) "Saving…" else "Save changes")
@@ -771,11 +792,7 @@ fun BotSettingsScreen(
             models = models,
             modelRef = modelRef,
             modelsError = modelsError,
-            allowAutomatic = isPrimary,
-            onPick = {
-                modelRef = it
-                modelsOpen = false
-            },
+            onPick = { modelRef = it },
             onRetry = { fetchModels() },
             onDismiss = { modelsOpen = false },
         )

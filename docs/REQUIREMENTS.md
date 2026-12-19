@@ -40,7 +40,7 @@ A personal, local-only version of xAI Grok Bot. Runs entirely on the owner's Win
 > - **Upgrade cleanup (migration v8):** old auto-created standing rules are cleared once (including the 2026-11-29 "Always allow Bash"); user rules survive.
 > - **Hard limits unchanged:** tiny unbypassable deny list, A5 payments always carded in every mode/elevation, ask-first wins, 30-minute background expiry.
 
-- **Auto Review** is on by default.
+- **Auto Review** is on by default. **Android amendment (2026-12-16):** the phone chat composer's permission chip opens on Full Access for every chat and stays until changed; all hard limits, payments, blocked tools, and safety blocks below still apply.
 - Auto-allowed: reads, searches, browsing, GUI navigation, opening apps/files, ordinary shell reads, coding in the chosen folder.
 - Card required by default: purchases/payments, sends, deletes/overwrites, security or permission changes, system-critical operations, **every office write**, Google writes.
 - Card actions: **Allow once / Always allow / Deny**. "Always allow" creates a rule. Rules: up to 20 allow + 20 ask-first, ask-first wins, built-in safety always applies.

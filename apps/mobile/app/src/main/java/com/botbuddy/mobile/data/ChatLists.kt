@@ -140,26 +140,104 @@ fun sessionRelativeTime(
 
 // ---------- Model sheet (R1-04) ----------
 
-/** One pickable row of the model sheet: reasoning levels are separate rows, as before. */
+/**
+ * One pickable row of the model sheet. `ref` is always the model base
+ * ("providerId/modelId") — effort is model-specific and appended as `$level`.
+ */
 data class ModelOption(
-    /** What gets POSTed as `model` — "providerId/modelId" or "providerId/modelId$level". */
     val ref: String,
-    /** Provider display name (section header in the sheet). */
     val providerLabel: String,
-    /** The flattened label the old dropdown showed, kept for the trigger button text. */
     val label: String,
+    /** ZCode's effective `optionSpecs.reasoningLevel.values` for this model, in order. */
+    val reasoningLevels: List<String> = emptyList(),
 )
 
+/** The /models inventory plus the concrete defaults used when no model was picked yet. */
+data class ModelCatalog(
+    val models: List<ModelOption>,
+    val globalDefault: String = "",
+    val currentDefault: String = "",
+)
+
+const val DEFAULT_EFFORT = "high"
+private val EFFORT_ORDER = listOf("disabled", "none", "minimal", "low", "medium", "high", "xhigh", "max", "enabled")
+private val EFFORT_LABELS = mapOf(
+    "disabled" to "Off",
+    "none" to "None",
+    "minimal" to "Minimal",
+    "low" to "Low",
+    "medium" to "Medium",
+    "high" to "High",
+    "xhigh" to "Extra High",
+    "max" to "Max",
+    "enabled" to "On",
+)
+
+data class SplitModelRef(val baseRef: String, val effort: String?)
+
+fun splitModelRef(ref: String): SplitModelRef {
+    val trimmed = ref.trim()
+    val dollar = trimmed.indexOf('$')
+    return if (dollar < 0) {
+        SplitModelRef(trimmed, null)
+    } else {
+        SplitModelRef(trimmed.substring(0, dollar), trimmed.substring(dollar + 1).ifBlank { null })
+    }
+}
+
+fun effortLabel(level: String): String {
+    val key = level.trim().lowercase()
+    return EFFORT_LABELS[key]
+        ?: key.split('_', '-', ' ').filter { it.isNotBlank() }.joinToString(" ") { word ->
+            word.replaceFirstChar { it.uppercase() }
+        }.ifBlank { level }
+}
+
+private fun effortRank(level: String): Int {
+    val index = EFFORT_ORDER.indexOf(level.trim().lowercase())
+    return if (index >= 0) index else EFFORT_ORDER.indexOf(DEFAULT_EFFORT)
+}
+
+/** Prefer High when the model offers it; otherwise the closest supported level. */
+fun defaultEffort(levels: List<String>): String {
+    if (levels.isEmpty()) return ""
+    levels.firstOrNull { it.equals(DEFAULT_EFFORT, ignoreCase = true) }?.let { return it }
+    val target = effortRank(DEFAULT_EFFORT)
+    return levels.minByOrNull { kotlin.math.abs(effortRank(it) - target) } ?: levels.first()
+}
+
+/** Normalize a saved/requested effort to one of the model's supported values. */
+fun normalizeEffort(level: String?, levels: List<String>): String {
+    if (levels.isEmpty()) return ""
+    val wanted = level?.trim()?.lowercase().orEmpty()
+    return levels.firstOrNull { it.lowercase() == wanted } ?: defaultEffort(levels)
+}
+
+fun effortForRef(ref: String, levels: List<String>): String = normalizeEffort(splitModelRef(ref).effort, levels)
+
+fun effortIndex(level: String, levels: List<String>): Int {
+    val normalized = normalizeEffort(level, levels)
+    return levels.indexOfFirst { it.equals(normalized, ignoreCase = true) }.coerceAtLeast(0)
+}
+
+fun effortAt(index: Int, levels: List<String>): String =
+    if (levels.isEmpty()) "" else levels[index.coerceIn(0, levels.lastIndex)]
+
+fun withEffort(ref: String, level: String?, levels: List<String>): String {
+    val base = splitModelRef(ref).baseRef
+    if (base.isEmpty()) return ""
+    if (levels.isEmpty()) return base
+    return "$base\$${normalizeEffort(level, levels)}"
+}
+
 /**
- * The /models inventory flattened exactly like the pre-sheet picker did: enabled
- * providers only, label fallback for unlabeled models, the vendor prefix dropped from
- * openrouter-style ids, and one row per reasoning level. Moved out of the composable so
- * the JVM tests pin it (COMP-08).
+ * The /models inventory as one row per model (enabled providers only, label fallback,
+ * vendor prefix dropped), carrying ZCode's effective effort values per model.
  */
-fun parseModelOptions(inventoryJson: String): List<ModelOption> {
+fun parseModelCatalog(inventoryJson: String): ModelCatalog {
     val inventory = JSONObject(inventoryJson)
     val providers = inventory.optJSONArray("providers") ?: JSONArray()
-    val options = mutableListOf<ModelOption>()
+    val models = mutableListOf<ModelOption>()
     for (p in 0 until providers.length()) {
         val provider = providers.getJSONObject(p)
         if (!provider.optBoolean("enabled", true)) continue
@@ -173,30 +251,68 @@ fun parseModelOptions(inventoryJson: String): List<ModelOption> {
             // ids ("vendor/model") duplicate the provider name — show the distinguishing part.
             val label = model.optText("label").ifBlank { modelId }
             val display = if (modelId.contains('/')) modelId.substringAfterLast('/') else label
-            val levels = model.optJSONArray("reasoningLevels")
-            if (levels != null && levels.length() > 0) {
-                for (l in 0 until levels.length()) {
-                    val level = levels.textAt(l)
-                    options.add(
-                        ModelOption(
-                            ref = "$providerId/$modelId\$$level",
-                            providerLabel = providerLabel,
-                            label = "$providerLabel · $display ($level)",
-                        ),
-                    )
-                }
-            } else {
-                options.add(
-                    ModelOption(
-                        ref = "$providerId/$modelId",
-                        providerLabel = providerLabel,
-                        label = "$providerLabel · $display",
-                    ),
-                )
-            }
+            val baseRef = splitModelRef("$providerId/$modelId").baseRef
+            if (baseRef.isEmpty()) continue
+            val levels = model.optJSONArray("reasoningLevels")?.let { array ->
+                (0 until array.length()).mapNotNull { index ->
+                    array.optString(index).trim().takeIf { it.isNotEmpty() }
+                }.distinct()
+            }.orEmpty()
+            models.add(
+                ModelOption(
+                    ref = baseRef,
+                    providerLabel = providerLabel,
+                    label = "$providerLabel · $display",
+                    reasoningLevels = levels,
+                ),
+            )
         }
     }
-    return options
+    return ModelCatalog(
+        models = models,
+        globalDefault = inventory.optText("globalDefault"),
+        currentDefault = inventory.optText("currentDefault"),
+    )
+}
+
+/** Back-compat list view; callers that need defaults use [parseModelCatalog]. */
+fun parseModelOptions(inventoryJson: String): List<ModelOption> = parseModelCatalog(inventoryJson).models
+
+/**
+ * Resolve the concrete ref a picker should show: the last explicit model (with its
+ * effort normalized to the model's supported values), else the global default, else
+ * ZCode's current default, else the first model. Without catalog metadata the saved ref
+ * is preserved verbatim; models with no effort levels never carry a `$level`.
+ */
+fun resolveInitialModelRef(catalog: ModelCatalog, savedRef: String): String {
+    val byBase = catalog.models.associateBy { it.ref }
+    fun pick(ref: String): String? {
+        val split = splitModelRef(ref)
+        if (split.baseRef.isEmpty()) return null
+        if (byBase.isNotEmpty()) {
+            val option = byBase[split.baseRef] ?: return null
+            return withEffort(split.baseRef, split.effort, option.reasoningLevels)
+        }
+        return ref.trim()
+    }
+    pick(savedRef)?.let { return it }
+    pick(catalog.globalDefault)?.let { return it }
+    pick(catalog.currentDefault)?.let { return it }
+    catalog.models.firstOrNull()?.let { option ->
+        return withEffort(option.ref, null, option.reasoningLevels)
+    }
+    if (byBase.isNotEmpty()) return ""
+    return savedRef.trim().ifEmpty { catalog.globalDefault.trim() }
+}
+
+/** Chip label: "Provider · model · Effort" (or model only when it has no effort levels). */
+fun modelDisplayLabel(models: List<ModelOption>, ref: String): String {
+    val split = splitModelRef(ref)
+    if (split.baseRef.isEmpty()) return "Choose model"
+    val option = models.firstOrNull { it.ref == split.baseRef }
+        ?: return if (split.effort != null) "${split.baseRef} · ${effortLabel(split.effort)}" else split.baseRef
+    if (option.reasoningLevels.isEmpty()) return option.label
+    return "${option.label} · ${effortLabel(effortForRef(ref, option.reasoningLevels))}"
 }
 
 /** Sheet search (COMP-08): case-insensitive contains over ref, label and provider. */

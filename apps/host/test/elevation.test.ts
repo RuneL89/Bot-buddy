@@ -111,6 +111,80 @@ describe('HW-6 elevated chat', () => {
     void bot;
   });
 
+  it('carries elevation through a queued send and demotes it when the drained run ends', async () => {
+    let releaseFirst: () => void = () => undefined;
+    let releaseSecond: () => void = () => undefined;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    let runCount = 0;
+    const runner = {
+      run: async (): Promise<RunnerResult> => {
+        runCount += 1;
+        if (runCount === 1) await firstGate;
+        else await secondGate;
+        return { sessionId: 'zs_test', response: 'done', exitCode: 0, timedOut: false, stderrTail: '' };
+      },
+      cancel: () => undefined,
+      cancelAll: () => undefined,
+      isRunning: () => true,
+    } as unknown as ZcodeRunner;
+    const store = tempStore();
+    cleanup.push(() => store.close());
+    const workspace = mkdtempSync(path.join(os.tmpdir(), 'botbuddy-ws-'));
+    cleanup.push(() => rmSync(workspace, { recursive: true, force: true }));
+    const server = tempServer(store, runner);
+    cleanup.push(() => server.app.close());
+    const bot = store.createBot({ slug: 'primary', name: 'Buddy', workspacePath: workspace });
+
+    const first = await server.app.inject({
+      method: 'POST',
+      url: '/chat',
+      headers: DESKTOP,
+      payload: { text: 'first run' },
+    });
+    expect(first.statusCode).toBe(200);
+    const firstRunId = first.json().runId;
+    const firstSessionId = store.getRun(firstRunId).session_id;
+
+    const second = await server.app.inject({
+      method: 'POST',
+      url: '/chat',
+      headers: DESKTOP,
+      payload: { sessionId: firstSessionId, text: 'queued with full access', elevated: true },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.json().queued).toBe(true);
+    const queued = store.listQueuedMessages(store.getRun(firstRunId).session_id);
+    expect(queued).toHaveLength(1);
+    expect(queued[0].elevated).toBe(1);
+
+    releaseFirst();
+    await waitForRunEnd(store, firstRunId);
+    let secondRun: any;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      secondRun = (store.db.prepare('SELECT * FROM runs WHERE id != ? ORDER BY started_at').all(firstRunId) as any[])[0];
+      if (secondRun?.task_id) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(secondRun?.task_id).toBeTruthy();
+    expect(store.getTask(secondRun.task_id).autonomy).toBe('elevated');
+    expect(
+      store.listAudit(50).some((row: any) => String(row.resultSummary).includes('task elevation granted for queued message')),
+    ).toBe(true);
+
+    releaseSecond();
+    await waitForRunEnd(store, secondRun.id);
+    expect(store.getTask(secondRun.task_id).autonomy).toBe('auto_review');
+    expect(
+      store.listAudit(50).some((row: any) => String(row.resultSummary).includes('elevation expired with its run')),
+    ).toBe(true);
+    void bot;
+  });
+
   it('a plain send creates no task and stays on Auto Review', async () => {
     const store = tempStore();
     cleanup.push(() => store.close());

@@ -28,6 +28,7 @@ let pendingItem: MenuItem | null = null;
 let pauseItem: MenuItem | null = null;
 let hostChild: ChildProcess | null = null;
 let hostInfo: HostInfo | null = null;
+let hostStarting: Promise<HostInfo> | null = null;
 let sseAbort: AbortController | null = null;
 let quitting = false;
 let respawnTimer: NodeJS.Timeout | null = null;
@@ -81,7 +82,21 @@ async function health(info: HostInfo): Promise<boolean> {
   }
 }
 
-async function ensureHost(): Promise<HostInfo> {
+/**
+ * Serialize host starts. At boot, a failed start (for example SQLite briefly locked by a
+ * previous instance) must not let a respawn timer launch a second host in parallel:
+ * duplicate hosts race the DB and one ends up on port 8787 without the tailnet listener,
+ * leaving the phone unable to connect. One start attempt at a time.
+ */
+function ensureHost(): Promise<HostInfo> {
+  if (hostStarting) return hostStarting;
+  hostStarting = startHostOnce().finally(() => {
+    hostStarting = null;
+  });
+  return hostStarting;
+}
+
+async function startHostOnce(): Promise<HostInfo> {
   const existing = readHostInfo();
   if (existing && (await health(existing))) return existing;
 
@@ -100,21 +115,26 @@ async function ensureHost(): Promise<HostInfo> {
     // A restart detaches the child first — only unexpected deaths respawn.
     if (hostChild !== child) return;
     hostChild = null;
-    scheduleRespawn();
+    // While a start attempt is waiting, let it reject and its caller retry with backoff.
+    if (!hostStarting) scheduleRespawn();
   });
 
   const deadline = Date.now() + 40_000; // cold tsx boots can be slow under load
   while (Date.now() < deadline) {
     await delay(400);
+    if (hostChild !== child) throw new Error('Bot Buddy host exited during startup');
     const info = readHostInfo();
     if (info && (await health(info))) return info;
   }
+  // A wedged startup must not leave an orphan holding SQLite/8787 for the next attempt.
+  if (hostChild === child) hostChild = null;
+  if (child.pid) killProcessTree(child.pid);
   throw new Error('Bot Buddy host did not start');
 }
 
 /** Bring the host back if it dies while the app is running. */
 function scheduleRespawn(attempt = 0): void {
-  if (quitting || respawnTimer) return;
+  if (quitting || respawnTimer || hostStarting) return;
   const backoff = Math.min(60_000, 2000 * 2 ** Math.min(attempt, 5));
   respawnTimer = setTimeout(() => {
     respawnTimer = null;
@@ -170,6 +190,7 @@ function killProcessTree(pid: number): void {
  */
 async function restartHost(): Promise<{ ok: boolean; version?: string; error?: string }> {
   if (hostRestarting) return { ok: false, error: 'A restart is already running' };
+  if (hostStarting) return { ok: false, error: 'The host is still starting' };
   hostRestarting = true;
   try {
     sseAbort?.abort();

@@ -36,8 +36,11 @@ android {
         // 1.5.2 / 26 filters the Routines list by the selected Bot chip
         // (2026-12-14 owner report: the chips only picked the owner for new routines).
         // 1.6.0 / 27 releases the approval-policy relaxation: Hub ▸ Approval rules screen (list/add/delete), narrow Always-allow copy, expiry line.
-        versionCode = 27
-        versionName = "1.6.0"
+        // 1.7.0 / 28 releases the Android refinements: explicit model + effort slider, Full Access default, quiet notifications.
+        // 1.7.1 / 29 makes effort levels model-specific, inherited from ZCode's effective catalog (fixes invalid levels like DeepSeek Medium).
+        // 1.7.2 / 30 marks routines opened when the phone shows their results (detail view), so the host's 3-unopened-runs auto-pause never fires on a routine the owner actually reads (2026-12-19 owner report).
+        versionCode = 30
+        versionName = "1.7.2"
     }
 
     signingConfigs {

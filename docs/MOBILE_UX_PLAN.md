@@ -248,8 +248,8 @@ This is the fix for the core complaint. One component owns everything the user s
 
 - **Send button states:** dim arrow (empty) → coral arrow (ready) → spinner (sending) → while running, the arrow means **Queue** and a caption offers **Send now** (interrupt). This matches the desktop's Send / Queue / Stop / Stop & redirect with clearer wording. Stop lives in the run card.
 - **Options row scrolls horizontally and never wraps** — the direct fix for the overflow.
-- The model chip opens a sheet with providers as groups, a search field and reasoning levels.
-- The "Do anything" checkbox becomes a **permission chip** ("Auto Review" / "Full access for this task") once the host supports task-level elevation (HW-6, decision D-08). Until then it is removed rather than shown doing nothing.
+- The model chip opens a sheet with providers as groups, a search field, one row per model, and an **Effort** slider whose stops are the model's supported ZCode levels (for example DeepSeek Off/Low/High/Max, Z.ai Low/High/Max, Meta Minimal/Low/Medium/High/Extra High), defaulting to High when supported. There is no Automatic option: every picker requires a concrete model, starting from the last explicit pick (including effort) or the concrete provider default.
+- The "Do anything" checkbox becomes a **permission chip** ("Auto Review" / "Full access") once the host supports task-level elevation (HW-6, decision D-08). Every chat opens on Full Access; the choice sticks across messages until changed. Payments, blocked tools, and safety blocks still apply.
 - **Keyboard:** the composer docks above the keyboard; the bottom bar hides while typing; an IME Send action is available.
 - **Draft** survives tab switches and process death. **Failed sends keep the text** and mark the bubble "Not sent · Tap to retry".
 - **Attachments:** chips with thumbnail or file icon, size, an × to remove, and a progress ring while uploading. Limits (8 files, 25 MB each) are checked before upload.
@@ -356,16 +356,18 @@ Grouped by run with kind icons and human titles; expand for the detail as markdo
 | Channel | Importance | Fires | Content | Opens |
 |---|---|---|---|---|
 | Approvals | High (heads-up) | A card is created | "{Class}: {verb phrase}" with the amount for payments | that card |
-| Needs you | High | Owner wait or clarifying question | "{What} needs you" | that task |
+| Needs you | High | An **owner-action** wait or clarifying question (not timers/email/page/file waits) | "{What} needs you" | that task |
 | Results | Default | A run finishes or fails **while the app is in the background** | "Done: {first line}" / "Failed: {reason}" | that session |
 | Briefings | Default | A routine finishes | "{Name} ready" plus the summary | that run |
-| Link (ongoing) | Min | While the service runs | "Linked to your laptop" / "Buddy is working · {action}" (at most one update per 10 s) | the app |
+| Link (ongoing) | Min | While the service runs | Static "Linked to your laptop" — never progress or "Buddy is working" | the app |
 
-Rules: nothing fires for a screen the user is already looking at; routine results are bundled; system Do Not Disturb is respected; each category can be muted; notification permission is requested after the first successful reply, with an explanation.
+Rules: notifications exist only for finished tasks or actions that require the owner; nothing fires for a screen the user is already looking at; action notifications are cancelled once resolved; routine results are one alert (the generic run result is suppressed); system Do Not Disturb is respected; each category can be muted; notification permission is requested after the first successful reply, with an explanation.
 
 Every notification carries the mascot as its large icon, drawn in the matching mood — alert for approvals, happy for results, concerned for failures — as a still image. The small icon stays a monochrome silhouette.
 
 The live link moves from a `dataSync` foreground service to `specialUse` (declared and documented), with a defensive `onTimeout` handler — removing the six-hour cutoff.
+
+> **Amended 2026-12-16 (owner Android refinement):** every Android model picker requires a concrete model (no Automatic) with a model-specific effort slider inherited from ZCode's own per-model levels; every chat opens on Full Access and keeps the choice until changed; notifications are limited to finished tasks and owner actions, with the required link notification static and minimized.
 
 ---
 

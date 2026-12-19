@@ -1516,7 +1516,13 @@ export class HostServer {
             resultSummary: `run interrupted by owner mid-execution`,
           });
         } else {
-          const queued = this.store.insertMessage({ sessionId: session.id, role: 'user', content: text, queued: true });
+          const queued = this.store.insertMessage({
+            sessionId: session.id,
+            role: 'user',
+            content: text,
+            queued: true,
+            elevated: body.elevated === true,
+          });
           const activeBot = this.store.getBot(activeRun.bot_id);
           this.broadcast('message.queued', {
             messageId: queued.id,
@@ -1543,16 +1549,14 @@ export class HostServer {
         content: text,
       });
       void userMessage;
-      // HW-6 (sprint 10, D-08): the permission chip's "Full access for this task" rides
-      // in as `elevated: true` on THIS send only. It reuses the desktop's existing
-      // per-task elevation exactly: the run gets a task row with autonomy='elevated'
-      // (policy.ts already keys on that) and the task is demoted the moment the run
-      // ends (executeRun), so elevation never outlives the message that asked for it.
-      // The hard deny list, blocked tools, payments (A5) and the autonomy pause all
-      // still apply above the elevation check in policy.evaluate. QUEUED sends (a run
-      // already active) never reach this code — the handler early-returns on the queue
-      // path, so a queued message carries no elevation; the chip's next send that
-      // actually starts a run elevates that run.
+      // HW-6 (sprint 10, D-08): a Full Access send rides in as `elevated: true`. It
+      // reuses the desktop's existing per-task elevation exactly: the run gets a task
+      // row with autonomy='elevated' (policy.ts already keys on that) and the task is
+      // demoted the moment the run ends (executeRun), so elevation never outlives the
+      // message that asked for it. The hard deny list, blocked tools, payments (A5)
+      // and the autonomy pause all still apply above the elevation check in
+      // policy.evaluate. QUEUED sends early-return above with the intent stored on the
+      // message row (v9); drainQueuedMessages turns it into the same elevated task.
       let elevatedTaskId: string | undefined;
       if (body.elevated === true) {
         const task = this.store.createTask({
@@ -2319,7 +2323,12 @@ export class HostServer {
         decision: 'wait',
         resultSummary: `${body.kind}: ${body.reason ?? JSON.stringify(body.spec ?? {})}`,
       });
-      this.broadcast('task.updated', { taskId: task.id, status: 'waiting', waitId: wait.id });
+      this.broadcast('task.updated', {
+        taskId: task.id,
+        status: 'waiting',
+        waitId: wait.id,
+        waitKind: wait.kind,
+      });
       return { waitId: wait.id, taskId: task.id, status: 'waiting' };
     });
 
@@ -3376,7 +3385,12 @@ export class HostServer {
         origin,
         expiresAt: expiresAt ?? null,
       });
-      this.broadcast('task.updated', { taskId: task.id, status: 'waiting', waitId: wait.id });
+      this.broadcast('task.updated', {
+        taskId: task.id,
+        status: 'waiting',
+        waitId: wait.id,
+        waitKind: wait.kind,
+      });
       return { requestId: wait.id, taskId: task.id, status: 'waiting' };
     });
 
@@ -4430,7 +4444,32 @@ export class HostServer {
       : `While you were working, the owner sent these messages:\n` +
         queued.map((message) => `- ${message.content}`).join('\n') +
         `\n\nAnswer any questions (progress included) and apply any new instructions, based on what has already been done. Do not repeat completed steps.`;
-    const run = this.store.createRun({ sessionId: targetSession.id, botId: targetBot.id, mode: 'guarded', prompt });
+    let elevatedTaskId: string | undefined;
+    if (queued.some((message) => Boolean(message.elevated))) {
+      const task = this.store.createTask({
+        botId: targetBot.id,
+        sessionId: targetSession.id,
+        title: String(queued[0]?.content ?? 'Queued message').slice(0, 80),
+        goal: prompt,
+        origin: 'chat',
+        autonomy: 'elevated',
+      });
+      elevatedTaskId = task.id;
+      this.store.appendAudit({
+        actor: 'owner',
+        botId: targetBot.id,
+        taskId: task.id,
+        decision: 'allow',
+        resultSummary: 'task elevation granted for queued message (expires when the run ends)',
+      });
+    }
+    const run = this.store.createRun({
+      sessionId: targetSession.id,
+      botId: targetBot.id,
+      taskId: elevatedTaskId,
+      mode: 'guarded',
+      prompt,
+    });
     if (!isFreshSession) {
       this.store.insertMessage({
         sessionId: targetSession.id,
@@ -4446,7 +4485,14 @@ export class HostServer {
       botName: targetBot.name,
       followUp: !isFreshSession,
     });
-    await this.executeRun({ run, session: targetSession, bot: targetBot, text: prompt, isNew: isFreshSession });
+    await this.executeRun({
+      run,
+      session: targetSession,
+      bot: targetBot,
+      text: prompt,
+      isNew: isFreshSession,
+      demoteElevation: Boolean(elevatedTaskId),
+    });
   }
 
   private async resumeAfterApproval(approval: any): Promise<void> {    if (!approval.run_id) return;

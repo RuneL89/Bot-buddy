@@ -801,6 +801,19 @@ export default function App() {
     pushActivity({ kind: 'status', title: 'Routine started' });
   };
 
+  // The laptop auto-pauses a routine after 3 runs nobody marked seen (AC-P6-11). Nothing
+  // ever sent that mark, so the counter only climbed. "Mark seen" is the deliberate
+  // desktop gesture; the phone reports it automatically when the routine detail opens.
+  const markRoutineOpened = async (id: string) => {
+    try {
+      await api.request({ path: `/routines/${id}/opened`, method: 'POST', body: {} });
+      await loadRoutines();
+      setToast('Marked seen');
+    } catch (error) {
+      setToast(parseHostError(error, 'Could not mark routine seen'));
+    }
+  };
+
   const saveGoogleClient = async () => {
     if (!clientId.trim() || !clientSecret.trim()) return;
     await api.request({
@@ -1741,6 +1754,11 @@ export default function App() {
                         <button className="btn ghost" onClick={() => beginEditRoutine(routine)}>
                           Edit
                         </button>
+                        {(routine.consecutive_unopened ?? 0) > 0 ? (
+                          <button className="btn ghost" onClick={() => void markRoutineOpened(routine.id)}>
+                            Mark seen ({routine.consecutive_unopened})
+                          </button>
+                        ) : null}
                       </div>
                     )}
                   </div>

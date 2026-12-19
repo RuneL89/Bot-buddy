@@ -4,7 +4,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { appHome, hostFile } from './paths.js';
 import { log } from './logger.js';
-import { applyModelForSpawn, parseModelRef } from './models.js';
+import { createModelConfigForSpawn, parseModelRef } from './models.js';
 
 export interface RunnerOptions {
   runId: string;
@@ -207,46 +207,32 @@ export class ZcodeRunner {
       NO_COLOR: '1',
     };
 
-    // Spawn under the model mutex: write the requested default model, start the child,
-    // restore the original provider config once the child produced output (the CLI reads
-    // the default before its first stdout line) or 2 s elapsed.
+    // Spawn with a per-run provider_config copy (ZCODE_PERSONAL_PROVIDER_CONFIG_FILE):
+    // the selection stays readable for the whole process instead of racing a
+    // write-then-restore timer against ZCode's cold-start config load.
+    let cleanupModelConfig = (): void => {};
     const child = await this.queueSpawn(async () => {
-      let restore = (): void => {};
+      const runEnv: NodeJS.ProcessEnv = { ...env };
       if (options.model) {
         const ref = parseModelRef(options.model);
-        if (ref) restore = applyModelForSpawn(ref);
-        else log.warn({ model: options.model }, 'unparseable model ref; using CLI default');
+        if (ref) {
+          const prepared = createModelConfigForSpawn(ref);
+          if (prepared) {
+            runEnv.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = prepared.file;
+            cleanupModelConfig = prepared.cleanup;
+          }
+        } else {
+          log.warn({ model: options.model }, 'unparseable model ref; using CLI default');
+        }
       }
       const proc = spawn(node, args, {
         cwd: options.cwd,
-        env,
+        env: runEnv,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       this.active.set(options.runId, proc);
       if (proc.pid) options.onSpawn?.(proc.pid);
-      await new Promise<void>((resolve) => {
-        let done = false;
-        const finish = (): void => {
-          if (done) return;
-          done = true;
-          restore();
-          resolve();
-        };
-        const timer = setTimeout(finish, 2000);
-        proc.stdout?.once('data', () => {
-          clearTimeout(timer);
-          finish();
-        });
-        proc.once('error', () => {
-          clearTimeout(timer);
-          finish();
-        });
-        proc.once('close', () => {
-          clearTimeout(timer);
-          finish();
-        });
-      });
       return proc;
     });
 
@@ -344,7 +330,10 @@ export class ZcodeRunner {
       child.on('error', (error) => {
         stderr += `\nspawn error: ${error.message}`;
       });
-      child.on('close', (code) => resolve(code));
+      child.on('close', (code) => {
+        cleanupModelConfig();
+        resolve(code);
+      });
     });
     clearTimeout(timer);
     rl.close();

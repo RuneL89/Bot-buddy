@@ -336,6 +336,19 @@ export class Store {
       this.db.exec("DELETE FROM rules WHERE source = 'auto'");
       this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (8, ?)').run(nowIso());
     }
+    const v9 = this.db.prepare('SELECT version FROM schema_migrations WHERE version = 9').get() as
+      | { version: number }
+      | undefined;
+    if (!v9) {
+      // v9: phone composer Full Access rides on queued messages too — remember the
+      // per-message elevation intent until the queue drains into an elevated task/run.
+      try {
+        this.db.exec('ALTER TABLE messages ADD COLUMN elevated INTEGER NOT NULL DEFAULT 0');
+      } catch {
+        /* column already exists */
+      }
+      this.db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (9, ?)').run(nowIso());
+    }
   }
 
   private initFts(): boolean {
@@ -674,14 +687,26 @@ export class Store {
     runId?: string;
     pending?: boolean;
     queued?: boolean;
+    /** v9: the owner asked for Full Access on this queued send; drain turns it into an elevated task. */
+    elevated?: boolean;
   }): ChatMessage {
     const id = newId('msg');
     const ts = nowIso();
     this.db
       .prepare(
-        'INSERT INTO messages (id, session_id, role, content, created_at, run_id, pending, queued) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO messages (id, session_id, role, content, created_at, run_id, pending, queued, elevated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
-      .run(id, input.sessionId, input.role, input.content, ts, input.runId ?? null, input.pending ? 1 : 0, input.queued ? 1 : 0);
+      .run(
+        id,
+        input.sessionId,
+        input.role,
+        input.content,
+        ts,
+        input.runId ?? null,
+        input.pending ? 1 : 0,
+        input.queued ? 1 : 0,
+        input.elevated ? 1 : 0,
+      );
     return {
       id,
       sessionId: input.sessionId,

@@ -191,6 +191,55 @@ describe('migration v8 (D-AP-9)', () => {
   });
 });
 
+describe('migration v9 (queued elevation)', () => {
+  it('fresh DB stamps v9 and defaults message elevation off', () => {
+    const store = tempStore();
+    const v9 = store.db.prepare('SELECT version FROM schema_migrations WHERE version = 9').get() as
+      | { version: number }
+      | undefined;
+    expect(v9?.version).toBe(9);
+    const session = store.createSession('bot_v9', 'v9');
+    const message = store.insertMessage({ sessionId: session.id, role: 'user', content: 'hi', queued: true });
+    const row = store.db.prepare('SELECT elevated FROM messages WHERE id = ?').get(message.id) as
+      | { elevated: number }
+      | undefined;
+    expect(row?.elevated).toBe(0);
+    store.close();
+  });
+
+  it('upgrade adds elevated to an existing messages table and stamps v9', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'botbuddy-v8-upgrade-'));
+    const file = path.join(dir, 'legacy.sqlite');
+    const raw = new DatabaseSync(file);
+    raw.exec(`
+      CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+      INSERT INTO schema_migrations (version, applied_at) VALUES
+        (1, '2026-01-01T00:00:00Z'), (2, '2026-01-01T00:00:00Z'), (3, '2026-01-01T00:00:00Z'),
+        (4, '2026-01-01T00:00:00Z'), (5, '2026-01-01T00:00:00Z'), (6, '2026-01-01T00:00:00Z'),
+        (7, '2026-01-01T00:00:00Z'), (8, '2026-01-01T00:00:00Z');
+      CREATE TABLE messages (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+        content TEXT NOT NULL, created_at TEXT NOT NULL, run_id TEXT,
+        pending INTEGER NOT NULL DEFAULT 0, queued INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO messages (id, session_id, role, content, created_at, queued)
+        VALUES ('msg_old', 'sess_old', 'user', 'queued before v9', '2026-12-01T00:00:00Z', 1);
+    `);
+    raw.close();
+
+    const store = new Store(file);
+    const row = store.db.prepare("SELECT elevated FROM messages WHERE id = 'msg_old'").get() as
+      | { elevated: number }
+      | undefined;
+    expect(row?.elevated).toBe(0);
+    const v9 = store.db.prepare('SELECT version FROM schema_migrations WHERE version = 9').get() as
+      | { version: number }
+      | undefined;
+    expect(v9?.version).toBe(9);
+    store.close();
+  });
+});
+
 describe('message flags (HW-7)', () => {
   it('marks the sentinel row as placeholder and keeps queued on parked user rows', () => {
     const store = tempStore();

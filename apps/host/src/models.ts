@@ -1,21 +1,22 @@
-import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { backupsDir } from './paths.js';
+import { runDir } from './paths.js';
 import { log } from './logger.js';
 
 /**
  * ZCode model inventory + spawn-time default-model application.
  *
- * The headless ZCode CLI has no --model flag and no model env var. The supported slot is
+ * The headless ZCode CLI has no --model flag. The supported slot is
  * `defaultModelSelection` ({providerId, modelId, options.reasoningLevel?}) inside
- * `~/.zcode/v2/provider_config.json`. Bot Buddy never persists a choice there: for a run
- * with an explicit model it writes the key, spawns, and restores the original bytes once
- * the child has started (the CLI reads the file once, before its first output).
+ * `config.defaultModelSelection` of provider_config.json. Bot Buddy never mutates the
+ * user's file: it writes a per-run copy and points the child at it with
+ * `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`, so the selection survives ZCode's slow start.
  *
  * Secret rule: apiKey/token fields from the ZCode config files are never copied into any
- * returned object. Inventory records are built field-by-field.
+ * returned object (inventory records are built field-by-field) and per-run copies live in
+ * the owner-only run directory and are removed when the run ends.
  */
 
 export interface ModelOption {
@@ -75,6 +76,190 @@ export function formatModelRef(ref: ModelRef): string {
   return ref.reasoningLevel ? `${ref.providerId}/${ref.modelId}$${ref.reasoningLevel}` : `${ref.providerId}/${ref.modelId}`;
 }
 
+// ---- Effort levels inherited from ZCode's model catalog ----
+//
+// ZCode validates `reasoningLevel` against the effective model config and rejects
+// anything outside its `optionSpecs.reasoningLevel.values` ("reasoningLevel is not
+// supported by the model"). Those values come from the built-in catalog's ordered rule
+// list (`modelRules` -> `modelApiRules` -> `providerSiteRules` -> `templateModelRules`
+// -> `builtinProviderModelRules`) plus exact user rules in provider_config.json
+// (`providerModelRules` then `manualProviderModelRules`). We mirror that order for the
+// values only, so the phone offers exactly what ZCode accepts per model.
+
+interface ProviderRuntimeMeta {
+  apiType?: string;
+  baseUrl?: string;
+  templateId?: string;
+}
+
+interface EffortRule {
+  modelMatch?: string;
+  apiTypeMatch?: string;
+  baseUrlMatch?: string;
+  templateId?: string;
+  modelId?: string;
+  providerId?: string;
+  values?: string[];
+}
+
+interface BuiltinEffortRules {
+  model: EffortRule[];
+  modelApi: EffortRule[];
+  providerSite: EffortRule[];
+  template: EffortRule[];
+  providerModel: EffortRule[];
+}
+
+const EMPTY_BUILTIN_RULES: BuiltinEffortRules = { model: [], modelApi: [], providerSite: [], template: [], providerModel: [] };
+
+function effortValues(config: any): string[] | undefined {
+  const raw = config?.optionSpecs?.reasoningLevel?.values;
+  if (!Array.isArray(raw)) return undefined;
+  const values = raw.filter((v: unknown): v is string => typeof v === 'string' && v.length > 0);
+  return values.length ? values : undefined;
+}
+
+function regexMatches(pattern: string | undefined, value: string | undefined, caseInsensitive = false): boolean {
+  if (pattern === undefined) return true;
+  if (value === undefined) return false;
+  try {
+    return new RegExp(`^(?:${pattern})$`, caseInsensitive ? 'i' : undefined).test(value);
+  } catch {
+    return false;
+  }
+}
+
+/** ZCode's rule matcher normalizes base URLs by dropping trailing slashes before matching. */
+function normalizedBaseUrl(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    const parsed = new URL(url);
+    const tail = `${parsed.search}${parsed.hash}`;
+    const full = parsed.toString();
+    const base = (tail ? full.slice(0, -tail.length) : full).replace(/\/+$/, '');
+    return `${base}${tail}`;
+  } catch {
+    return url.replace(/\/+$/, '');
+  }
+}
+
+function builtinFileCandidates(): Array<{ file: string; mtimeMs: number }> {
+  const files: Array<{ file: string; mtimeMs: number }> = [];
+  const add = (file: string) => {
+    try {
+      if (existsSync(file)) files.push({ file, mtimeMs: statSync(file).mtimeMs });
+    } catch {
+      /* ignore unreadable candidate */
+    }
+  };
+  const override = process.env.BOTBUDDY_ZCODE_BUILTIN?.trim();
+  if (override) {
+    add(override);
+    return files;
+  }
+  const runtimeRoot = path.join(zcodeDir(), 'v2', 'runtime', 'provider');
+  const scan = (dir: string, depth: number) => {
+    if (depth > 4) return;
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry);
+      let stat: ReturnType<typeof statSync> | null = null;
+      try {
+        stat = statSync(full);
+      } catch {
+        continue;
+      }
+      if (stat.isDirectory()) scan(full, depth + 1);
+      else if (entry.toLowerCase() === 'zcode-builtin.json') add(full);
+    }
+  };
+  scan(runtimeRoot, 0);
+  const programFiles = process.env.ProgramFiles ?? process.env.ProgramW6432 ?? 'C:\\Program Files';
+  add(path.join(programFiles, 'ZCode', 'resources', 'config', 'provider', 'zcode-builtin.json'));
+  return files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
+
+function readBuiltinEffortRules(): BuiltinEffortRules {
+  const file = builtinFileCandidates()[0]?.file;
+  if (!file) return EMPTY_BUILTIN_RULES;
+  let parsed: any;
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return EMPTY_BUILTIN_RULES;
+  }
+  const rules = parsed?.config?.modelConfigRules ?? parsed?.modelConfigRules ?? {};
+  const many = (list: any): EffortRule[] => {
+    if (!Array.isArray(list)) return [];
+    const out: EffortRule[] = [];
+    for (const row of list) {
+      const values = effortValues(row?.config);
+      if (!values) continue;
+      out.push({
+        modelMatch: typeof row?.modelMatch === 'string' ? row.modelMatch : undefined,
+        apiTypeMatch: typeof row?.apiTypeMatch === 'string' ? row.apiTypeMatch : undefined,
+        baseUrlMatch: typeof row?.baseUrlMatch === 'string' ? row.baseUrlMatch : undefined,
+        templateId: typeof row?.templateId === 'string' ? row.templateId : undefined,
+        modelId: typeof row?.modelId === 'string' ? row.modelId : undefined,
+        providerId: typeof row?.providerId === 'string' ? row.providerId : undefined,
+        values,
+      });
+    }
+    return out;
+  };
+  return {
+    model: many(rules.modelRules),
+    modelApi: many(rules.modelApiRules),
+    providerSite: many(rules.providerSiteRules),
+    template: many(rules.templateModelRules),
+    providerModel: many(rules.builtinProviderModelRules),
+  };
+}
+
+function resolveReasoningLevels(
+  providerId: string,
+  modelId: string,
+  meta: ProviderRuntimeMeta,
+  builtin: BuiltinEffortRules,
+  userRules: EffortRule[],
+): string[] | undefined {
+  let levels: string[] | undefined;
+  const apply = (rule: EffortRule) => {
+    if (rule.values) levels = rule.values;
+  };
+  for (const rule of builtin.model) {
+    if (regexMatches(rule.modelMatch, modelId, true)) apply(rule);
+  }
+  for (const rule of builtin.modelApi) {
+    if (regexMatches(rule.modelMatch, modelId, true) && regexMatches(rule.apiTypeMatch, meta.apiType)) apply(rule);
+  }
+  const baseUrl = normalizedBaseUrl(meta.baseUrl);
+  for (const rule of builtin.providerSite) {
+    if (
+      regexMatches(rule.modelMatch, modelId, true) &&
+      regexMatches(rule.apiTypeMatch, meta.apiType) &&
+      regexMatches(rule.baseUrlMatch, baseUrl)
+    ) {
+      apply(rule);
+    }
+  }
+  for (const rule of builtin.template) {
+    if (meta.templateId !== undefined && rule.templateId === meta.templateId && rule.modelId === modelId) apply(rule);
+  }
+  for (const rule of builtin.providerModel) {
+    if (rule.providerId === providerId && rule.modelId === modelId) apply(rule);
+  }
+  for (const rule of userRules) {
+    if (rule.providerId === providerId && rule.modelId === modelId) apply(rule);
+  }
+  return levels;
+}
+
 /**
  * Provider catalog from provider_config.json. Real shape (2026-11, CLI 4.0.0):
  * config.providerOrder = [providerId…]; config.providerConfigRules.providerRules =
@@ -108,6 +293,7 @@ function readConfigProviders(): { providers: ModelProvider[]; currentDefault: st
 
   const disabledModels = new Set<string>();
   const manualModels = new Map<string, string[]>();
+  const userEffortRules: EffortRule[] = [];
   for (const rule of [...modelRules, ...manualRules]) {
     const providerId = rule?.providerId;
     const modelId = rule?.modelId;
@@ -115,6 +301,8 @@ function readConfigProviders(): { providers: ModelProvider[]; currentDefault: st
     if (rule?.config && typeof rule.config === 'object' && rule.config.enabled === false) {
       disabledModels.add(`${providerId}|${modelId}`);
     }
+    const values = effortValues(rule?.config);
+    if (values) userEffortRules.push({ providerId, modelId, values });
   }
   for (const rule of manualRules) {
     const providerId = rule?.providerId;
@@ -125,11 +313,17 @@ function readConfigProviders(): { providers: ModelProvider[]; currentDefault: st
     manualModels.set(providerId, list);
   }
 
+  const builtinEffortRules = readBuiltinEffortRules();
   const byId = new Map<string, ModelProvider>();
   for (const rule of providerRules) {
     const id = rule?.providerId;
     if (typeof id !== 'string' || !id || byId.has(id)) continue;
     const cfg = rule?.config ?? {};
+    const meta: ProviderRuntimeMeta = {
+      apiType: typeof cfg?.api?.type === 'string' ? cfg.api.type : undefined,
+      baseUrl: typeof cfg?.api?.baseUrl === 'string' ? cfg.api.baseUrl : undefined,
+      templateId: typeof rule?.templateId === 'string' ? rule.templateId : undefined,
+    };
     const modelIds: string[] = Array.isArray(cfg.modelOrder)
       ? cfg.modelOrder.filter((m: unknown) => typeof m === 'string' && m)
       : [];
@@ -138,7 +332,10 @@ function readConfigProviders(): { providers: ModelProvider[]; currentDefault: st
     }
     const models: ModelOption[] = modelIds
       .filter((mid) => !disabledModels.has(`${id}|${mid}`))
-      .map((mid) => ({ id: mid }));
+      .map((mid) => {
+        const levels = resolveReasoningLevels(id, mid, meta, builtinEffortRules, userEffortRules);
+        return levels ? { id: mid, reasoningLevels: levels } : { id: mid };
+      });
     if (!models.length) continue;
     const label =
       typeof rule.providerName === 'string' && rule.providerName
@@ -208,83 +405,78 @@ export function listModels(): ModelInventory {
   return { providers: configured.providers, currentDefault: configured.currentDefault };
 }
 
-const providerConfigBackup = path.join(backupsDir, 'provider_config.original.json');
+export interface PreparedModelConfig {
+  file: string;
+  cleanup: () => void;
+}
 
 /**
- * Point the CLI's configured default at `ref` for the next spawn and return a restore
- * function that puts the original bytes back. The caller must invoke restore once the
- * child has produced its first output (config is read before any stdout).
+ * Build a per-run copy of provider_config.json with `config.defaultModelSelection` set to
+ * `ref`, and let the CLI read it via `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`.
+ *
+ * Do NOT mutate the user's provider_config: ZCode reads its model selection several
+ * seconds after process start (cold start can exceed 20 s), so a write-then-restore timer
+ * races the read and silently falls back to the CLI default (DeepSeek max). Also the
+ * top-level `defaultModelSelection` is rejected by ZCode's strict schema — only
+ * `config.defaultModelSelection` is valid.
  */
-export function applyModelForSpawn(ref: ModelRef): () => void {
-  const file = providerConfigPath();
-  if (!existsSync(file)) {
+export function createModelConfigForSpawn(ref: ModelRef): PreparedModelConfig | null {
+  const source = providerConfigPath();
+  if (!existsSync(source)) {
     log.warn({ ref: formatModelRef(ref) }, 'provider_config.json missing; model selection skipped');
-    return () => {};
+    return null;
   }
-  const original = readFileSync(file);
+  let parsed: any;
   try {
-    mkdirSync(backupsDir, { recursive: true });
-    if (!existsSync(providerConfigBackup)) copyFileSync(file, providerConfigBackup);
+    parsed = JSON.parse(readFileSync(source, 'utf8'));
   } catch (error) {
-    log.warn({ error }, 'provider_config backup failed');
+    log.warn({ error }, 'provider_config.json unreadable; model selection skipped');
+    return null;
   }
-  const parsed = JSON.parse(original.toString('utf8'));
+  if (!parsed.config || typeof parsed.config !== 'object') parsed.config = {};
+  // ZCode's provider_config schema is strict: top-level defaultModelSelection is invalid.
+  delete parsed.defaultModelSelection;
   const selection: Record<string, unknown> = { providerId: ref.providerId, modelId: ref.modelId };
   if (ref.reasoningLevel) selection.options = { reasoningLevel: ref.reasoningLevel };
-  // The CLI reads `.defaultModelSelection` from this file; write it at both levels so the
-  // slot is present regardless of which shape this build's repository reads.
-  parsed.defaultModelSelection = selection;
-  if (parsed?.config && typeof parsed.config === 'object') parsed.config.defaultModelSelection = selection;
-  const tmp = `${file}.botbuddy-tmp`;
-  writeFileSync(tmp, JSON.stringify(parsed, null, 2), 'utf8');
-  renameSync(tmp, file);
-  const originalHash = createHash('sha256').update(original).digest('hex');
-  // The bytes WE wrote — used to detect whether someone else (the desktop app, the CLI)
-  // rewrote the file after us. Restoring over a newer legitimate write would clobber it.
-  const dirtyHash = createHash('sha256').update(readFileSync(file)).digest('hex');
-  let restored = false;
-  const restoreOnce = (): boolean => {
-    let currentHash: string;
-    try {
-      currentHash = createHash('sha256').update(readFileSync(file)).digest('hex');
-    } catch {
-      return false;
-    }
-    if (currentHash === originalHash) return true;
-    // A different writer replaced our temporary selection — leave their bytes alone.
-    if (currentHash !== dirtyHash) return true;
-    // rename(tmp -> file) can hit EPERM while another process holds the destination open
-    // (observed 2026-12-04 and 2026-12-14); a direct truncating write usually succeeds.
-    try {
-      writeFileSync(tmp, original);
-      renameSync(tmp, file);
-      return true;
-    } catch {
+  parsed.config.defaultModelSelection = selection;
+
+  mkdirSync(runDir, { recursive: true });
+  // Sweep temp copies left by a crashed host (they contain provider credentials).
+  try {
+    for (const name of readdirSync(runDir)) {
+      if (!/^provider_config\..+\.json$/.test(name)) continue;
+      const stale = path.join(runDir, name);
       try {
-        writeFileSync(file, original);
-        return true;
+        if (Date.now() - statSync(stale).mtimeMs > 3600_000) rmSync(stale, { force: true });
       } catch {
-        return false;
+        /* ignore one racing cleanup */
       }
     }
-  };
-  return () => {
-    if (restored) return;
-    restored = true;
-    if (restoreOnce()) return;
-    // Transient lock: retry in the background instead of leaving the temporary
-    // defaultModelSelection in the user's provider config.
-    let attempts = 0;
-    const retry = setInterval(() => {
-      attempts += 1;
-      const ok = restoreOnce();
-      if (ok || attempts >= 20) {
-        clearInterval(retry);
-        if (!ok) {
-          log.error({ ref: formatModelRef(ref) }, 'provider_config restore failed after retries; original kept in backups');
-        }
+  } catch {
+    /* runDir listing unavailable */
+  }
+
+  const file = path.join(
+    runDir,
+    `provider_config.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.json`,
+  );
+  try {
+    writeFileSync(file, JSON.stringify(parsed, null, 2), { encoding: 'utf8', mode: 0o600 });
+  } catch (error) {
+    log.warn({ error }, 'per-run model config write failed; model selection skipped');
+    return null;
+  }
+  let cleaned = false;
+  return {
+    file,
+    cleanup: () => {
+      if (cleaned) return;
+      cleaned = true;
+      try {
+        rmSync(file, { force: true });
+      } catch {
+        /* best effort; stale sweep handles leftovers */
       }
-    }, 300);
-    retry.unref?.();
+    },
   };
 }

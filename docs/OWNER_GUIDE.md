@@ -251,12 +251,16 @@ Entry points worth knowing:
 - **Long-press the app icon** for two shortcuts: **New chat** and **Approvals**.
 - **Quick Settings tile** — pull down the notification shade and find "Bot Buddy" in
   your tiles (add it once). It shows **Linked** or **Offline** and a tap opens the app.
-- **Notifications**: approval cards and "needs you" tasks pop up even when the app is
-  closed. The permission prompt asks only after Buddy's first successful reply —
-  notifications exist because there is something worth telling you.
-- Chat extras: pick a model per message, switch bots, search/rename/delete chats from
-  the title bar, "Full access for this task" from the permission chip (one message only,
-  laptop-side audited), and Stop anywhere a run is visible.
+- **Notifications**: only finished tasks and things that need you (approval cards, an
+  owner-action wait, a background vault request) alert you. Nothing in progress shows in
+  the notification bar; the required live-link notification stays minimized and silent.
+  The permission prompt asks only after Buddy's first successful reply.
+- Chat extras: pick an explicit model and set the effort levels ZCode reports for that
+  model (for example DeepSeek Off/Low/High/Max, Z.ai Low/High/Max, Meta
+  Minimal–Extra High) in the model sheet, switch bots, search/rename/delete chats from
+  the title bar, and Stop anywhere a run is visible. There is no Automatic model option. The permission chip
+  opens on **Full access** for every chat and keeps your choice across messages until
+  you switch back to Auto Review; payments, blocked tools, and safety blocks still apply.
 
 Accessibility: every screen works with TalkBack (labelled controls, headings, the run
 card narrates what Buddy is doing), and text scales to your Android font size.

@@ -2,6 +2,8 @@
 
 Status: **Approved (rev 1, 2026-12-14)**. Source: 16-question owner interview ("bots ask for approval on way too strict conditions … only if it has real-world consequences").
 
+> **Amendment 2026-12-16 (Android chat):** the phone's permission chip opens on Full Access for every chat and keeps the choice across messages until changed (HW-6 elevation per run, now also carried through queued sends via migration v9). All hard limits in D-AP-12 remain unchanged.
+
 ## 1. Purpose & Scope
 
 The owner reports approval cards on actions without real-world consequence (editing a bot's own docs/files, deleting temp files in its folder, vault reads, ZCode bookkeeping tools) and a broad, unremovable "Always allow" rule.

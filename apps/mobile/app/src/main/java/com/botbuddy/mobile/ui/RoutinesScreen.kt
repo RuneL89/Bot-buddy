@@ -425,6 +425,11 @@ private fun RoutineDetailView(
     val spec = parseRoutineSpec(routine)
 
     LaunchedEffect(routine.optText("id")) {
+        // Opening this view surfaces the briefing and past runs — the "opened" signal the
+        // laptop's 3-unopened-runs auto-pause counts on (AC-P6-11). Nothing ever called
+        // POST /routines/:id/opened before, so the counter could only climb and every
+        // routine paused itself after three runs. Best effort; the refresh is the truth.
+        runCatching { withContext(Dispatchers.IO) { api.request("/routines/${routine.optText("id")}/opened", "POST") } }
         historyLoading = true
         withContext(Dispatchers.IO) {
             runCatching {

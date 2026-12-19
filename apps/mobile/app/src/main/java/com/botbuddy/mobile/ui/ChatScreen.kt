@@ -60,6 +60,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -93,6 +94,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.LayoutDirection
@@ -112,6 +114,14 @@ import com.botbuddy.mobile.data.ConnectionStore
 import com.botbuddy.mobile.data.HAPPY_HOLD_MS
 import com.botbuddy.mobile.data.ModelOption
 import com.botbuddy.mobile.data.Mood
+import com.botbuddy.mobile.data.effortAt
+import com.botbuddy.mobile.data.effortForRef
+import com.botbuddy.mobile.data.effortIndex
+import com.botbuddy.mobile.data.effortLabel
+import com.botbuddy.mobile.data.modelDisplayLabel
+import com.botbuddy.mobile.data.parseModelCatalog
+import com.botbuddy.mobile.data.splitModelRef
+import com.botbuddy.mobile.data.withEffort
 import com.botbuddy.mobile.data.OutcomeStatus
 import com.botbuddy.mobile.data.RunStore
 import com.botbuddy.mobile.data.SendState
@@ -143,7 +153,6 @@ import com.botbuddy.mobile.data.isOpen
 import com.botbuddy.mobile.data.latestSentencePreview
 import com.botbuddy.mobile.data.mascotMoodFor
 import com.botbuddy.mobile.data.optText
-import com.botbuddy.mobile.data.parseModelOptions
 import com.botbuddy.mobile.data.resolveActiveBotId
 import com.botbuddy.mobile.data.sentTimeHeader
 import com.botbuddy.mobile.data.sessionRelativeTime
@@ -270,10 +279,9 @@ fun ChatScreen(
     }
     // One wire at a time: while the machine is InFlight the button is disabled.
     val sending = sendState is SendState.InFlight
-    // R3-08 (HOST-02/COMP-07, D-08): the permission chip's state — a real elevation flag
-    // sent as `elevated: true` on the NEXT POST /chat only, never a persisted checkbox.
-    // F-31: the choice survives a tab switch (the screen is inside the SaveableStateProvider).
-    var elevated by rememberSaveable { mutableStateOf(false) }
+    // Chat-scoped permission lives in the store: every opened chat starts Full Access,
+    // the choice sticks across sends until the user changes it, and it is not persisted.
+    val elevated by chat.elevated.collectAsState()
     var permissionOpen by remember { mutableStateOf(false) }
     // Multi-bot state (MB-2): observe the shared BotsStore so switching bots from the
     // front-page inventory, deep link, or drawer updates avatar, title, welcome & sends immediately.
@@ -440,10 +448,10 @@ fun ChatScreen(
     fun fetchModels() {
         scope.launch {
             try {
-                // R1-04: parsing moved to data/parseModelOptions (pure, JVM-tested) so the
-                // sheet can group by provider; refs keep the exact old format.
-                val options = withContext(Dispatchers.IO) { parseModelOptions(api.request("/models")) }
-                chat.models.value = options
+                // R1-04: pure parser; one row per model, with a concrete default whenever
+                // no explicit pick is stored yet (Automatic is gone).
+                val catalog = withContext(Dispatchers.IO) { parseModelCatalog(api.request("/models")) }
+                chat.applyModelCatalog(catalog)
                 modelsError = ""
             } catch (throwable: Exception) {
                 modelsError = throwable.message ?: "could not load models"
@@ -643,6 +651,7 @@ fun ChatScreen(
 
     fun openSession(id: String) {
         follow = true
+        chat.resetPermissionForChat()
         val ownerBotId = sessions.firstOrNull { it.id == id }?.botId?.ifBlank { null }
             ?: botSummaries.firstOrNull { it.lastChat?.sessionId == id }?.id
         if (!ownerBotId.isNullOrBlank()) {
@@ -729,13 +738,18 @@ fun ChatScreen(
                     .put("botId", sendBotId)
                 if (sendSession.isNotEmpty()) body.put("sessionId", sendSession)
                 if (modelRef.isNotEmpty()) body.put("model", modelRef)
+                else {
+                    // Explicit selection is required before send; this is only a guard.
+                    onToast("Choose a model before sending")
+                    runs.onSendAbandoned(sendSession)
+                    chat.onSendFailed("Choose a model before sending")
+                    return@launch
+                }
                 if (interrupt) body.put("interrupt", true)
-                // HW-6: "Full access for this task" applies to THIS message's run only —
-                // the host scopes it to the run's task and expires it at run end. A retry
-                // keeps the owner's intent; a queued send (below) cannot carry it because
-                // no run starts here.
-                val wasElevated = elevated
-                if (wasElevated) body.put("elevated", true)
+                // Full Access rides on every message until the user switches the chip back.
+                // A queued send keeps the intent on the message row and the host elevates
+                // the drained run; payments and hard safety limits still apply.
+                if (elevated) body.put("elevated", true)
                 if (attachments.isNotEmpty()) {
                     val array = JSONArray()
                     // F-24: only READY uploads ride the send — a still-uploading or failed
@@ -765,20 +779,11 @@ fun ChatScreen(
                     val otherBotId = result.optText("activeBotId")
                     val otherBotName = result.optText("activeBotName")
                     val behindAnotherBot = otherBotId.isNotBlank() && otherBotId != sendBotId && otherBotName.isNotBlank()
-                    if (wasElevated) {
-                        onToast(
-                            if (behindAnotherBot) "Queued behind $otherBotName — full access wasn't applied"
-                            else "Queued — full access wasn't applied; no run started",
-                        )
-                    } else {
-                        onToast(
-                            if (behindAnotherBot) "Queued — $activeBotName starts after $otherBotName finishes"
-                            else "Queued — $activeBotName answers after the current step",
-                        )
-                    }
-                    elevated = false
+                    onToast(
+                        if (behindAnotherBot) "Queued — $activeBotName starts after $otherBotName finishes"
+                        else "Queued — $activeBotName answers after the current step",
+                    )
                 } else {
-                    elevated = false
                     val newSession = result.optText("sessionId").ifEmpty { sendSession }
                     chat.selectSession(newSession)
                     // The card's acknowledged state was keyed by the session at send time; a
@@ -836,11 +841,10 @@ fun ChatScreen(
         }
     }
 
-    /** R3-07 / MB-2: switch the bot the phone drives — reset composer override and open a fresh chat. */
+    /** R3-07 / MB-2: switch the bot the phone drives — keep the explicit model, open a fresh chat. */
     fun switchBot(id: String) {
         store.activeBotId = id
         if (botsStore != null) botsStore.setActiveBotId(id) else fallbackActiveBot.value = id
-        chat.modelRef.value = ""
         chat.newChat()
         follow = true
         refreshBotsAndSessions()
@@ -1331,7 +1335,7 @@ fun ChatScreen(
                                 view.hapticSendTick()
                                 doSend(interrupt = true)
                             },
-                            enabled = composer.isNotBlank() && !sending,
+                            enabled = composer.isNotBlank() && !sending && modelRef.isNotBlank(),
                         ) {
                             Text("Send now", maxLines = 1, softWrap = false)
                         }
@@ -1341,7 +1345,7 @@ fun ChatScreen(
                             view.hapticSendTick()
                             doSend(interrupt = false)
                         },
-                        enabled = composer.isNotBlank() && !sending,
+                        enabled = composer.isNotBlank() && !sending && modelRef.isNotBlank(),
                         modifier = Modifier.size(52.dp).semantics {
                             contentDescription = if (running) "Queue message" else "Send message"
                         },
@@ -1401,7 +1405,7 @@ fun ChatScreen(
                     // Model picker (R1-04): the trigger opens the grouped bottom sheet below.
                     TextButton(onClick = { modelsOpen = true }) {
                         Text(
-                            models.firstOrNull { it.ref == modelRef }?.label ?: "Model: automatic",
+                            modelDisplayLabel(models, modelRef),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             // F-17: single line with an ellipsis at the largest font — the
                             // chip shrinks instead of pushing the whole row sideways forever.
@@ -1414,14 +1418,13 @@ fun ChatScreen(
                                 .widthIn(max = 170.dp)
                                 .semantics {
                                     contentDescription =
-                                        "Model: ${models.firstOrNull { it.ref == modelRef }?.label ?: "automatic"}. Opens the model picker"
+                                        "Model: ${modelDisplayLabel(models, modelRef)}. Opens the model picker"
                                 },
                         )
                     }
-                    // R3-08 (COMP-07): the old "Do anything" checkbox never sent anything —
-                    // this chip reflects the REAL elevation state and opens the picker below;
-                    // the chosen grant rides on the next POST /chat (HW-6) and expires with
-                    // that run on the laptop.
+                    // R3-08 (COMP-07): the chip reflects the REAL elevation state and opens
+                    // the picker below. Full Access is the default for every chat and stays
+                    // on across messages until the user switches back to Auto Review.
                     TextButton(onClick = { permissionOpen = true }) {
                         Text(
                             if (elevated) "⚡ Full access" else "Auto Review",
@@ -1437,7 +1440,7 @@ fun ChatScreen(
                                 .widthIn(max = 150.dp)
                                 .semantics {
                                     contentDescription = if (elevated) {
-                                        "Permission mode: full access for the next message. Tap to change"
+                                        "Permission mode: full access until changed. Tap to change"
                                     } else {
                                         "Permission mode: Auto Review. Tap to change"
                                     }
@@ -1489,7 +1492,7 @@ fun ChatScreen(
             ModalBottomSheet(onDismissRequest = { permissionOpen = false }) {
                 Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp).navigationBarsPadding().imePadding()) {
                     Text(
-                        "Permissions for the next message",
+                        "Permissions for this chat",
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.semantics { heading() },
                     )
@@ -1499,17 +1502,17 @@ fun ChatScreen(
                         detail = "Sensitive actions ask you first",
                         selected = !elevated,
                         onClick = {
-                            elevated = false
+                            chat.setElevated(false)
                             permissionOpen = false
                         },
                     )
                     PermissionRow(
-                        label = "Full access for this task",
-                        detail = "For the next message only: Buddy won't ask before tool actions",
+                        label = "Full access",
+                        detail = "Stays on until you switch back. Payments, blocked tools, and safety blocks still apply",
                         selected = elevated,
                         warn = true,
                         onClick = {
-                            elevated = true
+                            chat.setElevated(true)
                             permissionOpen = false
                         },
                     )
@@ -1519,13 +1522,13 @@ fun ChatScreen(
             }
         }
 
-        // Model sheet (R1-04, COMP-08): provider groups, search, reasoning sub-rows.
+        // Model sheet (R1-04, COMP-08): provider groups, search, and the effort slider.
         if (modelsOpen) {
             ModelSheet(
                 models = models,
                 modelRef = modelRef,
                 modelsError = modelsError,
-                onPick = { chat.modelRef.value = it; modelsOpen = false },
+                onPick = { chat.selectModel(it) },
                 onRetry = { fetchModels() },
                 onDismiss = { modelsOpen = false },
             )
@@ -3053,9 +3056,9 @@ private fun PermissionRow(label: String, detail: String, selected: Boolean, warn
 }
 
 /**
- * The model sheet (R1-04, COMP-08): the old flat dropdown of every model × level
- * becomes a searchable bottom sheet grouped by provider, with "Model: automatic"
- * pinned first and the current pick highlighted. Refetch-on-open is unchanged.
+ * The model sheet (R1-04, COMP-08): a searchable bottom sheet grouped by provider,
+ * one row per model, and the in-picker Effort slider (Low / Medium / High / Max).
+ * Picking stays open so the slider is usable; Done dismisses. No Automatic row.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -3066,18 +3069,24 @@ internal fun ModelSheet(
     onPick: (String) -> Unit,
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
-    allowAutomatic: Boolean = true,
 ) {
     var query by remember { mutableStateOf("") }
     val filtered = remember(models, query) { filterModelOptions(models, query) }
     val groups = remember(filtered) { groupModelOptions(filtered) }
+    val selectedBase = splitModelRef(modelRef).baseRef
+    val selectedOption = models.firstOrNull { it.ref == selectedBase }
+    val levels = selectedOption?.reasoningLevels.orEmpty()
+    val effort = effortForRef(modelRef, levels)
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp).navigationBarsPadding().imePadding()) {
-            Text(
-                "Model",
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.semantics { heading() },
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Model",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f).semantics { heading() },
+                )
+                TextButton(onClick = onDismiss) { Text("Done") }
+            }
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -3085,15 +3094,6 @@ internal fun ModelSheet(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
             )
-            if (allowAutomatic) {
-                // "Model: automatic" pinned first (desktop parity) — the host's default.
-                ModelRow(
-                    label = "Model: automatic",
-                    sublabel = "Buddy picks per task",
-                    selected = modelRef.isEmpty(),
-                    onClick = { onPick("") },
-                )
-            }
             if (models.isEmpty()) {
                 Text(
                     if (modelsError.isEmpty()) "Loading models…" else "$modelsError — tap to retry",
@@ -3112,7 +3112,7 @@ internal fun ModelSheet(
                     modifier = Modifier.padding(vertical = 12.dp),
                 )
             } else {
-                LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
+                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
                     for ((provider, options) in groups) {
                         item(key = "provider-$provider") {
                             Text(
@@ -3127,8 +3127,56 @@ internal fun ModelSheet(
                             ModelRow(
                                 label = option.label,
                                 sublabel = "",
-                                selected = option.ref == modelRef,
-                                onClick = { onPick(option.ref) },
+                                selected = option.ref == selectedBase,
+                                onClick = {
+                                    onPick(
+                                        withEffort(
+                                            option.ref,
+                                            effortForRef(modelRef, option.reasoningLevels),
+                                            option.reasoningLevels,
+                                        ),
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            if (levels.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "Effort · ${effortLabel(effort)}",
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+                if (levels.size > 1) {
+                    Slider(
+                        value = effortIndex(effort, levels).toFloat(),
+                        onValueChange = { value ->
+                            val base = splitModelRef(modelRef).baseRef
+                            if (base.isNotEmpty()) {
+                                onPick(withEffort(base, effortAt(kotlin.math.round(value).toInt(), levels), levels))
+                            }
+                        },
+                        valueRange = 0f..(levels.size - 1).toFloat(),
+                        steps = (levels.size - 2).coerceAtLeast(0),
+                        enabled = selectedBase.isNotEmpty(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics {
+                                contentDescription = "Effort"
+                                stateDescription = effortLabel(effort)
+                            },
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        for (level in levels) {
+                            Text(
+                                effortLabel(level),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (level == effort) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }

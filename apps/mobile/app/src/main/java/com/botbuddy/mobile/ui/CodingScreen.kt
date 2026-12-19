@@ -45,12 +45,12 @@ import androidx.compose.ui.unit.dp
 import com.botbuddy.mobile.data.ApiClient
 import com.botbuddy.mobile.data.BotSummaryUi
 import com.botbuddy.mobile.data.BotsStore
+import com.botbuddy.mobile.data.ChatStore
 import com.botbuddy.mobile.data.FolderChoice
-import com.botbuddy.mobile.data.ModelOption
-import com.botbuddy.mobile.data.filterModelOptions
+import com.botbuddy.mobile.data.modelDisplayLabel
 import com.botbuddy.mobile.data.optText
 import com.botbuddy.mobile.data.parseFolders
-import com.botbuddy.mobile.data.parseModelOptions
+import com.botbuddy.mobile.data.parseModelCatalog
 import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -67,6 +67,7 @@ import org.json.JSONObject
 @Composable
 fun CodingScreen(
     api: ApiClient,
+    chat: ChatStore,
     onToast: (String) -> Unit,
     onOpenTasks: (String) -> Unit,
     linkLive: Boolean = true,
@@ -96,9 +97,10 @@ fun CodingScreen(
     var browseError by remember { mutableStateOf("") }
     // The started run's task: the in-place link to Tasks (progress lives there).
     var startedTaskId by remember { mutableStateOf<String?>(null) }
-    // Model selector: fetched when the menu opens, same refetch-on-open rule as chat.
-    var models by remember { mutableStateOf<List<ModelOption>>(emptyList()) }
-    var modelRef by remember { mutableStateOf("") }
+    // Same explicit model + effort selection as chat (last explicit ref persists).
+    val models by chat.models.collectAsState()
+    val modelRef by chat.modelRef.collectAsState()
+    var modelsError by remember { mutableStateOf("") }
     var modelsOpen by remember { mutableStateOf(false) }
 
     fun openFolders(path: String?) {
@@ -126,16 +128,27 @@ fun CodingScreen(
     fun fetchModels() {
         scope.launch {
             runCatching {
-                withContext(Dispatchers.IO) { parseModelOptions(api.request("/models")) }
-            }.onSuccess { models = it }
+                withContext(Dispatchers.IO) { parseModelCatalog(api.request("/models")) }
+            }.onSuccess {
+                chat.applyModelCatalog(it)
+                modelsError = ""
+            }.onFailure {
+                modelsError = it.message ?: "couldn't load models"
+            }
         }
     }
 
     // Roots + recent on entry (AUTO-04: no more typing paths blind).
-    LaunchedEffect(Unit) { openFolders(null) }
-    LaunchedEffect(modelsOpen) { if (modelsOpen && models.isEmpty()) fetchModels() }
+    LaunchedEffect(Unit) {
+        openFolders(null)
+        fetchModels()
+    }
 
     fun start() {
+        if (modelRef.isBlank()) {
+            onToast("Choose a model before starting")
+            return
+        }
         busy = true
         scope.launch {
             try {
@@ -143,7 +156,7 @@ fun CodingScreen(
                     .put("projectPath", projectPath.trim())
                     .put("prompt", prompt.trim())
                 if (effectiveBotId.isNotEmpty()) body.put("botId", effectiveBotId)
-                if (modelRef.isNotEmpty()) body.put("model", modelRef)
+                body.put("model", modelRef)
                 val result = withContext(Dispatchers.IO) { JSONObject(api.request("/coding/start", "POST", body)) }
                 onToast("Coding run started")
                 prompt = ""
@@ -204,7 +217,7 @@ fun CodingScreen(
                 ) {
                     Button(
                         onClick = { start() },
-                        enabled = !busy && projectPath.isNotBlank() && prompt.isNotBlank(),
+                        enabled = !busy && projectPath.isNotBlank() && prompt.isNotBlank() && modelRef.isNotBlank(),
                     ) { Text(if (busy) "Starting…" else "Start coding run") }
                     if (bots.isNotEmpty()) {
                         Box {
@@ -224,33 +237,16 @@ fun CodingScreen(
                             }
                         }
                     }
-                    // Model for this run (existing /models; same refs the chat composer sends).
-                    Box {
-                        androidx.compose.material3.OutlinedButton(onClick = { modelsOpen = true }) {
-                            Text(
-                                models.firstOrNull { it.ref == modelRef }?.label ?: "Model: automatic",
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                        DropdownMenu(expanded = modelsOpen, onDismissRequest = { modelsOpen = false }) {
-                            DropdownMenuItem(
-                                text = { Text("Model: automatic") },
-                                onClick = {
-                                    modelRef = ""
-                                    modelsOpen = false
-                                },
-                            )
-                            for (option in filterModelOptions(models, "")) {
-                                DropdownMenuItem(
-                                    text = { Text(option.label) },
-                                    onClick = {
-                                        modelRef = option.ref
-                                        modelsOpen = false
-                                    },
-                                )
-                            }
-                        }
+                    // Model for this run: the same explicit picker + effort slider as chat.
+                    OutlinedButton(onClick = {
+                        if (models.isEmpty()) fetchModels()
+                        modelsOpen = true
+                    }) {
+                        Text(
+                            modelDisplayLabel(models, modelRef),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
@@ -351,6 +347,16 @@ fun CodingScreen(
                     }
                 }
             }
+        }
+        if (modelsOpen) {
+            ModelSheet(
+                models = models,
+                modelRef = modelRef,
+                modelsError = modelsError,
+                onPick = { chat.selectModel(it) },
+                onRetry = { fetchModels() },
+                onDismiss = { modelsOpen = false },
+            )
         }
     }
 }
